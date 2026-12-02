@@ -1,0 +1,8 @@
+# Statically link the Microsoft C/C++ runtime (CRT) on Windows so zalom3ui-windows.exe
+# runs out of the box on clean Windows 10/11 machines with zero VCRUNTIME140.dll /
+# MSVCP140.dll (VC++ Redistributable) dependency.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
