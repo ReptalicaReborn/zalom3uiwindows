@@ -1,0 +1,84 @@
+[package]
+name = "zalom3ui-windows"
+version = "0.1.0"
+edition = "2021"
+description = "Zalỏ for Windows — Zero-WebView2 native Rust Material 3 Expressive desktop client powered by the zalom3ui Rust core"
+
+[lib]
+name = "zalom3ui_windows_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zalom3ui-windows"
+path = "src/main.rs"
+
+[dependencies]
+# Upstream Zalỏ Rust core (in-process EmbeddedCore, no axum/tower inside zalo-server)
+zalo-server = { git = "https://github.com/ReptalicaReborn/zalom3ui.git", rev = "54a220eb4595d3fbeab6d08a6e56f3ef540d6661", default-features = false }
+zalo-proto = { git = "https://github.com/ReptalicaReborn/zalom3ui.git", rev = "54a220eb4595d3fbeab6d08a6e56f3ef540d6661" }
+
+# Native Rust GUI (Zero WebView2 — wgpu hardware rendering + tiny-skia fallback)
+iced = { version = "0.13.1", features = [
+    "wgpu",
+    "tiny-skia",
+    "tokio",
+    "image",
+    "svg",
+    "canvas",
+    "advanced",
+    "qr_code",
+    "auto-detect-theme",
+    "fira-sans",
+] }
+
+# Async runtime, HTTP/WS (Remote Server + Built-in Android Relay Server)
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "stream"] }
+
+# Native 1:1 Voice & Video calls (WASAPI/ALSA + Pure-Rust Opus + Bundled OpenH264)
+cpal = "0.15"
+mousiki = "0.2.1"
+openh264 = "0.9"
+
+# Native desktop OS integration (System tray, file dialogs, clipboard text/image, toast notifications, links, single-instance)
+tray-icon = "0.19"
+rfd = "0.15"
+arboard = "3.4"
+notify-rust = "4"
+open = "5"
+single-instance = "0.3"
+dirs = "5"
+
+# Serialization, crypto, backup, export, QR, images, logging
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+bytes = "1"
+rand = "0.8"
+hex = "0.4"
+subtle = "2.6"
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", features = ["simple"] }
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+qrcode = "0.14"
+url = "2.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-winres = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
