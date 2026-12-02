@@ -127,9 +127,17 @@ jobs:
             DeleteRegKey HKCU "Software\Zalom3UI"
           SectionEnd
           '@
-          Set-Content -Path "installer.nsi" -Value $nsi -Encoding UTF8
-          makensis installer.nsi
-          if (-not (Test-Path "Zalo-Windows-Setup.exe")) {
+          Set-Content -Path "installer.nsi" -Value $nsi -Encoding utf8BOM
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          & $makensis installer.nsi
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "Zalo-Windows-Setup.exe")) {
             throw "NSIS installer failed to build Zalo-Windows-Setup.exe"
           }
 
