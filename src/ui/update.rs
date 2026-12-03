@@ -1557,6 +1557,12 @@ impl ZaloApp {
                 let Ok(mut cb) = arboard::Clipboard::new() else {
                     return Task::none();
                 };
+                // Ctrl+V reaches here even while a text field is focused. Clipboards holding text
+                // too (a spreadsheet range, a web page selection) are a text paste, handled by the
+                // field itself; only a picture alone is sent as an image.
+                if cb.get_text().is_ok_and(|t| !t.trim().is_empty()) {
+                    return Task::none();
+                }
                 let Ok(img_data) = cb.get_image() else {
                     return Task::none();
                 };
