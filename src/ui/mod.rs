@@ -578,6 +578,17 @@ pub enum Message {
     MediaCacheCleared(Result<(u64, StorageBreakdown), String>),
     ImageLoaded { url: String, picture: Result<pictures::Decoded, String> },
     ActionResult(Result<String, String>),
+
+    // 2-process daemon synchronization
+    DaemonBootstrapLoaded(Result<crate::backend::daemon_ipc::DaemonBootstrapDto, String>),
+    ScheduledListLoaded(Result<serde_json::Value, String>),
+    RemindersListLoaded(Result<serde_json::Value, String>),
+    RelayQrLoaded {
+        url: String,
+        res: Result<crate::backend::relay::RelayQrDto, String>,
+    },
+    CoreRestarted(Result<bool, String>),
+    FinishQuit,
 }
 
 pub struct ZaloApp {
@@ -715,6 +726,10 @@ pub struct ZaloApp {
     pub lightbox_zoom: f32,
     pub toast: Option<(String, i64)>,
     pub frame_count: u64,
+    /// In 2-process daemon mode, close-during-active-call defers GUI exit until the call ends.
+    pub exit_after_call: bool,
+    /// True while the GUI's `/daemon/ws` connection to the background daemon is reconnecting.
+    pub daemon_disconnected: bool,
 
     /// Demo mode (`ZALO_DEMO=1`): sample data, backend events ignored. See `demo.rs`.
     pub demo: bool,
@@ -742,8 +757,8 @@ struct AppEntity(#[allow(dead_code)] Entity<ZaloApp>);
 impl Global for AppEntity {}
 
 impl ZaloApp {
-    /// Builds the app state: loads settings, starts the tray, relay and remote socket. Call
-    /// [`ZaloApp::start`] once the entity exists to begin fetching and listening.
+    /// Builds the app state in standalone single-process (or demo) mode. Call [`ZaloApp::start`]
+    /// once the entity exists to begin fetching and listening.
     pub fn new(cx: &mut Context<Self>) -> Self {
         // Demo mode keeps its own data folder, so it never touches the real session or settings.
         let backend = if demo::requested().is_some() {
@@ -751,28 +766,45 @@ impl ZaloApp {
         } else {
             DesktopBackend::new()
         };
+        Self::with_backend(backend, cx)
+    }
+
+    /// Builds the app state against a specific [`DesktopBackend`] (single-process or daemon-attached).
+    pub fn with_backend(backend: DesktopBackend, cx: &mut Context<Self>) -> Self {
+        let daemon_mode = backend.is_daemon_mode();
         let settings = backend.load_desktop_settings();
         let system_accent_hex = backend.system_accent_hex();
         let app_locked = settings.app_lock_configured();
 
-        // Spawn OS system tray and forward commands into DesktopBackend's event bus
-        let (tray_tx, mut tray_rx) = tokio::sync::broadcast::channel(32);
-        let tray = spawn_system_tray(tray_tx);
-        let backend_tray = backend.clone();
-        runtime::tokio_runtime().spawn(async move {
-            while let Ok(ev) = tray_rx.recv().await {
-                backend_tray.emit_event(ev);
-            }
-        });
-
-        let remote_ws_task = if !settings.server.on_device && !settings.server.server_url.is_empty()
-        {
-            Some(backend.spawn_remote_ws(settings.server.clone()))
-        } else {
+        // In 2-process daemon mode, the headless daemon owns the OS system tray icon and the
+        // remote-server WebSocket; single-process mode owns them locally.
+        let tray = if daemon_mode {
             None
+        } else {
+            let (tray_tx, mut tray_rx) = tokio::sync::broadcast::channel(32);
+            let t = spawn_system_tray(tray_tx);
+            let backend_tray = backend.clone();
+            runtime::tokio_runtime().spawn(async move {
+                while let Ok(ev) = tray_rx.recv().await {
+                    backend_tray.emit_event(ev);
+                }
+            });
+            t
         };
 
-        let relay_status = backend.relay.get_status().ok();
+        let remote_ws_task =
+            if !daemon_mode && !settings.server.on_device && !settings.server.server_url.is_empty()
+            {
+                Some(backend.spawn_remote_ws(settings.server.clone()))
+            } else {
+                None
+            };
+
+        let relay_status = if daemon_mode {
+            None
+        } else {
+            backend.relay.get_status().ok()
+        };
         let relay_host_input = relay_status
             .as_ref()
             .map(|r| r.host.clone())
@@ -915,6 +947,8 @@ impl ZaloApp {
             lightbox_zoom: 1.0,
             toast: None,
             frame_count: 0,
+            exit_after_call: false,
+            daemon_disconnected: false,
             demo: false,
             inputs: Inputs::default(),
             chat_list,
@@ -935,7 +969,7 @@ impl ZaloApp {
             demo::populate(self, &view);
             return;
         }
-        // Backend events (Zalo socket, relay, calls, tray) -> Message::Backend.
+        // Backend events (Zalo socket, relay, calls, tray, daemon IPC) -> Message::Backend.
         let mut rx = self.backend.subscribe_events();
         self._loops.push(cx.spawn(async move |this, cx| loop {
             match rx.recv().await {
@@ -971,11 +1005,22 @@ impl ZaloApp {
             }
         }));
 
-        let init = Task::batch(vec![
-            self.fetch_status_task(),
-            self.fetch_core_prefs_task(),
-            self.check_windows_hello_task(),
-        ]);
+        let init = if self.backend.is_daemon_mode() {
+            let b = self.backend.clone();
+            Task::batch(vec![
+                Task::perform(
+                    async move { b.bootstrap_from_daemon().await },
+                    Message::DaemonBootstrapLoaded,
+                ),
+                self.check_windows_hello_task(),
+            ])
+        } else {
+            Task::batch(vec![
+                self.fetch_status_task(),
+                self.fetch_core_prefs_task(),
+                self.check_windows_hello_task(),
+            ])
+        };
         self.run_task(init, cx);
     }
 
@@ -1239,6 +1284,20 @@ pub fn launch_with_options(cx: &mut App, start_minimized: bool) {
 /// `Application::run`.
 pub fn launch(cx: &mut App) {
     launch_with_options(cx, false);
+}
+
+/// Launches the GPUI window attached to an already-running headless tray daemon (`--ui` mode).
+pub fn launch_with_daemon(
+    cx: &mut App,
+    root_dir: PathBuf,
+    lock: crate::backend::daemon_ipc::DaemonLock,
+) {
+    typography::register_fonts(cx);
+    let backend = DesktopBackend::with_daemon(root_dir, lock);
+    let app = cx.new(|cx| ZaloApp::with_backend(backend, cx));
+    app.update(cx, |app, cx| app.start(cx));
+    cx.set_global(AppEntity(app.clone()));
+    open_main_window(app, cx);
 }
 
 impl Render for ZaloApp {

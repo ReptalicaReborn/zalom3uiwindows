@@ -17,14 +17,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
+use futures_util::{SinkExt, StreamExt};
 use openh264::decoder::Decoder as H264Decoder;
 use openh264::encoder::{
     BitRate, Encoder as H264Encoder, EncoderConfig as H264EncoderConfig, FrameRate, FrameType,
     RateControlMode, UsageType,
 };
 use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc, watch, Mutex as TokioMutex};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest, http::HeaderValue, Message as WsMessage,
+};
 use zalo_server::embedded::{AudioPoll, EmbeddedAudio, EmbeddedCore};
 
 use crate::backend::core_manager::sanitize_filename;
@@ -431,9 +435,229 @@ impl CallRecorder {
     }
 }
 
+/// Internal call media transport abstraction bridging either an in-process `EmbeddedAudio`
+/// handle or a WebSocket `/ws/call-audio` stream (used in 2-process daemon mode).
+pub(crate) enum CallAudioChannel {
+    Embedded(Arc<EmbeddedAudio>),
+    WebSocket(WsAudioChannel),
+}
+
+impl CallAudioChannel {
+    pub(crate) fn send_owned(&self, frame: Vec<u8>) {
+        match self {
+            Self::Embedded(audio) => audio.send_owned(frame),
+            Self::WebSocket(ws) => ws.send_owned(frame),
+        }
+    }
+
+    pub(crate) async fn next(&self, timeout: Duration) -> AudioPoll {
+        match self {
+            Self::Embedded(audio) => audio.next(timeout).await,
+            Self::WebSocket(ws) => ws.next(timeout).await,
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        match self {
+            Self::Embedded(audio) => audio.close(),
+            Self::WebSocket(ws) => ws.close(),
+        }
+    }
+}
+
+/// Binary WebSocket transport for `/ws/call-audio` matching `EmbeddedAudio`'s frame protocol.
+pub(crate) struct WsAudioChannel {
+    stop: Arc<AtomicBool>,
+    stop_tx: watch::Sender<bool>,
+    out_tx: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+    in_rx: TokioMutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl WsAudioChannel {
+    /// Validates `ws_url` and optional bearer token synchronously, then spawns a Tokio task
+    /// that establishes the WebSocket connection and forwards binary call media frames.
+    ///
+    /// Early outgoing frames (e.g., initial `0x06` PLI) sent before the handshake finishes
+    /// are buffered in an unbounded `mpsc` channel and flushed immediately on connect.
+    pub(crate) fn connect(ws_url: String, bearer_token: Option<String>) -> Result<Self, String> {
+        let mut req = ws_url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| format!("Invalid call media WebSocket URL '{ws_url}': {e}"))?;
+        if !matches!(req.uri().scheme_str(), Some("ws" | "wss")) {
+            return Err(format!(
+                "Call media WebSocket URL must use ws:// or wss:// scheme: '{ws_url}'"
+            ));
+        }
+
+        if let Some(token) = bearer_token {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                let header_val = HeaderValue::from_str(&format!("Bearer {trimmed}"))
+                    .map_err(|e| format!("Invalid call media bearer token header: {e}"))?;
+                req.headers_mut().insert("Authorization", header_val);
+            }
+        }
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let task_stop = Arc::clone(&stop);
+        let ws_url_for_log = ws_url;
+
+        let task = tokio::spawn(async move {
+            let connect_res = tokio::select! {
+                biased;
+                _ = stop_rx.changed() => return,
+                res = tokio_tungstenite::connect_async(req) => res,
+            };
+
+            let mut ws_stream = match connect_res {
+                Ok((stream, _)) => stream,
+                Err(err) => {
+                    tracing::warn!("Call media WebSocket connect failed ({ws_url_for_log}): {err}");
+                    return;
+                }
+            };
+
+            loop {
+                if *stop_rx.borrow() || task_stop.load(Ordering::Acquire) {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        ws_stream.send(WsMessage::Close(None)),
+                    )
+                    .await;
+                    break;
+                }
+
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(250),
+                            ws_stream.send(WsMessage::Close(None)),
+                        )
+                        .await;
+                        break;
+                    }
+                    outgoing = out_rx.recv() => {
+                        match outgoing {
+                            Some(frame) => {
+                                let send_res = tokio::select! {
+                                    biased;
+                                    _ = stop_rx.changed() => break,
+                                    res = ws_stream.send(WsMessage::Binary(frame.into())) => res,
+                                };
+                                if send_res.is_err() {
+                                    break;
+                                }
+                            }
+                            None => {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    ws_stream.send(WsMessage::Close(None)),
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                    }
+                    incoming = ws_stream.next() => {
+                        match incoming {
+                            Some(Ok(WsMessage::Binary(data))) => {
+                                if in_tx.send(data.to_vec()).is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(WsMessage::Ping(payload))) => {
+                                let pong_res = tokio::select! {
+                                    biased;
+                                    _ = stop_rx.changed() => break,
+                                    res = ws_stream.send(WsMessage::Pong(payload)) => res,
+                                };
+                                if pong_res.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                            Some(Ok(_)) => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            stop,
+            stop_tx,
+            out_tx: Mutex::new(Some(out_tx)),
+            in_rx: TokioMutex::new(in_rx),
+            task: Mutex::new(Some(task)),
+        })
+    }
+
+    pub(crate) fn send_owned(&self, frame: Vec<u8>) {
+        if self.stop.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(guard) = self.out_tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(frame);
+            }
+        }
+    }
+
+    pub(crate) async fn next(&self, timeout: Duration) -> AudioPoll {
+        if self.stop.load(Ordering::Acquire) {
+            return AudioPoll::Closed;
+        }
+        let mut rx = self.in_rx.lock().await;
+        match rx.try_recv() {
+            Ok(frame) => return AudioPoll::Frame(frame),
+            Err(mpsc::error::TryRecvError::Disconnected) => return AudioPoll::Closed,
+            Err(mpsc::error::TryRecvError::Empty) => {}
+        }
+        if self.stop.load(Ordering::Acquire) {
+            return AudioPoll::Closed;
+        }
+        let mut stop_rx = self.stop_tx.subscribe();
+        if *stop_rx.borrow() {
+            return AudioPoll::Closed;
+        }
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => AudioPoll::Closed,
+            res = tokio::time::timeout(timeout, rx.recv()) => match res {
+                Ok(Some(frame)) => AudioPoll::Frame(frame),
+                Ok(None) => AudioPoll::Closed,
+                Err(_) => AudioPoll::Timeout,
+            }
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.stop_tx.send_replace(true);
+        if let Ok(mut guard) = self.out_tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.task.lock() {
+            // Drop handle without aborting so the background task can flush a clean WS Close frame.
+            let _ = guard.take();
+        }
+    }
+}
+
+impl Drop for WsAudioChannel {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 struct ActiveCallSession {
     stop: Arc<AtomicBool>,
-    audio: Arc<EmbeddedAudio>,
+    audio: Arc<CallAudioChannel>,
     reader_task: JoinHandle<()>,
     playback_task: JoinHandle<()>,
     audio_thread: Option<std::thread::JoinHandle<()>>,
@@ -484,8 +708,34 @@ impl NativeCallEngine {
         let audio = core
             .open_audio()
             .map_err(|(code, reason)| format!("Call audio unavailable ({code}): {reason}"))?;
-        let audio = Arc::new(audio);
+        let audio = Arc::new(CallAudioChannel::Embedded(Arc::new(audio)));
+        self.start_call_media_with_channel(audio, video, record_peer, event_tx)
+    }
 
+    /// Starts full-duplex call audio (and optional video decoding / recording) over a WebSocket
+    /// `/ws/call-audio` transport (for 2-process daemon or remote server mode).
+    pub fn start_call_media_ws(
+        &self,
+        ws_url: String,
+        bearer_token: Option<String>,
+        video: bool,
+        record_peer: Option<(&str, &str)>,
+        event_tx: broadcast::Sender<BackendEvent>,
+    ) -> Result<(), String> {
+        self.stop_call_media();
+
+        let channel = WsAudioChannel::connect(ws_url, bearer_token)?;
+        let audio = Arc::new(CallAudioChannel::WebSocket(channel));
+        self.start_call_media_with_channel(audio, video, record_peer, event_tx)
+    }
+
+    fn start_call_media_with_channel(
+        &self,
+        audio: Arc<CallAudioChannel>,
+        video: bool,
+        record_peer: Option<(&str, &str)>,
+        event_tx: broadcast::Sender<BackendEvent>,
+    ) -> Result<(), String> {
         let recorder = if let Some((call_id, peer_name)) = record_peer {
             let rec = Arc::new(CallRecorder::new(self.recordings_dir.clone()));
             if let Err(err) = rec.start(call_id, peer_name) {
@@ -875,7 +1125,7 @@ impl Drop for NativeCallEngine {
 fn run_call_cpal_thread(
     stop: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
-    audio: Arc<EmbeddedAudio>,
+    audio: Arc<CallAudioChannel>,
     speaker_pcm: Arc<Mutex<VecDeque<i16>>>,
     mic_mix_pcm: Arc<Mutex<VecDeque<i16>>>,
     has_recorder: bool,
@@ -1011,7 +1261,7 @@ fn build_call_output_stream(
 fn build_call_input_stream(
     device: &cpal::Device,
     muted: Arc<AtomicBool>,
-    audio: Arc<EmbeddedAudio>,
+    audio: Arc<CallAudioChannel>,
     mic_mix_pcm: Arc<Mutex<VecDeque<i16>>>,
     has_recorder: bool,
 ) -> Result<cpal::Stream, String> {
@@ -1304,5 +1554,87 @@ mod tests {
         // 16 kHz mono (320 samples) → 48 kHz mono (960 samples)
         let up_48k = resample_linear_i16(&mono_16k, 16_000, 48_000);
         assert_eq!(up_48k.len(), 960);
+    }
+
+    #[tokio::test]
+    async fn ws_audio_channel_forwards_binary_frames_and_auth_header() {
+        use axum::extract::ws::{Message as AxumWsMessage, WebSocketUpgrade};
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::Router;
+
+        let expected_token = "test-daemon-call-token-42";
+        let observed_auth = Arc::new(Mutex::new(None::<String>));
+        let observed_auth_srv = Arc::clone(&observed_auth);
+
+        let app = Router::new().route(
+            "/ws/call-audio",
+            get(move |headers: HeaderMap, ws: WebSocketUpgrade| {
+                let observed_auth_srv = Arc::clone(&observed_auth_srv);
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string);
+                    if let Ok(mut guard) = observed_auth_srv.lock() {
+                        *guard = auth.clone();
+                    }
+                    if auth.as_deref() != Some("Bearer test-daemon-call-token-42") {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    ws.on_upgrade(|mut socket| async move {
+                        while let Some(Ok(msg)) = socket.next().await {
+                            match msg {
+                                AxumWsMessage::Binary(data) => {
+                                    if socket.send(AxumWsMessage::Binary(data)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                AxumWsMessage::Close(_) => break,
+                                _ => {}
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ws_url = format!("ws://{addr}/ws/call-audio");
+        let ws_chan = WsAudioChannel::connect(ws_url, Some(expected_token.to_string())).unwrap();
+        let channel = CallAudioChannel::WebSocket(ws_chan);
+
+        // Send a 0x01 Opus-shaped binary frame (type=0x01, seq=7, ts=320, payload=[0xaa, 0xbb, 0xcc]).
+        let mut frame = vec![0x01u8];
+        frame.extend_from_slice(&7u16.to_be_bytes());
+        frame.extend_from_slice(&320u32.to_be_bytes());
+        frame.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
+
+        channel.send_owned(frame.clone());
+
+        let poll = channel.next(Duration::from_secs(3)).await;
+        assert_eq!(poll, AudioPoll::Frame(frame));
+
+        assert_eq!(
+            observed_auth.lock().unwrap().as_deref(),
+            Some("Bearer test-daemon-call-token-42")
+        );
+
+        // Idle timeout should return AudioPoll::Timeout while still connected.
+        let idle = channel.next(Duration::from_millis(40)).await;
+        assert_eq!(idle, AudioPoll::Timeout);
+
+        // Closing the channel should cleanly transition next() to AudioPoll::Closed.
+        channel.close();
+        let closed = channel.next(Duration::from_secs(1)).await;
+        assert_eq!(closed, AudioPoll::Closed);
+
+        server_task.abort();
     }
 }

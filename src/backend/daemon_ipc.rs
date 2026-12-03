@@ -679,7 +679,13 @@ async fn run_daemon_ws(mut socket: WebSocket, state: DaemonIpcState) {
                                 Some(DaemonPush::IncomingCallWake { call_id, caller_name, video })
                             }
                             BackendEvent::Toast(message) => Some(DaemonPush::Toast { message }),
-                            BackendEvent::CallVideoFrame { .. } | BackendEvent::TrayAction(_) => None,
+                            BackendEvent::CallVideoFrame { .. }
+                            | BackendEvent::TrayAction(_)
+                            | BackendEvent::ActivateWindow { .. }
+                            | BackendEvent::SettingsSynced(_)
+                            | BackendEvent::DaemonQuit
+                            | BackendEvent::DaemonDisconnected
+                            | BackendEvent::DaemonReconnected => None,
                         };
                         if let Some(msg) = push {
                             if let Ok(text) = serde_json::to_string(&msg) {

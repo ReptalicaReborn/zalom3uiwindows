@@ -8,6 +8,7 @@ pub mod backup;
 pub mod call_media;
 pub mod core_manager;
 pub mod daemon;
+pub mod daemon_client;
 pub mod daemon_ipc;
 pub mod events;
 pub mod export;
@@ -71,6 +72,18 @@ pub enum BackendEvent {
     },
     TrayAction(tray::TrayCommand),
     Toast(String),
+    /// Daemon asked this GUI window to raise/focus itself (optionally waking an incoming call).
+    ActivateWindow {
+        wake_call_id: Option<String>,
+    },
+    /// Daemon pushed updated settings (e.g. saved from another control path).
+    SettingsSynced(DesktopSettings),
+    /// Daemon initiated a coordinated Quit All.
+    DaemonQuit,
+    /// Connection to the background daemon IPC WebSocket dropped.
+    DaemonDisconnected,
+    /// Connection to the background daemon IPC WebSocket was restored.
+    DaemonReconnected,
 }
 
 /// On-disk storage usage grouped into Messages, Media Cache, Logs, and Other.
@@ -101,6 +114,7 @@ pub struct DesktopBackend {
     pub call_media: Arc<call_media::NativeCallEngine>,
     pub voice_player: Arc<voice_player::VoicePlayer>,
     pub media_cache: Arc<media_cache::MediaCache>,
+    daemon: Option<Arc<daemon_client::DaemonClient>>,
     http_client: reqwest::Client,
     event_tx: broadcast::Sender<BackendEvent>,
 }
@@ -121,6 +135,68 @@ impl DesktopBackend {
     /// Returns a cloned handle to the shared HTTP client.
     pub fn http_client(&self) -> reqwest::Client {
         self.http_client.clone()
+    }
+
+    /// Returns `true` when this GUI backend is attached to an external headless tray daemon.
+    pub fn is_daemon_mode(&self) -> bool {
+        self.daemon.is_some()
+    }
+
+    /// Returns the attached `DaemonClient` when running in 2-process daemon mode.
+    pub fn daemon_client(&self) -> Option<Arc<daemon_client::DaemonClient>> {
+        self.daemon.clone()
+    }
+
+    /// Initializes the backend in **2-process GUI mode**, attached to a running headless daemon.
+    ///
+    /// Does NOT start `EmbeddedCore`, `RelayManager`, `SchedulerStore` loop, or the Zalo event
+    /// loop in this process — all stateful background services live in the headless daemon.
+    pub fn with_daemon(root_dir: std::path::PathBuf, lock: daemon_ipc::DaemonLock) -> Self {
+        let _ = std::fs::create_dir_all(&root_dir);
+        let recordings_dir = root_dir.join("recordings");
+        let cache_dir = root_dir.join("media_cache");
+
+        let settings = Arc::new(settings_store::SettingsStore::open(&root_dir));
+        let core = Arc::new(core_manager::CoreManager::new(
+            root_dir.clone(),
+            Arc::clone(&settings),
+        ));
+        let relay = Arc::new(relay::RelayManager::new(
+            Arc::clone(&core),
+            Arc::clone(&settings),
+        ));
+        let scheduler = Arc::new(scheduler::SchedulerStore::open(&root_dir));
+        let presence = Arc::new(events::PresenceState::new());
+        let call_media = Arc::new(call_media::NativeCallEngine::new(recordings_dir));
+        let voice_player = Arc::new(voice_player::VoicePlayer::new());
+        let media_cache = Arc::new(media_cache::MediaCache::new(cache_dir));
+
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        let (event_tx, _) = broadcast::channel(512);
+        let client = Arc::new(daemon_client::DaemonClient::new(root_dir, lock));
+
+        let rt_handle =
+            tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback_runtime_handle());
+        let _enter = rt_handle.enter();
+        let _ws_loop = client.spawn_ws_loop(event_tx.clone());
+
+        Self {
+            core,
+            settings,
+            relay,
+            scheduler,
+            presence,
+            call_media,
+            voice_player,
+            media_cache,
+            daemon: Some(client),
+            http_client,
+            event_tx,
+        }
     }
 
     /// Initializes the backend rooted at a specific directory (useful for portable mode and tests).
@@ -160,6 +236,7 @@ impl DesktopBackend {
             call_media,
             voice_player,
             media_cache,
+            daemon: None,
             http_client,
             event_tx,
         };
@@ -272,6 +349,9 @@ impl DesktopBackend {
         path_and_query: &str,
         body: Option<Value>,
     ) -> Result<(u16, Vec<u8>), String> {
+        if let Some(daemon) = &self.daemon {
+            return daemon.request_raw(method, path_and_query, body).await;
+        }
         if server.on_device {
             if self.core.current().is_none() {
                 self.core.start()?;
@@ -310,7 +390,7 @@ impl DesktopBackend {
         }
     }
 
-    /// Sends an API request (in-process `EmbeddedCore` or remote server) and deserializes JSON.
+    /// Sends an API request (daemon IPC, in-process `EmbeddedCore`, or remote server) and deserializes JSON.
     pub async fn request_json<T: DeserializeOwned>(
         &self,
         server: &ServerSettings,
@@ -361,7 +441,7 @@ impl DesktopBackend {
         Ok(String::from_utf8_lossy(&bytes).to_string())
     }
 
-    /// Uploads a local file to an attachment/media endpoint (file-backed in-process or streamed HTTP).
+    /// Uploads a local file to an attachment/media endpoint (daemon zero-copy, in-process, or streamed HTTP).
     pub async fn upload_file(
         &self,
         server: &ServerSettings,
@@ -369,6 +449,11 @@ impl DesktopBackend {
         content_type: &str,
         file_path: &Path,
     ) -> Result<Value, String> {
+        if let Some(daemon) = &self.daemon {
+            return daemon
+                .upload_local_file(path_and_query, content_type, file_path)
+                .await;
+        }
         let effective_path =
             maybe_append_image_dimensions(path_and_query, content_type, file_path);
 
@@ -417,18 +502,87 @@ impl DesktopBackend {
             .map_err(|e| format!("Failed to parse upload JSON response: {e}"))
     }
 
-    /// Computes an on-disk storage breakdown across the app root directory:
-    /// - `zalo/messages/` -> `messages_bytes`
-    /// - `media_cache/` (via `self.media_cache.disk_stats()`) -> `media_cache_bytes` & `media_cache_files`
-    /// - `*.log` / `*.jsonl` -> `logs_bytes`
-    /// - remaining files -> `other_bytes`
+    /// Computes an on-disk storage breakdown across the app root directory.
     pub fn storage_breakdown(&self) -> StorageBreakdown {
         compute_storage_breakdown(self.core.root_dir(), &self.media_cache)
+    }
+
+    /// Computes storage breakdown asynchronously (routing through daemon IPC in 2-process mode).
+    pub async fn storage_breakdown_async(&self) -> StorageBreakdown {
+        if let Some(daemon) = &self.daemon {
+            if let Ok(b) = daemon.storage_breakdown().await {
+                return b;
+            }
+        }
+        let b = self.clone();
+        tokio::task::spawn_blocking(move || b.storage_breakdown())
+            .await
+            .unwrap_or_default()
     }
 
     /// Clears the in-memory and on-disk media cache, returning total disk bytes freed.
     pub fn clear_media_cache(&self) -> Result<u64, String> {
         self.media_cache.clear_all()
+    }
+
+    /// Clears media cache and returns `(freed_bytes, updated_breakdown)`.
+    pub async fn clear_media_cache_async(&self) -> Result<(u64, StorageBreakdown), String> {
+        self.media_cache.clear_memory();
+        if let Some(daemon) = &self.daemon {
+            return daemon.clear_media_cache().await;
+        }
+        let b = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let freed = b.clear_media_cache()?;
+            let breakdown = b.storage_breakdown();
+            Ok((freed, breakdown))
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("Cache clear task failed: {e}")))
+    }
+
+    /// Persists settings (routing through daemon IPC when attached so the daemon stays single-writer).
+    pub async fn save_desktop_settings_async(&self, s: DesktopSettings) -> Result<(), String> {
+        if let Some(daemon) = &self.daemon {
+            daemon.save_settings(&s).await?;
+            return Ok(());
+        }
+        self.save_desktop_settings(&s)
+    }
+
+    /// Fetches the single-round-trip cold-start snapshot from the daemon.
+    pub async fn bootstrap_from_daemon(&self) -> Result<daemon_ipc::DaemonBootstrapDto, String> {
+        let Some(daemon) = &self.daemon else {
+            return Err("Not running in daemon mode".to_string());
+        };
+        daemon.bootstrap().await
+    }
+
+    /// Updates local window-focus state and syncs it to the daemon if attached.
+    pub fn set_window_focused(&self, focused: bool) {
+        self.presence.set_window_focused(focused);
+        if let Some(daemon) = &self.daemon {
+            let active = self.presence.active();
+            let (kind, id) = match active {
+                Some((k, i)) => (Some(k), Some(i)),
+                None => (None, None),
+            };
+            daemon.send_gui_push(daemon_ipc::GuiPush::Presence { focused, kind, id });
+        }
+    }
+
+    /// Notifies the daemon whether a native voice/video call is active in this GUI process.
+    pub fn set_call_active(&self, active: bool) {
+        if let Some(daemon) = &self.daemon {
+            daemon.send_gui_push(daemon_ipc::GuiPush::CallActive { active });
+        }
+    }
+
+    /// Pushes RAM-only app lock state to the daemon (no-op in single-process mode).
+    pub async fn push_lock_state_async(&self, state: daemon_ipc::AppLockState) {
+        if let Some(daemon) = &self.daemon {
+            let _ = daemon.put_lock_state(&state).await;
+        }
     }
 
     /// Updates local active-thread presence and notifies the backend (`PUT /api/presence`).
@@ -439,10 +593,238 @@ impl DesktopBackend {
         id: Option<String>,
     ) {
         self.presence.set_active(kind.clone(), id.clone());
+        if let Some(daemon) = &self.daemon {
+            daemon.send_gui_push(daemon_ipc::GuiPush::Presence {
+                focused: self.presence.is_window_focused(),
+                kind,
+                id,
+            });
+            return;
+        }
         let body = json!({ "kind": kind, "id": id });
         let _ = self
             .request_empty(server, "PUT", "/api/presence", Some(body))
             .await;
+    }
+
+    /// Starts full-duplex call audio/video over the appropriate transport:
+    /// - 2-process daemon mode → `ws://127.0.0.1:<port>/ws/call-audio`
+    /// - Remote server mode → `ws(s)://<server>/ws/call-audio`
+    /// - 1-process on-device mode → direct `EmbeddedCore::open_audio()`
+    pub fn start_call_media_for(
+        &self,
+        server: &ServerSettings,
+        video: bool,
+        record_peer: Option<(&str, &str)>,
+    ) -> Result<(), String> {
+        let tx = self.event_tx.clone();
+        if let Some(daemon) = &self.daemon {
+            let (ws_url, token) = daemon.ws_call_audio_target();
+            return self
+                .call_media
+                .start_call_media_ws(ws_url, Some(token), video, record_peer, tx);
+        }
+        if !server.on_device {
+            let base = server.server_url.trim().trim_end_matches('/');
+            if base.is_empty() {
+                return Err("Remote server URL is not configured".to_string());
+            }
+            let ws_url = if let Some(rest) = base.strip_prefix("https://") {
+                format!("wss://{rest}/ws/call-audio")
+            } else if let Some(rest) = base.strip_prefix("http://") {
+                format!("ws://{rest}/ws/call-audio")
+            } else {
+                format!("ws://{base}/ws/call-audio")
+            };
+            let tok = server.token.trim();
+            let bearer = (!tok.is_empty()).then(|| tok.to_string());
+            return self
+                .call_media
+                .start_call_media_ws(ws_url, bearer, video, record_peer, tx);
+        }
+        let Some(core) = self.core.current() else {
+            return Err("Embedded core is not running".to_string());
+        };
+        self.call_media
+            .start_call_media(&core, video, record_peer, tx)
+    }
+
+    /// Stops the local `EmbeddedCore` only when owned by this process (no-op in daemon mode).
+    pub fn stop_local_core_if_owned(&self) {
+        if self.daemon.is_none() {
+            let _ = self.core.stop();
+        }
+    }
+
+    /// Restarts `EmbeddedCore` (locally or via daemon IPC).
+    pub async fn restart_core_async(&self) -> Result<bool, String> {
+        if let Some(daemon) = &self.daemon {
+            return daemon.restart_core().await;
+        }
+        let core = Arc::clone(&self.core);
+        tokio::task::spawn_blocking(move || core.restart())
+            .await
+            .unwrap_or_else(|e| Err(format!("Restart core task failed: {e}")))
+    }
+
+    /// Returns the core startup log (locally or via daemon IPC).
+    pub async fn startup_log_async(&self) -> String {
+        if let Some(daemon) = &self.daemon {
+            return daemon
+                .startup_log()
+                .await
+                .unwrap_or_else(|e| format!("Error: {e}"));
+        }
+        self.core.get_startup_log()
+    }
+
+    /// Lists scheduled messages (locally or via daemon IPC).
+    pub async fn scheduled_list_async(&self) -> Result<Value, String> {
+        if let Some(daemon) = &self.daemon {
+            return daemon.scheduled_list().await;
+        }
+        Ok(self.scheduler.scheduled_list())
+    }
+
+    /// Adds a scheduled message and returns the updated scheduled list.
+    pub async fn scheduled_add_async(&self, item: Value) -> Result<Value, String> {
+        if let Some(daemon) = &self.daemon {
+            daemon.scheduled_add(item).await?;
+            return daemon.scheduled_list().await;
+        }
+        self.scheduler.scheduled_add(item)?;
+        Ok(self.scheduler.scheduled_list())
+    }
+
+    /// Removes a scheduled message and returns the updated scheduled list.
+    pub async fn scheduled_remove_async(&self, id: &str) -> Result<Value, String> {
+        if let Some(daemon) = &self.daemon {
+            daemon.scheduled_remove(id).await?;
+            return daemon.scheduled_list().await;
+        }
+        self.scheduler.scheduled_remove(id)?;
+        Ok(self.scheduler.scheduled_list())
+    }
+
+    /// Lists reminders (locally or via daemon IPC).
+    pub async fn reminders_list_async(&self) -> Result<Value, String> {
+        if let Some(daemon) = &self.daemon {
+            return daemon.reminders_list().await;
+        }
+        Ok(self.scheduler.reminders_list())
+    }
+
+    /// Adds a reminder and returns the updated reminders list.
+    pub async fn reminders_add_async(&self, item: Value) -> Result<Value, String> {
+        if let Some(daemon) = &self.daemon {
+            daemon.reminders_add(item).await?;
+            return daemon.reminders_list().await;
+        }
+        self.scheduler.reminders_add(item)?;
+        Ok(self.scheduler.reminders_list())
+    }
+
+    /// Removes a reminder and returns the updated reminders list.
+    pub async fn reminders_remove_async(&self, id: &str) -> Result<Value, String> {
+        if let Some(daemon) = &self.daemon {
+            daemon.reminders_remove(id).await?;
+            return daemon.reminders_list().await;
+        }
+        self.scheduler.reminders_remove(id)?;
+        Ok(self.scheduler.reminders_list())
+    }
+
+    /// Fetches Android Relay status (locally or via daemon IPC).
+    pub async fn relay_status_async(&self) -> Result<relay::RelayStatusDto, String> {
+        if let Some(daemon) = &self.daemon {
+            return daemon.relay_status().await;
+        }
+        self.relay.get_status()
+    }
+
+    /// Configures Android Relay (locally or via daemon IPC).
+    pub async fn relay_configure_async(
+        &self,
+        enabled: bool,
+        host: Option<String>,
+        port: Option<u16>,
+        custom_url: Option<String>,
+        regenerate_token: Option<bool>,
+    ) -> Result<relay::RelayStatusDto, String> {
+        if let Some(daemon) = &self.daemon {
+            return daemon
+                .relay_configure(enabled, host, port, custom_url, regenerate_token)
+                .await;
+        }
+        self.relay
+            .configure(enabled, host, port, custom_url, regenerate_token)
+            .await
+    }
+
+    /// Generates an Android Relay pairing QR for `url` (locally or via daemon IPC).
+    pub async fn relay_qr_async(&self, url: &str) -> Result<relay::RelayQrDto, String> {
+        if let Some(daemon) = &self.daemon {
+            return daemon.relay_qr(url).await;
+        }
+        self.relay.get_qr(url)
+    }
+
+    /// Exports an encrypted `.zalobak` backup (locally or via daemon IPC).
+    pub async fn export_backup_async(
+        &self,
+        password: String,
+        dest_path: std::path::PathBuf,
+    ) -> Result<String, String> {
+        if let Some(daemon) = &self.daemon {
+            return daemon.export_backup(&password, &dest_path).await;
+        }
+        let core = Arc::clone(&self.core);
+        tokio::task::spawn_blocking(move || backup::export_backup(&core, &password, &dest_path))
+            .await
+            .unwrap_or_else(|e| Err(format!("Backup export task failed: {e}")))
+    }
+
+    /// Restores an encrypted `.zalobak` backup (locally or via daemon IPC).
+    pub async fn restore_backup_async(
+        &self,
+        password: String,
+        src_path: std::path::PathBuf,
+    ) -> Result<(), String> {
+        if let Some(daemon) = &self.daemon {
+            return daemon.restore_backup(&password, &src_path).await;
+        }
+        let core = Arc::clone(&self.core);
+        let sched = Arc::clone(&self.scheduler);
+        tokio::task::spawn_blocking(move || {
+            backup::restore_backup(&core, Some(&sched), &password, &src_path)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("Backup restore task failed: {e}")))
+    }
+
+    /// Exports a conversation transcript/ZIP (locally or via daemon IPC).
+    pub async fn export_chat_async(
+        &self,
+        kind: String,
+        id: String,
+        thread_name: String,
+        format: String,
+        dest_path: std::path::PathBuf,
+    ) -> Result<String, String> {
+        if let Some(daemon) = &self.daemon {
+            return daemon
+                .export_chat(&kind, &id, &thread_name, &format, &dest_path)
+                .await;
+        }
+        export::export_chat(&self.core, &kind, &id, &thread_name, &format, &dest_path).await
+    }
+
+    /// Asks the running daemon to execute a coordinated Quit All (no-op in 1-process mode).
+    pub async fn quit_daemon_async(&self) -> Result<(), String> {
+        if let Some(daemon) = &self.daemon {
+            daemon.quit_daemon().await?;
+        }
+        Ok(())
     }
 
     /// Spawns a reconnecting WebSocket client for Remote Server mode (`ws(s)://<server>/ws`),
@@ -836,5 +1218,74 @@ mod tests {
             format_autostart_command(exe, true),
             r#""C:\Program Files\Zalo\zalom3ui-windows.exe" --minimized"#
         );
+    }
+
+    #[tokio::test]
+    async fn desktop_backend_with_daemon_routes_api_and_control_calls() {
+        let dir = temp_dir("zalo-backend-daemon");
+        let settings = Arc::new(settings_store::SettingsStore::open(&dir));
+        let core = Arc::new(core_manager::CoreManager::new(
+            dir.clone(),
+            Arc::clone(&settings),
+        ));
+        let _ = core.start();
+        let relay = Arc::new(relay::RelayManager::new(
+            Arc::clone(&core),
+            Arc::clone(&settings),
+        ));
+        let scheduler = Arc::new(scheduler::SchedulerStore::open(&dir));
+        let presence = Arc::new(events::PresenceState::new());
+        let http_client = reqwest::Client::new();
+        let media_cache = Arc::new(media_cache::MediaCache::new(dir.join("media_cache")));
+        let (event_tx, _) = broadcast::channel(64);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let handle = daemon_ipc::start_daemon_ipc(
+            dir.clone(),
+            Arc::clone(&core),
+            settings,
+            relay,
+            scheduler,
+            Arc::clone(&presence),
+            media_cache,
+            http_client,
+            event_tx,
+            cmd_tx,
+        )
+        .await
+        .unwrap();
+
+        let backend = DesktopBackend::with_daemon(dir.clone(), handle.lock.clone());
+        assert!(backend.is_daemon_mode());
+        // Local EmbeddedCore must NOT be started inside the GUI backend in daemon mode.
+        assert!(backend.core.current().is_none());
+
+        let boot = backend.bootstrap_from_daemon().await.unwrap();
+        assert!(boot.status.is_object());
+
+        let status: Value = backend
+            .request_json(&ServerSettings::default(), "GET", "/api/status", None)
+            .await
+            .unwrap();
+        assert!(status.get("state").is_some());
+
+        let sched_list = backend
+            .scheduled_add_async(json!({
+                "id": "s-daemon-1",
+                "text": "hi via daemon",
+                "sendAt": 9_999_999_999_999i64
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sched_list.as_array().map(Vec::len), Some(1));
+        let sched_after = backend.scheduled_remove_async("s-daemon-1").await.unwrap();
+        assert_eq!(sched_after.as_array().map(Vec::len), Some(0));
+
+        backend.quit_daemon_async().await.unwrap();
+        assert_eq!(cmd_rx.recv().await, Some(daemon_ipc::DaemonCommand::Quit));
+
+        core.stop().unwrap();
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

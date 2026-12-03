@@ -319,7 +319,11 @@ async fn toggle_core_pause(core_mgr: &CoreManager, presence: &PresenceState) {
         return;
     };
     let paused = presence.connection_state().eq_ignore_ascii_case("paused");
-    let endpoint = if paused { "/api/resume" } else { "/api/pause" };
+    let endpoint = if paused {
+        "/api/listener/resume"
+    } else {
+        "/api/listener/pause"
+    };
     let _ = core
         .request("POST", endpoint, None, zalo_server::embedded::Body::new())
         .await;
