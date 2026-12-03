@@ -328,16 +328,15 @@ impl RenderOnce for Pressable {
                 .absolute()
                 .inset_0(),
             )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .with_spring(
-                        SharedString::from(format!("{id}-hover")),
-                        SpringAnimation::new(motion.fast_effects()).to(hover_target),
-                        move |el, a: f32| el.bg(on.alpha(a.max(0.0) + pressed_layer_alpha)),
-                    ),
-            )
+            .child(state_layer(
+                &id,
+                radius,
+                morph.then_some(corner_target),
+                hover_target,
+                pressed_layer_alpha,
+                on,
+                motion,
+            ))
             .children(ripple_layers);
 
         if !disabled {
@@ -394,6 +393,38 @@ impl RenderOnce for Pressable {
                 }
             },
         )
+    }
+}
+
+/// The hover / selected / pressed layer over a [`Pressable`]. GPUI clips children to a rectangle,
+/// not to rounded corners, so the layer carries the surface's own corners: the resting `radius`,
+/// or, for shape-morphing surfaces, a spring to `morph_target` that tracks the surface's spring
+/// (same spring, same target, so both corners move together).
+fn state_layer(
+    id: &ElementId,
+    radius: Radius,
+    morph_target: Option<f32>,
+    hover_alpha: f32,
+    pressed_alpha: f32,
+    on: Color,
+    motion: Motion,
+) -> AnyElement {
+    let layer = div().absolute().inset_0();
+    let layer = if morph_target.is_some() { layer } else { with_radius(layer, radius) };
+    let layer = layer.with_spring(
+        SharedString::from(format!("{id}-hover")),
+        SpringAnimation::new(motion.fast_effects()).to(hover_alpha),
+        move |el, a: f32| el.bg(on.alpha(a.max(0.0) + pressed_alpha)),
+    );
+    match morph_target {
+        Some(target) => layer
+            .with_spring(
+                SharedString::from(format!("{id}-layer-shape")),
+                SpringAnimation::new(motion.fast_spatial()).to(target),
+                move |el, r: f32| el.map_element(|d| d.rounded(px(r.max(0.0)))),
+            )
+            .into_any_element(),
+        None => layer.into_any_element(),
     }
 }
 

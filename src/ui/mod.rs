@@ -581,7 +581,7 @@ pub struct ZaloApp {
 }
 
 /// Holds the app entity so it outlives the window (closing to the tray drops the window).
-struct AppEntity(Entity<ZaloApp>);
+struct AppEntity(#[allow(dead_code)] Entity<ZaloApp>);
 impl Global for AppEntity {}
 
 impl ZaloApp {

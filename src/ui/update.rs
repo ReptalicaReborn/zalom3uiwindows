@@ -5,7 +5,6 @@
 //! is framework-independent apart from the few window [`Effect`]s.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,10 +17,10 @@ use crate::backend::export::export_chat;
 use crate::backend::tray::{spawn_exit_watchdog, TrayCommand};
 use crate::backend::BackendEvent;
 use crate::models::{
-    ActiveCall, BoardNoteItem, ChatAccent, ChatMessage, CorePrefs, FoundUser, FriendRequest,
+    ActiveCall, BoardNoteItem, ChatLabel, ChatMessage, CorePrefs, FoundUser, FriendRequest,
     GroupLinkInfo, GroupMember, HistorySyncStatus, MessageSearchHit, Person, PollDetail,
-    QuickReplyTemplate, ReminderItem, SavedMessage, ScheduledMessageItem, SessionStatus,
-    StickerInfo, ThemeMode, ThreadMessagesResponse, ThreadRef, ThreadSummary, ChatLabel,
+    QuickReplyTemplate, SavedMessage, SessionStatus, StickerInfo, ThreadMessagesResponse,
+    ThreadRef, ThreadSummary,
 };
 use crate::utils::{compute_bubble_grouping, format_bytes, now_ms, sha256_hex};
 
