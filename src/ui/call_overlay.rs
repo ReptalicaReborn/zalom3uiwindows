@@ -24,7 +24,7 @@ use crate::ui::icons::{
     ICON_VIDEOCAM_OFF,
 };
 use crate::ui::motion::{self, Enter, Motion};
-use crate::ui::theme::{elevation_shadow, hex, Color, M3Palette, SCRIM};
+use crate::ui::theme::{elevation_shadow, hex, Color, M3Palette};
 use crate::ui::typography as ty;
 use crate::ui::widgets::{avatar, col, filled_icon_button, m3_select, row};
 use crate::ui::{Message, ZaloApp};
@@ -406,7 +406,7 @@ pub fn view_call_overlay(
             .absolute()
             .inset_0()
             .occlude()
-            .bg(SCRIM.alpha(SCRIM.a * t))
+            .bg(Color::from_rgba(0.0, 0.0, 0.0, 0.58 * t))
             .flex()
             .items_center()
             .justify_center()

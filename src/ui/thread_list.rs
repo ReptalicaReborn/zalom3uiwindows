@@ -1257,7 +1257,11 @@ fn hit_row(
             font_weight: Some(BOLD),
             ..Default::default()
         };
-        ty::body_medium("")
+        div()
+            .font_family(ty::ROBOTO)
+            .text_size(px(14.0))
+            .font_weight(ty::REGULAR)
+            .line_height(px(20.0))
             .truncate()
             .text_color(p.on_surface_variant)
             .child(StyledText::new(shown).with_highlights(ranges.into_iter().map(|r| (r, style))))

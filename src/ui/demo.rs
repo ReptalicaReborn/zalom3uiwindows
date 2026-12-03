@@ -182,12 +182,31 @@ pub fn populate(app: &mut ZaloApp, view: &str) {
 
     let open = |app: &mut ZaloApp, t: &ThreadRef| app.active_thread = Some(t.clone());
     match view {
-        "chat" | "composer" => {
+        "chat" | "composer" | "chat:search" => {
             open(app, &linh);
             if view == "composer" {
                 app.composer_text = "Hẹn gặp lại".to_string();
                 app.composer_panel = ComposerPanel::Emoji;
+            } else if view == "chat:search" {
+                app.in_chat_search_open = true;
+                app.in_chat_search_query = "hoa".to_string();
+                app.in_chat_search_cursor = 0;
             }
+        }
+        "chat:otp" => {
+            let mut missed_call = msg(&bank, "b0", ("bank", "VCB Digibank"), false, 15, "");
+            missed_call.attachment = Some(Attachment {
+                kind: Some("call".to_string()),
+                call: Some(crate::models::CallLogInfo {
+                    video: false,
+                    missed: true,
+                    outgoing: false,
+                }),
+                ..Default::default()
+            });
+            let bank_msg = app.threads[3].last_message.clone().unwrap();
+            app.messages_by_thread.insert(bank.key(), vec![missed_call, bank_msg]);
+            open(app, &bank);
         }
         "group" => open(app, &team),
         "info" => {
