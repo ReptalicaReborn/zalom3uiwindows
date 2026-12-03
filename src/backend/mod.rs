@@ -7,6 +7,8 @@
 pub mod backup;
 pub mod call_media;
 pub mod core_manager;
+pub mod daemon;
+pub mod daemon_ipc;
 pub mod events;
 pub mod export;
 pub mod media_cache;
@@ -24,6 +26,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -71,7 +74,8 @@ pub enum BackendEvent {
 }
 
 /// On-disk storage usage grouped into Messages, Media Cache, Logs, and Other.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StorageBreakdown {
     pub messages_bytes: u64,
     pub media_cache_bytes: u64,
@@ -221,38 +225,7 @@ impl DesktopBackend {
 
     /// Enables or disables launch-at-login (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows).
     pub fn set_autostart(&self, enabled: bool, start_minimized: bool) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
-            use winreg::RegKey;
-
-            let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-            let run_key = hkcu
-                .open_subkey_with_flags(
-                    "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                    KEY_WRITE,
-                )
-                .map_err(|e| format!("Failed to open Windows Run registry key: {e}"))?;
-
-            if enabled {
-                let exe = std::env::current_exe()
-                    .map_err(|e| format!("Failed to locate current executable: {e}"))?;
-                let cmd = format_autostart_command(&exe, start_minimized);
-                run_key
-                    .set_value("Zalom3UI", &cmd)
-                    .map_err(|e| format!("Failed to write Windows autostart entry: {e}"))?;
-            } else if let Err(err) = run_key.delete_value("Zalom3UI") {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    return Err(format!("Failed to remove Windows autostart entry: {err}"));
-                }
-            }
-            Ok(())
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (enabled, start_minimized);
-            Ok(())
-        }
+        apply_windows_autostart(enabled, start_minimized)
     }
 
     /// Reads the OS accent color (`#RRGGBB`) on Windows DWM, or `None` elsewhere.
@@ -450,57 +423,7 @@ impl DesktopBackend {
     /// - `*.log` / `*.jsonl` -> `logs_bytes`
     /// - remaining files -> `other_bytes`
     pub fn storage_breakdown(&self) -> StorageBreakdown {
-        let root_dir = self.core.root_dir();
-        let messages_dir = root_dir.join("zalo").join("messages");
-        let media_cache_dir = self.media_cache.cache_dir();
-        let (media_cache_bytes, media_cache_files) = self.media_cache.disk_stats();
-
-        let mut breakdown = StorageBreakdown {
-            media_cache_bytes,
-            media_cache_files,
-            ..StorageBreakdown::default()
-        };
-
-        fn walk(
-            dir: &Path,
-            messages_dir: &Path,
-            media_cache_dir: &Path,
-            out: &mut StorageBreakdown,
-        ) {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path == media_cache_dir {
-                    continue;
-                }
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_dir() {
-                    walk(&path, messages_dir, media_cache_dir, out);
-                } else if ft.is_file() {
-                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    if path.starts_with(messages_dir) {
-                        out.messages_bytes = out.messages_bytes.saturating_add(size);
-                    } else if path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|ext| {
-                            ext.eq_ignore_ascii_case("log") || ext.eq_ignore_ascii_case("jsonl")
-                        })
-                    {
-                        out.logs_bytes = out.logs_bytes.saturating_add(size);
-                    } else {
-                        out.other_bytes = out.other_bytes.saturating_add(size);
-                    }
-                }
-            }
-        }
-
-        walk(root_dir, &messages_dir, media_cache_dir, &mut breakdown);
-        breakdown
+        compute_storage_breakdown(self.core.root_dir(), &self.media_cache)
     }
 
     /// Clears the in-memory and on-disk media cache, returning total disk bytes freed.
@@ -600,6 +523,99 @@ impl DesktopBackend {
     }
 }
 
+/// Applies launch-at-login (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows).
+pub(crate) fn apply_windows_autostart(enabled: bool, start_minimized: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+        use winreg::RegKey;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let run_key = hkcu
+            .open_subkey_with_flags(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                KEY_WRITE,
+            )
+            .map_err(|e| format!("Failed to open Windows Run registry key: {e}"))?;
+
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Failed to locate current executable: {e}"))?;
+            let cmd = format_autostart_command(&exe, start_minimized);
+            run_key
+                .set_value("Zalom3UI", &cmd)
+                .map_err(|e| format!("Failed to write Windows autostart entry: {e}"))?;
+        } else if let Err(err) = run_key.delete_value("Zalom3UI") {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("Failed to remove Windows autostart entry: {err}"));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (enabled, start_minimized);
+        Ok(())
+    }
+}
+
+/// Computes an on-disk storage breakdown across the app root directory.
+pub(crate) fn compute_storage_breakdown(
+    root_dir: &Path,
+    media_cache: &media_cache::MediaCache,
+) -> StorageBreakdown {
+    let messages_dir = root_dir.join("zalo").join("messages");
+    let media_cache_dir = media_cache.cache_dir();
+    let (media_cache_bytes, media_cache_files) = media_cache.disk_stats();
+
+    let mut breakdown = StorageBreakdown {
+        media_cache_bytes,
+        media_cache_files,
+        ..StorageBreakdown::default()
+    };
+
+    fn walk(
+        dir: &Path,
+        messages_dir: &Path,
+        media_cache_dir: &Path,
+        out: &mut StorageBreakdown,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == media_cache_dir {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                walk(&path, messages_dir, media_cache_dir, out);
+            } else if ft.is_file() {
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if path.starts_with(messages_dir) {
+                    out.messages_bytes = out.messages_bytes.saturating_add(size);
+                } else if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("log") || ext.eq_ignore_ascii_case("jsonl")
+                    })
+                {
+                    out.logs_bytes = out.logs_bytes.saturating_add(size);
+                } else {
+                    out.other_bytes = out.other_bytes.saturating_add(size);
+                }
+            }
+        }
+    }
+
+    walk(root_dir, &messages_dir, media_cache_dir, &mut breakdown);
+    breakdown
+}
+
 /// Formats the Windows Run registry command line for launching Zalỏ at sign-in.
 pub fn format_autostart_command(exe_path: &Path, start_minimized: bool) -> String {
     if start_minimized {
@@ -609,7 +625,7 @@ pub fn format_autostart_command(exe_path: &Path, start_minimized: bool) -> Strin
     }
 }
 
-fn maybe_append_image_dimensions(
+pub(crate) fn maybe_append_image_dimensions(
     path_and_query: &str,
     content_type: &str,
     file_path: &Path,

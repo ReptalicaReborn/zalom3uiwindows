@@ -24,7 +24,7 @@ use futures_util::StreamExt;
 use qrcode::render::svg;
 use qrcode::QrCode;
 use rand::RngCore;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -40,7 +40,7 @@ const MAX_RELAY_BODY_BYTES: usize = 100 * 1024 * 1024; // 100 MiB
 const WS_HEARTBEAT_SECS: u64 = 30;
 
 /// A candidate URL where an Android client can reach this desktop relay.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayUrlDto {
     pub label: String,
@@ -48,7 +48,7 @@ pub struct RelayUrlDto {
 }
 
 /// Pairing URI and crisp SVG QR code returned by `relay_get_qr`.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayQrDto {
     pub pairing_uri: String,
@@ -56,7 +56,7 @@ pub struct RelayQrDto {
 }
 
 /// Complete live relay status returned by `relay_get_status` and `relay_configure`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayStatusDto {
     pub enabled: bool,
@@ -382,6 +382,24 @@ pub fn detect_relay_urls(port: u16, custom_url: Option<&str>) -> Vec<RelayUrlDto
     urls
 }
 
+/// Strict constant-time Bearer token check used by local daemon IPC.
+/// Rejects empty expected tokens and ignores query parameters (header-only).
+pub fn verify_strict_bearer_token(expected_token: &str, auth_header: Option<&str>) -> bool {
+    if expected_token.is_empty() {
+        return false;
+    }
+    let Some(header_val) = auth_header else {
+        return false;
+    };
+    let trimmed = header_val.trim();
+    if trimmed.len() <= 7 || !trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        return false;
+    }
+    let expected_bytes = expected_token.as_bytes();
+    let candidate = trimmed[7..].trim().as_bytes();
+    candidate.len() == expected_bytes.len() && bool::from(candidate.ct_eq(expected_bytes))
+}
+
 /// Constant-time token verification checking `Authorization: Bearer <token>` or `?token=<token>`.
 pub fn verify_relay_auth(
     expected_token: &str,
@@ -393,20 +411,11 @@ pub fn verify_relay_auth(
         return is_loopback_host(bind_host);
     }
 
-    let expected_bytes = expected_token.as_bytes();
-
-    if let Some(header_val) = auth_header {
-        let trimmed = header_val.trim();
-        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-            let candidate = trimmed[7..].trim().as_bytes();
-            if candidate.len() == expected_bytes.len()
-                && bool::from(candidate.ct_eq(expected_bytes))
-            {
-                return true;
-            }
-        }
+    if verify_strict_bearer_token(expected_token, auth_header) {
+        return true;
     }
 
+    let expected_bytes = expected_token.as_bytes();
     if let Some(query) = raw_query {
         for (k, v) in form_urlencoded::parse(query.as_bytes()) {
             if k == "token" {
@@ -478,14 +487,15 @@ async fn relay_auth_middleware(
     res
 }
 
-async fn proxy_api(
-    State(state): State<RelayAppState>,
+/// Forwards an HTTP `/api/*` request directly into the in-process `EmbeddedCore`.
+pub(crate) async fn proxy_core_api(
+    core_mgr: &CoreManager,
     method: axum::http::Method,
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(core) = state.core_mgr.current() else {
+    let Some(core) = core_mgr.current() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "Embedded core is not running" })),
@@ -517,6 +527,16 @@ async fn proxy_api(
     }
 }
 
+async fn proxy_api(
+    State(state): State<RelayAppState>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy_core_api(&state.core_mgr, method, uri, headers, body).await
+}
+
 struct ClientCountGuard(Arc<AtomicUsize>);
 
 impl ClientCountGuard {
@@ -536,10 +556,19 @@ async fn proxy_ws_events(State(state): State<RelayAppState>, ws: WebSocketUpgrad
     ws.on_upgrade(move |socket| handle_ws_events(socket, state))
 }
 
-async fn handle_ws_events(mut socket: WebSocket, state: RelayAppState) {
+async fn handle_ws_events(socket: WebSocket, state: RelayAppState) {
     let _guard = ClientCountGuard::new(Arc::clone(&state.connected_clients));
+    proxy_core_ws_events(socket, state.core_mgr, state.shutdown_rx, "Relay shutting down").await;
+}
 
-    let Some(core) = state.core_mgr.current() else {
+/// Bridges a WebSocket connection to `EmbeddedCore::events()` until closed or shutdown.
+pub(crate) async fn proxy_core_ws_events(
+    mut socket: WebSocket,
+    core_mgr: Arc<CoreManager>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_reason: &'static str,
+) {
+    let Some(core) = core_mgr.current() else {
         let _ = socket
             .send(Message::Close(Some(CloseFrame {
                 code: 1013,
@@ -550,7 +579,6 @@ async fn handle_ws_events(mut socket: WebSocket, state: RelayAppState) {
     };
 
     let events = core.events();
-    let mut shutdown_rx = state.shutdown_rx.clone();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(WS_HEARTBEAT_SECS));
     heartbeat.tick().await;
 
@@ -589,7 +617,7 @@ async fn handle_ws_events(mut socket: WebSocket, state: RelayAppState) {
             _ = shutdown_rx.changed() => {
                 let _ = socket.send(Message::Close(Some(CloseFrame {
                     code: 1001,
-                    reason: "Relay shutting down".into(),
+                    reason: shutdown_reason.into(),
                 }))).await;
                 break;
             }
@@ -599,11 +627,19 @@ async fn handle_ws_events(mut socket: WebSocket, state: RelayAppState) {
 }
 
 async fn proxy_ws_call_audio(State(state): State<RelayAppState>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| handle_ws_call_audio(socket, state))
+    ws.on_upgrade(move |socket| {
+        proxy_core_ws_call_audio(socket, state.core_mgr, state.shutdown_rx, "Relay shutting down")
+    })
 }
 
-async fn handle_ws_call_audio(mut socket: WebSocket, state: RelayAppState) {
-    let Some(core) = state.core_mgr.current() else {
+/// Bridges a binary WebSocket connection to `EmbeddedCore::open_audio()` for voice/video call frames.
+pub(crate) async fn proxy_core_ws_call_audio(
+    mut socket: WebSocket,
+    core_mgr: Arc<CoreManager>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_reason: &'static str,
+) {
+    let Some(core) = core_mgr.current() else {
         let _ = socket
             .send(Message::Close(Some(CloseFrame {
                 code: 1013,
@@ -626,7 +662,6 @@ async fn handle_ws_call_audio(mut socket: WebSocket, state: RelayAppState) {
         }
     };
 
-    let mut shutdown_rx = state.shutdown_rx.clone();
     loop {
         tokio::select! {
             poll = audio.next(Duration::from_secs(10)) => {
@@ -664,7 +699,7 @@ async fn handle_ws_call_audio(mut socket: WebSocket, state: RelayAppState) {
             _ = shutdown_rx.changed() => {
                 let _ = socket.send(Message::Close(Some(CloseFrame {
                     code: 1001,
-                    reason: "Relay shutting down".into(),
+                    reason: shutdown_reason.into(),
                 }))).await;
                 break;
             }
