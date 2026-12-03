@@ -16,8 +16,8 @@ use gpui_kit::{
 use crate::models::{ChatAccent, ThemeMode};
 use crate::ui::icons::{
     svg_icon, svg_raw, ICON_BACK, ICON_CHAT, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLOUD, ICON_CODE,
-    ICON_COMPUTER, ICON_COPY, ICON_DELETE, ICON_EXTRAS, ICON_LOCK, ICON_PALETTE, ICON_PEOPLE,
-    ICON_QR_CODE, ICON_SHIELD, ICON_SYNC, ICON_UNMUTE,
+    ICON_COMPUTER, ICON_COPY, ICON_DELETE, ICON_DOWNLOAD, ICON_EXTRAS, ICON_LOCK, ICON_PALETTE,
+    ICON_PEOPLE, ICON_QR_CODE, ICON_SHIELD, ICON_SYNC, ICON_UNMUTE,
 };
 use crate::ui::motion::{self, Enter};
 use crate::ui::runtime::InputOptions;
@@ -1399,6 +1399,8 @@ fn action_row(
 }
 
 fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> AnyElement {
+    use crate::backend::updater::{is_portable_install, UpdateState, CURRENT_VERSION};
+
     let name = app.status.own_name.clone().unwrap_or_else(|| "Not signed in".to_string());
     let id = app.status.own_id.clone().unwrap_or_else(|| "—".to_string());
     let items = vec![
@@ -1431,7 +1433,175 @@ fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) ->
             p,
         ),
     ];
-    page_col(vec![header("Account", p), group(items, app, p, cx)])
+
+    let mode_tag = if is_portable_install() { "Portable" } else { "Installer" };
+    let (status_line, notes_opt, update_actions) = match &app.update_state {
+        UpdateState::Idle => (
+            format!("Zalỏ v{CURRENT_VERSION} ({mode_tag}) · Checks GitHub Releases with SHA-256 verification"),
+            None,
+            row().gap(px(8.0)).child(small_button(
+                "settings-update-check",
+                Some(ICON_SYNC),
+                "Check for updates",
+                ButtonKind::Tonal,
+                p,
+                app,
+                Message::CheckForUpdates,
+                cx,
+            )),
+        ),
+        UpdateState::Checking => (
+            format!("Zalỏ v{CURRENT_VERSION} ({mode_tag}) · Checking GitHub Releases…"),
+            None,
+            row().gap(px(8.0)).child(
+                small_button(
+                    "settings-update-checking",
+                    Some(ICON_SYNC),
+                    "Checking…",
+                    ButtonKind::Outlined,
+                    p,
+                    app,
+                    Message::Noop,
+                    cx,
+                ),
+            ),
+        ),
+        UpdateState::UpToDate { latest_version } => (
+            format!("Up to date — Zalỏ v{CURRENT_VERSION} (latest v{latest_version})"),
+            None,
+            row().gap(px(8.0)).child(small_button(
+                "settings-update-recheck",
+                Some(ICON_SYNC),
+                "Check again",
+                ButtonKind::Outlined,
+                p,
+                app,
+                Message::CheckForUpdates,
+                cx,
+            )),
+        ),
+        UpdateState::Available(info) => {
+            let sha_note = if info.expected_sha256.is_some() {
+                "SHA-256 verified"
+            } else {
+                "GitHub Releases"
+            };
+            let mut btns = row().flex_wrap().gap(px(8.0));
+            if info.download_url.is_some() {
+                btns = btns.child(small_button(
+                    "settings-update-download",
+                    Some(ICON_DOWNLOAD),
+                    "Download",
+                    ButtonKind::Filled,
+                    p,
+                    app,
+                    Message::DownloadUpdate,
+                    cx,
+                ));
+            }
+            btns = btns.child(small_button(
+                "settings-update-notes",
+                None,
+                "Release page",
+                ButtonKind::Outlined,
+                p,
+                app,
+                Message::OpenExternalUrl(info.html_url.clone()),
+                cx,
+            ));
+            (
+                format!("Update available: v{} ({sha_note})", info.version),
+                (!info.notes.trim().is_empty()).then(|| info.notes.clone()),
+                btns,
+            )
+        }
+        UpdateState::Downloading { version } => (
+            format!("Downloading v{version} and verifying SHA-256…"),
+            None,
+            row().gap(px(8.0)).child(small_button(
+                "settings-update-dl-busy",
+                Some(ICON_DOWNLOAD),
+                "Downloading…",
+                ButtonKind::Outlined,
+                p,
+                app,
+                Message::Noop,
+                cx,
+            )),
+        ),
+        UpdateState::ReadyToInstall {
+            version,
+            sha256_verified,
+            is_portable,
+            ..
+        } => {
+            let tag = if *sha256_verified { "SHA-256 verified" } else { "Downloaded" };
+            let btn_label = if *is_portable { "Open ZIP folder" } else { "Run installer" };
+            (
+                format!("v{version} ready ({tag})"),
+                None,
+                row().gap(px(8.0)).child(small_button(
+                    "settings-update-launch",
+                    Some(ICON_DOWNLOAD),
+                    btn_label,
+                    ButtonKind::Filled,
+                    p,
+                    app,
+                    Message::LaunchUpdate,
+                    cx,
+                )),
+            )
+        }
+        UpdateState::Error(err) => (
+            format!("Update check failed: {err}"),
+            None,
+            row().gap(px(8.0)).child(small_button(
+                "settings-update-retry",
+                Some(ICON_SYNC),
+                "Retry",
+                ButtonKind::Tonal,
+                p,
+                app,
+                Message::CheckForUpdates,
+                cx,
+            )),
+        ),
+    };
+
+    let mut update_card = body(14.0)
+        .gap(px(8.0))
+        .child(
+            row()
+                .w_full()
+                .gap(px(12.0))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(ty::body_large("App updates").text_color(p.on_surface))
+                        .child(ty::body_medium(status_line).text_color(p.on_surface_variant)),
+                )
+                .child(update_actions),
+        );
+    if let Some(notes) = notes_opt {
+        update_card = update_card.child(
+            div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(12.0))
+                .bg(p.surface_container_highest)
+                .child(ty::body_small(notes).text_color(p.on_surface_variant)),
+        );
+    }
+
+    page_col(vec![
+        header("Account", p),
+        group(items, app, p, cx),
+        header("Updates", p),
+        group(vec![Item::Body(update_card.into_any_element())], app, p, cx),
+    ])
 }
 
 // ============================================================================

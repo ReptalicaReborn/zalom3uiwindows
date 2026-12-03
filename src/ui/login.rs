@@ -41,6 +41,13 @@ thread_local! {
     static QR_CACHE: RefCell<Option<(u64, Option<Picture>)>> = const { RefCell::new(None) };
 }
 
+/// Drops any cached decoded QR image (called when hiding to Eco Tray).
+pub fn clear_qr_cache() {
+    QR_CACHE.with(|cache| {
+        *cache.borrow_mut() = None;
+    });
+}
+
 fn url_key(url: &str) -> u64 {
     let mut h = DefaultHasher::new();
     url.hash(&mut h);

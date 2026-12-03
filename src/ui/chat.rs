@@ -32,9 +32,9 @@ use crate::models::{
 use crate::ui::composer;
 use crate::ui::icons::{
     delivery_icon_svg, svg_icon, svg_raw, ICON_BACK, ICON_BOOKMARK, ICON_CALL, ICON_CHECK_CIRCLE,
-    ICON_CLOSE, ICON_COPY, ICON_DELETE, ICON_FORWARD, ICON_MIC, ICON_MORE_VERT, ICON_PHOTO,
-    ICON_PIN_OUTLINED, ICON_POLL, ICON_RADIO_UNCHECKED, ICON_RECORD, ICON_REMINDER, ICON_REPLY,
-    ICON_SEARCH, ICON_TRANSLATE, ICON_UNDO, ICON_VIDEOCAM,
+    ICON_CLOSE, ICON_COPY, ICON_DELETE, ICON_FORWARD, ICON_MORE_VERT, ICON_PAUSE, ICON_PHOTO,
+    ICON_PIN_OUTLINED, ICON_PLAY, ICON_POLL, ICON_RADIO_UNCHECKED, ICON_RECORD, ICON_REMINDER,
+    ICON_REPLY, ICON_SEARCH, ICON_TRANSLATE, ICON_UNDO, ICON_VIDEOCAM,
 };
 use crate::ui::motion::{self, Motion};
 use crate::ui::runtime::InputOptions;
@@ -2548,43 +2548,99 @@ fn view_attachment(
         .into_any_element(),
 
         "voice" => {
-            let dur = att.duration.unwrap_or(0).max(0) as u64 / 1000;
+            let att_dur_ms = att.duration.unwrap_or(0).max(0) as u64;
             let href = att.href.clone().unwrap_or_default();
+            let snap = app.backend.voice_player.snapshot();
+            let is_this = snap.msg_id.as_deref() == Some(msg.id.as_str());
+            let is_playing = is_this && snap.playing;
+            let is_loading = is_this && snap.loading;
+            let total_ms = if is_this && snap.duration_ms > 0 {
+                snap.duration_ms
+            } else {
+                att_dur_ms
+            };
+            let pos_ms = if is_this { snap.position_ms } else { 0 };
+            let progress = if total_ms > 0 {
+                (pos_ms as f32 / total_ms as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
             let play_bg = if msg.is_self {
                 p.chat.on_outgoing
             } else {
                 p.chat.chat_bg
             };
+            let play_icon = if is_playing { ICON_PAUSE } else { ICON_PLAY };
             let play_btn = filled_icon_button(
                 SharedString::from(format!("voice-play-{}", msg.id)),
-                ICON_MIC,
+                play_icon,
                 40.0,
                 play_bg,
                 p.chat.outgoing,
                 if href.is_empty() {
                     Message::Noop
                 } else {
-                    Message::OpenExternalUrl(href.clone())
+                    Message::ToggleVoicePlayback {
+                        msg_id: msg.id.clone(),
+                        url: href.clone(),
+                        duration_ms: att_dur_ms,
+                    }
                 },
                 cx,
             )
             .disabled(href.is_empty())
             .motion(motion);
 
-            row()
+            let track = div()
+                .w(px(164.0))
+                .h(px(4.0))
+                .rounded_full()
+                .bg(with_alpha(fg, 0.22))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(if is_loading { 0.35 } else { progress }))
+                        .rounded_full()
+                        .bg(fg),
+                );
+
+            let time_label = if is_loading {
+                "Loading voice…".to_string()
+            } else if is_this {
+                format!(
+                    "{} / {}",
+                    format_duration_secs(pos_ms / 1000),
+                    format_duration_secs(total_ms / 1000)
+                )
+            } else {
+                format!("Voice message · {}", format_duration_secs(total_ms / 1000))
+            };
+
+            let mut card = row()
                 .gap(px(10.0))
                 .child(stop_bubble_click(play_btn))
                 .child(
                     col()
-                        .gap(px(1.0))
-                        .child(
-                            ty::body_medium("Voice message")
-                                .font_weight(MEDIUM)
-                                .text_color(fg),
-                        )
-                        .child(ty::label_small(format_duration_secs(dur)).text_color(sub)),
-                )
-                .into_any_element()
+                        .gap(px(5.0))
+                        .child(track)
+                        .child(ty::label_small(time_label).text_color(sub)),
+                );
+
+            if is_playing || is_loading {
+                // Keep progress bar and elapsed clock refreshing ~6 times/sec while playing,
+                // costing zero frames when idle.
+                card = card.child(div().size(px(0.0)).with_animation(
+                    SharedString::from(format!("voice-tick-{}", msg.id)),
+                    Animation::new(Duration::from_millis(500))
+                        .repeat()
+                        .with_max_fps(6.0),
+                    |el, _| el,
+                ));
+            }
+
+            card.into_any_element()
         }
 
         "file" => {

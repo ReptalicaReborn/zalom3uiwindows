@@ -230,7 +230,11 @@ impl ZaloApp {
         let now = now_ms();
         let typing = self.typing_by_thread.values().any(|(_, ts)| now - ts < 6_000);
         let call_clock = self.active_call.as_ref().is_some_and(|c| c.state == "connected");
-        if self.toast.is_some() || typing || self.recording_voice || call_clock {
+        let voice_active = {
+            let snap = self.backend.voice_player.snapshot();
+            snap.playing || snap.loading
+        };
+        if self.toast.is_some() || typing || self.recording_voice || call_clock || voice_active {
             return Some(Duration::from_secs(1));
         }
         if self.app_lock_armed() && !self.app_locked {
@@ -297,22 +301,40 @@ impl ZaloApp {
         }
     }
 
-    /// Hidden to the tray: drop what can be rebuilt (from the disk cache or the in-process core) once
-    /// the window is back, then let Windows take back the RAM the app isn't touching.
+    /// Hidden to the tray: drop every rebuildable UI buffer (decoded pictures, raster SVGs, QR
+    /// cache, inactive chats, list state), compact process heaps so Windows decommits freed pages
+    /// from Commit Size, and trim the working set.
     pub(crate) fn release_memory_for_tray(&mut self) -> Task<Message> {
-        // Decoded pictures are most of the picture memory (closing the window already freed their
-        // GPU textures); the media cache's RAM copies duplicate ours.
+        self.backend.voice_player.stop();
+        // Drop RAM copies in MediaCache (disk cache stays intact for fast reopen).
         self.backend.media_cache.clear_memory();
-        // Photos, stickers and other large pictures go; small ones (avatars) stay, so the list doesn't
-        // flash initials on return. `reload_images_on_screen` reads the dropped ones back from disk.
-        self.pictures.retain(|d| d.bytes <= 64 * 1024);
-        // The window's GPU textures close with it.
+        // Drop all decoded CPU-side BGRA picture buffers and pending GPU releases; visible avatars
+        // and photos reload from local disk cache in a few milliseconds when the window returns.
+        self.pictures.clear();
         self.pictures.forget_textures();
-        // Other chats' messages and details are fetched again from the core when opened.
+        self.image_inflight.clear();
+        self.image_inflight.shrink_to_fit();
+        crate::ui::icons::clear_raster_svg_cache();
+        crate::ui::login::clear_qr_cache();
+
+        // Drop inactive chats and transient UI caches, then shrink backing heap allocations.
         let keep = self.active_thread.as_ref().map(ThreadRef::key);
         self.messages_by_thread.retain(|k, _| keep.as_ref() == Some(k));
+        self.messages_by_thread.shrink_to_fit();
         self.thread_info.retain(|k, _| keep.as_ref() == Some(k));
-        // Give the hide a moment to finish, so the trim isn't undone by the last frame.
+        self.thread_info.shrink_to_fit();
+        self.search_hits.clear();
+        self.search_hits.shrink_to_fit();
+        self.sticker_results.clear();
+        self.sticker_results.shrink_to_fit();
+        self.debug_log_text.clear();
+        self.debug_log_text.shrink_to_fit();
+        self.last_modal = None;
+        self.last_open_thread = None;
+        self.chat_list.reset(0);
+        self.chat_list_rows.set((usize::MAX, 0));
+
+        // Give the window teardown a moment to finish, then compact heaps (decommit) and trim.
         Task::perform(
             async {
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -3710,6 +3732,186 @@ impl ZaloApp {
                 }
                 Task::none()
             }
+            // ---- Inline voice note playback ----
+            Message::ToggleVoicePlayback {
+                msg_id,
+                url,
+                duration_ms,
+            } => {
+                if self.backend.voice_player.toggle_pause_if_active(&msg_id) {
+                    return Task::none();
+                }
+                if url.trim().is_empty() {
+                    self.show_toast("Voice note has no audio URL.");
+                    return Task::none();
+                }
+                let gen = self
+                    .backend
+                    .voice_player
+                    .begin_loading(msg_id.clone(), duration_ms);
+                let cache = std::sync::Arc::clone(&self.backend.media_cache);
+                let player = std::sync::Arc::clone(&self.backend.voice_player);
+                let preferred_out = self.selected_output_device.clone();
+                Task::perform(
+                    async move {
+                        let bytes = match cache.fetch_bytes(&url).await {
+                            Ok(b) => b,
+                            Err(e) => {
+                                player.fail_loading(gen);
+                                return Err(format!("Failed to fetch voice note: {e}"));
+                            }
+                        };
+                        let ext = crate::backend::voice_player::infer_audio_extension(&url)
+                            .map(str::to_string);
+                        let decoded = tokio::task::spawn_blocking(move || {
+                            crate::backend::voice_player::decode_audio_bytes(
+                                &bytes,
+                                ext.as_deref(),
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("Voice decoder task failed: {e}"))
+                        .and_then(|r| r);
+                        match decoded {
+                            Ok(audio) => {
+                                if let Err(e) =
+                                    player.play_decoded(gen, msg_id, audio, preferred_out.as_deref())
+                                {
+                                    player.fail_loading(gen);
+                                    return Err(e);
+                                }
+                                Ok(())
+                            }
+                            Err(e) => {
+                                player.fail_loading(gen);
+                                Err(e)
+                            }
+                        }
+                    },
+                    Message::VoicePlaybackResult,
+                )
+            }
+            Message::VoicePlaybackResult(res) => {
+                if let Err(err) = res {
+                    self.show_toast(err);
+                }
+                Task::none()
+            }
+            Message::StopVoicePlayback => {
+                self.backend.voice_player.stop();
+                Task::none()
+            }
+
+            // ---- In-app GitHub Releases auto-updater ----
+            Message::CheckForUpdates => {
+                if matches!(
+                    self.update_state,
+                    crate::backend::updater::UpdateState::Checking
+                        | crate::backend::updater::UpdateState::Downloading { .. }
+                ) {
+                    return Task::none();
+                }
+                self.update_state = crate::backend::updater::UpdateState::Checking;
+                let client = self.backend.http_client();
+                let portable = crate::backend::updater::is_portable_install();
+                Task::perform(
+                    async move {
+                        crate::backend::updater::check_latest_release(&client, portable).await
+                    },
+                    Message::UpdateChecked,
+                )
+            }
+            Message::UpdateChecked(res) => {
+                match res {
+                    Ok(info) => {
+                        if info.has_update {
+                            self.show_toast(format!("Update available: v{}", info.version));
+                            self.update_state =
+                                crate::backend::updater::UpdateState::Available(info);
+                        } else {
+                            self.show_toast(format!(
+                                "You're up to date (v{})",
+                                crate::backend::updater::CURRENT_VERSION
+                            ));
+                            self.update_state = crate::backend::updater::UpdateState::UpToDate {
+                                latest_version: info.version,
+                            };
+                        }
+                    }
+                    Err(err) => {
+                        self.show_toast(err.clone());
+                        self.update_state = crate::backend::updater::UpdateState::Error(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::DownloadUpdate => {
+                let info = match &self.update_state {
+                    crate::backend::updater::UpdateState::Available(info) => info.clone(),
+                    _ => return Task::none(),
+                };
+                let version = info.version.clone();
+                let is_portable = info.is_portable;
+                self.update_state = crate::backend::updater::UpdateState::Downloading {
+                    version: version.clone(),
+                };
+                let client = self.backend.http_client();
+                Task::perform(
+                    async move {
+                        let res =
+                            crate::backend::updater::download_and_verify_release(&client, &info)
+                                .await;
+                        (version, is_portable, res)
+                    },
+                    |(version, is_portable, res)| Message::UpdateDownloaded {
+                        version,
+                        is_portable,
+                        res,
+                    },
+                )
+            }
+            Message::UpdateDownloaded {
+                version,
+                is_portable,
+                res,
+            } => {
+                match res {
+                    Ok((path, sha256_verified)) => {
+                        let note = if sha256_verified {
+                            format!("Downloaded v{version} (SHA-256 verified)")
+                        } else {
+                            format!("Downloaded v{version}")
+                        };
+                        self.show_toast(note);
+                        self.update_state = crate::backend::updater::UpdateState::ReadyToInstall {
+                            version,
+                            path,
+                            sha256_verified,
+                            is_portable,
+                        };
+                    }
+                    Err(err) => {
+                        self.show_toast(err.clone());
+                        self.update_state = crate::backend::updater::UpdateState::Error(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::LaunchUpdate => {
+                if let crate::backend::updater::UpdateState::ReadyToInstall {
+                    path,
+                    is_portable,
+                    ..
+                } = &self.update_state
+                {
+                    match crate::backend::updater::launch_downloaded_update(path, *is_portable) {
+                        Ok(msg) => self.show_toast(msg),
+                        Err(err) => self.show_toast(err),
+                    }
+                }
+                Task::none()
+            }
+
             Message::ActionResult(res) => {
                 match res {
                     Ok(msg) => {
@@ -3749,19 +3951,36 @@ impl ZaloApp {
     }
 }
 
-/// Asks Windows to take back the RAM pages the app isn't touching (`SetProcessWorkingSetSize` with
-/// -1/-1, the same as `EmptyWorkingSet`). Nothing is freed from the app's point of view: pages it
-/// touches again come back in, from RAM's standby list or the page file. Used while hidden to the tray.
+/// Compacts all Windows process heaps so freed memory segments are decommitted back to the OS
+/// (lowering **Commit Size**), then trims untouched pages from the **Working Set**.
 fn trim_working_set() {
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]
         extern "system" {
             fn GetCurrentProcess() -> isize;
+            fn GetProcessHeap() -> isize;
+            fn GetProcessHeaps(number_of_heaps: u32, process_heaps: *mut isize) -> u32;
+            fn HeapCompact(h_heap: isize, dw_flags: u32) -> usize;
             fn SetProcessWorkingSetSize(process: isize, minimum: usize, maximum: usize) -> i32;
         }
-        // SAFETY: Win32 calls on this process's own pseudo-handle; (SIZE_T)-1 for both means "trim".
+        // SAFETY: Standard Win32 kernel32 calls on this process's own heaps & pseudo-handle.
         unsafe {
+            let count = GetProcessHeaps(0, std::ptr::null_mut());
+            if count > 0 && count <= 256 {
+                let mut heaps = vec![0isize; count as usize];
+                let got = GetProcessHeaps(count, heaps.as_mut_ptr());
+                for &h in heaps.iter().take(got as usize) {
+                    if h != 0 {
+                        HeapCompact(h, 0);
+                    }
+                }
+            } else {
+                let h = GetProcessHeap();
+                if h != 0 {
+                    HeapCompact(h, 0);
+                }
+            }
             SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         }
     }

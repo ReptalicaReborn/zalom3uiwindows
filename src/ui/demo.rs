@@ -209,8 +209,16 @@ pub fn populate(app: &mut ZaloApp, view: &str) {
                 }),
                 ..Default::default()
             });
+            let mut voice_note = msg(&bank, "b_voice", ("bank", "VCB Digibank"), false, 10, "");
+            voice_note.attachment = Some(Attachment {
+                kind: Some("voice".to_string()),
+                href: Some("https://cdn.example/voice.m4a".to_string()),
+                duration: Some(15_000),
+                ..Default::default()
+            });
             let bank_msg = app.threads[3].last_message.clone().unwrap();
-            app.messages_by_thread.insert(bank.key(), vec![missed_call, bank_msg]);
+            app.messages_by_thread
+                .insert(bank.key(), vec![missed_call, voice_note, bank_msg]);
             open(app, &bank);
         }
         "group" => open(app, &team),

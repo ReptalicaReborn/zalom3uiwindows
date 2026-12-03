@@ -30,10 +30,11 @@ axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "stream"] }
 
-# Native 1:1 Voice & Video calls (WASAPI/ALSA + Pure-Rust Opus + Bundled OpenH264)
+# Native 1:1 Voice & Video calls + inline voice note playback (WASAPI/ALSA + Pure-Rust Opus + OpenH264 + Symphonia)
 cpal = "0.15"
 mousiki = "0.2.1"
 openh264 = "0.9"
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mp3", "pcm", "wav", "ogg", "vorbis"] }
 
 # Native desktop OS integration (System tray, file dialogs, clipboard text/image, toast notifications, links, single-instance)
 tray-icon = "0.19"
