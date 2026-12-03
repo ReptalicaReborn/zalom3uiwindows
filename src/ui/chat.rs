@@ -1,52 +1,59 @@
-//! Conversation pane, matching `ChatScreen.kt` on Android:
-//! - `TopAppBar` on the chat background: back arrow, 36px avatar + `titleMedium` name + presence/typing line
-//!   (click opens chat info), voice/video calls for 1:1, search (`Ctrl+F`) and the ⋮ chat menu (chat info).
+//! Conversation pane, matching `ChatScreen.kt` on Android — GPUI port:
+//! - `TopAppBar` on the chat background: back arrow, 36px avatar + `titleMedium` name + presence/typing
+//!   line (click opens chat info), voice/video calls for 1:1, search (`Ctrl+F`) and the ⋮ chat menu.
 //! - `SelectionTopBar` while selecting messages: close, "N selected", forward and delete.
-//! - In-chat search bar, pinned group notes banner.
-//! - Message list anchored to the bottom (like `reverseLayout`), 8px side padding, plain day headers,
-//!   grouped bubbles (`20px`/`4px` corners) up to 78% of the pane, time + checks on every bubble,
-//!   edge-to-edge photos with a time pill, stickers without a bubble, quote blocks with a bar,
-//!   reaction chips under the bubble, and a typing bubble.
+//! - Animated in-chat search bar (`n / N` counter, `↑`/`↓` navigation), pinned group notes banner.
+//! - Virtualized message list (`list(app.chat_list, ...)`) bottom-anchored to the newest message:
+//!   plain day headers, grouped bubbles (`20px`/`4px` corners) up to 78% of the pane, time + saved +
+//!   delivery checks, edge-to-edge photos & 2–9 photo album grids with a time pill, standalone stickers,
+//!   quote blocks with a bar, inline search highlights, interactive polls, call-back cards, OTP copy
+//!   chips, reaction chips under bubbles, and an animated typing bubble.
 //! - Click or right-click a message for the focused-message overlay: dimmed backdrop, reaction pill,
-//!   the bubble, and a floating toolbar (Reply, Copy, Forward, …, Recall, Delete for me).
-//! - Composer: filled `+` circle, a rounded field with emoji and sticker buttons (reply preview inside),
-//!   and a filled send / mic circle in the outgoing bubble color.
+//!   the elevated bubble, and a floating action toolbar (Reply, Copy, Forward, …, Recall, Delete for me).
+//! - Bottom composer delegated to [`crate::ui::composer::view_composer`].
 
-use iced::border::Radius;
-use iced::widget::text::Wrapping;
-use iced::widget::{
-    button, column, container, horizontal_space, image, mouse_area, opaque, rich_text, row,
-    scrollable, span, stack, text_input, Column,
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    div, img, list, px, relative, Animation, AnimationExt as _, AnyElement, Context, Div, Entity,
+    HighlightStyle, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ObjectFit,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, StyledText, Window,
 };
-use crate::ui::typography::text;
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Vector};
 
 use crate::models::{
     Attachment, ChatMessage, DeliveryState, PollDetail, ThreadSummary, QUICK_REACTIONS,
 };
+use crate::ui::composer;
 use crate::ui::icons::{
-    delivery_icon_svg, svg_icon, svg_raw, ICON_ADD, ICON_BACK, ICON_BOOKMARK,
-    ICON_CALL, ICON_CHECK_CIRCLE, ICON_CLOSE, ICON_COPY, ICON_DELETE,
-    ICON_EMOJI, ICON_FORWARD, ICON_MIC, ICON_MORE_VERT, ICON_PERSON, ICON_PHOTO,
-    ICON_PIN_OUTLINED, ICON_POLL, ICON_RECORD, ICON_REMINDER, ICON_REPLY, ICON_SCHEDULE,
-    ICON_SEARCH, ICON_SEND, ICON_STICKER, ICON_TRANSLATE, ICON_UNDO, ICON_VIDEOCAM,
+    delivery_icon_svg, svg_icon, svg_raw, ICON_BACK, ICON_BOOKMARK, ICON_CALL, ICON_CHECK_CIRCLE,
+    ICON_CLOSE, ICON_COPY, ICON_DELETE, ICON_FORWARD, ICON_MIC, ICON_MORE_VERT, ICON_PHOTO,
+    ICON_PIN_OUTLINED, ICON_POLL, ICON_RECORD, ICON_REMINDER, ICON_REPLY, ICON_SEARCH,
+    ICON_TRANSLATE, ICON_UNDO, ICON_VIDEOCAM,
 };
+use crate::ui::motion::{self, Motion};
+use crate::ui::runtime::InputOptions;
 use crate::ui::theme::{
-    bare_input_style, card_style, filled_icon_button_style, grouped_bubble_radius, hex,
-    icon_button_style, lerp_color, m3_scrollable_style, menu_item_button_style, pill_input_style,
-    sender_name_color, tonal_button_style, with_alpha, M3Palette,
+    elevation_shadow, grouped_bubble_radius, hex, sender_name_color, with_alpha, Color, M3Palette,
+    Radius,
 };
 use crate::ui::thread_list::list_pane_width;
-use crate::ui::typography::{self as ty, ITALIC, MEDIUM, SEMIBOLD};
-use crate::ui::widgets::{avatar_widget, cached_image, icon_btn, pill_chip, rounded_image};
-use crate::ui::{ComposerPanel, Message, ZaloApp};
+use crate::ui::typography::{self as ty, BOLD, MEDIUM, SEMIBOLD};
+use crate::ui::widgets::{
+    avatar, bare_input, button, col, filled_icon_button, hscroll_area, icon_button,
+    image_dimensions, pressable, rounded_image, row, spacer, with_radius, ButtonKind,
+};
+use crate::ui::{Message, ThreadInfoState, ZaloApp};
 use crate::utils::{
     compute_bubble_grouping, extract_otp_code, find_highlight_ranges, fold_for_search,
-    format_bytes, format_clock, format_day_divider, format_duration_secs, now_ms,
-    BubbleGroupFlags,
+    format_bytes, format_clock, format_day_divider, format_duration_secs, now_ms, BubbleGroupFlags,
 };
 
-/// Scrollable ID for the active chat message list (used by in-chat search `snap_to`).
+/// Scrollable ID for the active chat message list.
 pub const CHAT_MESSAGES_SCROLL_ID: &str = "chat-messages-scroll";
 
 /// Input ID for the in-chat search field (auto-focused on `Ctrl+F`).
@@ -66,11 +73,6 @@ const ICON_ARROW_UP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 
 /// Material Symbols Outlined `keyboard_arrow_down` (next / newer match).
 const ICON_ARROW_DOWN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg>"##;
-
-const QUICK_EMOJIS: [&str; 24] = [
-    "😀", "😂", "🥰", "😎", "🤔", "😭", "😡", "🙏", "👍", "👎", "❤️", "🔥", "🎉", "✨", "💯",
-    "🤝", "👏", "🙌", "😴", "🤯", "🥳", "😅", "👀", "☕",
-];
 
 /// Width of the chat info drawer (`chat_info.rs`).
 const INFO_DRAWER_WIDTH: f32 = 320.0;
@@ -185,8 +187,7 @@ pub fn step_search_cursor(current: usize, total: usize, forward: bool) -> usize 
     }
 }
 
-/// Computes `scrollable::RelativeOffset.y` for a bottom-anchored scrollable (`anchor_bottom()`).
-/// Under `Anchor::End`, `y = 0.0` is the newest message (bottom) and `y = 1.0` is the oldest (top).
+/// Computes a bottom-anchored relative scroll offset (`0.0` = newest/bottom, `1.0` = oldest/top).
 pub fn compute_anchor_bottom_relative_y(row_idx: usize, total_rows: usize) -> f32 {
     if total_rows <= 1 {
         return 0.0;
@@ -217,787 +218,6 @@ impl<'a> SearchMatchState<'a> {
     fn is_matched(self) -> bool {
         !matches!(self, Self::None)
     }
-}
-
-
-/// The empty right pane (`NoChatSelected`): the chat background with a small hint chip.
-pub fn view_no_chat_selected<'a>(palette: M3Palette) -> Element<'a, Message> {
-    let p = palette;
-    container(
-        container(ty::body_medium("Select a chat to start messaging").color(p.on_surface_variant))
-            .padding([6, 14])
-            .style(move |_| card_style(p.surface_container_high, 16.0)),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .style(move |_| card_style(p.chat.chat_bg, 0.0))
-    .into()
-}
-
-fn chat_display_name(app: &ZaloApp, thread: &ThreadSummary) -> String {
-    if app.settings.hide_names {
-        if thread.kind == "group" {
-            "Group chat".to_string()
-        } else {
-            "Contact".to_string()
-        }
-    } else if thread.name.is_empty() {
-        thread.id.clone()
-    } else {
-        thread.name.clone()
-    }
-}
-
-pub fn view_chat_pane<'a>(
-    app: &'a ZaloApp,
-    thread: &'a ThreadSummary,
-    palette: M3Palette,
-    narrow: bool,
-) -> Element<'a, Message> {
-    let p = palette;
-    let key = thread.key();
-    let is_group = thread.kind == "group";
-    let now = now_ms();
-    let info = app.thread_info.get(&key);
-
-    let pane_w = if narrow {
-        app.window_width
-    } else {
-        app.window_width
-            - list_pane_width(app.window_width)
-            - 1.0
-            - if app.chat_info_open {
-                INFO_DRAWER_WIDTH + 1.0
-            } else {
-                0.0
-            }
-    };
-    let max_bubble = ((pane_w - 16.0) * 0.78).clamp(220.0, 560.0);
-
-    let typing = app
-        .typing_by_thread
-        .get(&key)
-        .filter(|(_, ts)| now - *ts < 6_000)
-        .map(|(who, _)| who.clone());
-
-    let top_bar = if app.multi_select_mode {
-        selection_top_bar(app, p)
-    } else {
-        chat_top_bar(app, thread, info, typing.as_deref(), p, pane_w)
-    };
-
-    // Message list & in-chat search matches (all messages remain visible to preserve context).
-    let messages = app
-        .messages_by_thread
-        .get(&key)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let flags = compute_bubble_grouping(messages);
-    let search_query_trimmed = app.in_chat_search_query.trim();
-    let search_matches = if app.in_chat_search_open && !search_query_trimmed.is_empty() {
-        compute_in_chat_search_matches(messages, search_query_trimmed)
-    } else {
-        Vec::new()
-    };
-    let active_cursor = if search_matches.is_empty() {
-        0
-    } else {
-        app.in_chat_search_cursor.min(search_matches.len() - 1)
-    };
-    let active_match_idx = search_matches.get(active_cursor).copied();
-
-    let mut top_section = column![top_bar];
-    if app.in_chat_search_open {
-        top_section = top_section.push(in_chat_search_bar(
-            app,
-            search_matches.len(),
-            active_cursor,
-            p,
-        ));
-    }
-    if let Some(info) = info {
-        if is_group && !info.board_notes.is_empty() {
-            top_section = top_section.push(pinned_banner(info, p));
-        }
-    }
-
-    let allow_albums = !app.multi_select_mode && !app.settings.hide_messages;
-    let display_items = group_messages_for_display(messages, &flags, allow_albums);
-
-    let match_state_for = |idx: usize| -> SearchMatchState<'a> {
-        if search_matches.is_empty() {
-            SearchMatchState::None
-        } else if active_match_idx == Some(idx) {
-            SearchMatchState::Focused {
-                query: search_query_trimmed,
-                ordinal: active_cursor + 1,
-                total: search_matches.len(),
-            }
-        } else if search_matches.binary_search(&idx).is_ok() {
-            SearchMatchState::Matched {
-                query: search_query_trimmed,
-            }
-        } else {
-            SearchMatchState::None
-        }
-    };
-
-    let mut msg_col = column![].padding([12, 8]).width(Length::Fill);
-
-    if !messages.is_empty() {
-        msg_col = msg_col.push(
-            container(
-                button(ty::label_large("Load earlier messages").color(p.primary))
-                    .padding([10, 12])
-                    .on_press(Message::LoadOlderMessages(thread.thread_ref()))
-                    .style(menu_item_button_style(p, 999.0)),
-            )
-            .width(Length::Fill)
-            .align_x(Alignment::Center),
-        );
-    }
-
-    for item in &display_items {
-        let first_idx = match item {
-            MessageDisplayItem::Single(i) => *i,
-            MessageDisplayItem::Album(v) => v[0],
-        };
-        if flags[first_idx].show_day_divider {
-            msg_col = msg_col.push(
-                container(
-                    ty::label_medium(format_day_divider(messages[first_idx].ts, now))
-                        .font(SEMIBOLD)
-                        .color(p.on_surface_variant),
-                )
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .padding(Padding {
-                    top: 16.0,
-                    right: 0.0,
-                    bottom: 8.0,
-                    left: 0.0,
-                }),
-            );
-        }
-        match item {
-            MessageDisplayItem::Single(idx) => {
-                let msg = &messages[*idx];
-                let flag = flags[*idx];
-                msg_col = msg_col.push(view_message_item(
-                    app,
-                    thread,
-                    msg,
-                    flag.first_of_run,
-                    flag.last_of_run,
-                    p,
-                    max_bubble,
-                    match_state_for(*idx),
-                ));
-            }
-            MessageDisplayItem::Album(indices) => {
-                let first_flag = flags[indices[0]];
-                let last_flag = flags[*indices.last().unwrap()];
-                let album_match = indices
-                    .iter()
-                    .map(|&idx| match_state_for(idx))
-                    .find(|s| s.is_focused())
-                    .or_else(|| {
-                        indices
-                            .iter()
-                            .map(|&idx| match_state_for(idx))
-                            .find(|s| s.is_matched())
-                    })
-                    .unwrap_or(SearchMatchState::None);
-                msg_col = msg_col.push(view_album_item(
-                    app,
-                    thread,
-                    messages,
-                    indices,
-                    first_flag.first_of_run,
-                    last_flag.last_of_run,
-                    p,
-                    max_bubble,
-                    album_match,
-                ));
-            }
-        }
-    }
-
-    if let Some(who) = typing.as_deref() {
-        msg_col = msg_col.push(typing_bubble(app, is_group, who, now, p));
-    }
-
-    if messages.is_empty() {
-        msg_col = msg_col.push(
-            container(ty::body_medium("No messages yet. Say hello!").color(p.on_surface_variant))
-                .width(Length::Fill)
-                .padding(40)
-                .align_x(Alignment::Center),
-        );
-    }
-
-    // Anchored to the bottom so the newest message stays in view, like Android's reverse layout.
-    let messages_scroll = scrollable(msg_col)
-        .id(scrollable::Id::new(CHAT_MESSAGES_SCROLL_ID))
-        .anchor_bottom()
-        .height(Length::Fill)
-        .width(Length::Fill)
-        .style(m3_scrollable_style(p));
-
-    let composer = view_composer(app, thread, p);
-
-    let body = container(
-        column![top_section, messages_scroll, composer]
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| card_style(p.chat.chat_bg, 0.0));
-
-    // Focused-message overlay (long-press menu on Android).
-    let focused = if app.multi_select_mode {
-        None
-    } else {
-        app.expanded_msg_id
-            .as_deref()
-            .and_then(|id| messages.iter().find(|m| m.id == id))
-    };
-    match focused {
-        Some(msg) => stack![body, focused_message_overlay(app, thread, msg, p, max_bubble)]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into(),
-        None => body.into(),
-    }
-}
-
-fn default_subtitle(is_group: bool, info: Option<&crate::ui::ThreadInfoState>, now: i64) -> Option<String> {
-    if is_group {
-        let count = info.map(|i| i.members.len()).unwrap_or(0);
-        (count > 0).then(|| format!("{count} members"))
-    } else {
-        info.and_then(|i| i.last_online)
-            .filter(|&t| t > 0)
-            .map(|t| format_presence(t, now))
-    }
-}
-
-/// `formatPresence`: "Active now" / "Active 5m ago" / "Active 2h ago" / "Active 3d ago".
-fn format_presence(last_online: i64, now: i64) -> String {
-    let ms = if last_online < 100_000_000_000 {
-        last_online * 1000
-    } else {
-        last_online
-    };
-    let diff = (now - ms).max(0);
-    let minute = 60_000;
-    if diff < 5 * minute {
-        return "Active now".to_string();
-    }
-    let mins = diff / minute;
-    if mins < 60 {
-        return format!("Active {mins}m ago");
-    }
-    let hours = mins / 60;
-    if hours < 24 {
-        return format!("Active {hours}h ago");
-    }
-    let days = hours / 24;
-    if days < 7 {
-        return format!("Active {days}d ago");
-    }
-    format!("Last seen {}", format_day_divider(ms, now))
-}
-
-/// The chat's `TopAppBar`, drawn on the chat background.
-fn chat_top_bar<'a>(
-    app: &'a ZaloApp,
-    thread: &'a ThreadSummary,
-    info: Option<&'a crate::ui::ThreadInfoState>,
-    typing: Option<&str>,
-    p: M3Palette,
-    pane_w: f32,
-) -> Element<'a, Message> {
-    let is_group = thread.kind == "group";
-    let now = now_ms();
-    let actions_w = if is_group { 2.0 * 48.0 } else { 4.0 * 48.0 };
-    let name_budget = (((pane_w - 48.0 - 52.0 - actions_w - 16.0) / 8.6).floor() as usize).clamp(8, 60);
-
-    let subtitle: Option<(String, Color)> = match typing {
-        Some(who) => Some((
-            if is_group && !who.is_empty() {
-                format!("{who} is typing…")
-            } else {
-                "typing…".to_string()
-            },
-            p.primary,
-        )),
-        None => default_subtitle(is_group, info, now).map(|s| (s, p.on_surface_variant)),
-    };
-
-    let mut title_col = column![ty::one_line(
-        ty::title_medium(truncate_chars(&chat_display_name(app, thread), name_budget)).color(p.on_surface)
-    )];
-    if let Some((s, c)) = subtitle {
-        title_col = title_col.push(ty::one_line(ty::body_small(s).color(c)));
-    }
-
-    let avatar_bytes = app.image_cache.get(&thread.avatar).map(Vec::as_slice);
-    let title = button(
-        row![
-            avatar_widget(
-                &thread.name,
-                avatar_bytes,
-                &thread.key(),
-                is_group,
-                36.0,
-                app.settings.hide_avatars,
-                &p,
-            ),
-            container(title_col).width(Length::Fill).clip(true),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding([4, 2])
-    .on_press(Message::ToggleChatInfo)
-    .style(menu_item_button_style(p, 12.0));
-
-    let mut bar = row![
-        icon_btn(ICON_BACK, p.on_surface, Message::CloseActiveThread, p),
-        title,
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center);
-
-    if !is_group {
-        bar = bar
-            .push(icon_btn(
-                ICON_CALL,
-                p.on_surface_variant,
-                Message::StartCall {
-                    user_id: thread.id.clone(),
-                    video: false,
-                },
-                p,
-            ))
-            .push(icon_btn(
-                ICON_VIDEOCAM,
-                p.on_surface_variant,
-                Message::StartCall {
-                    user_id: thread.id.clone(),
-                    video: true,
-                },
-                p,
-            ));
-    }
-    let toggled = |on: bool| if on { Some(with_alpha(p.on_surface, 0.10)) } else { None };
-    bar = bar
-        .push(
-            button(svg_icon(ICON_SEARCH, 24.0, p.on_surface_variant))
-                .padding(8)
-                .on_press(Message::ToggleInChatSearch)
-                .style(icon_button_style(p, toggled(app.in_chat_search_open))),
-        )
-        .push(
-            button(svg_icon(ICON_MORE_VERT, 24.0, p.on_surface_variant))
-                .padding(8)
-                .on_press(Message::ToggleChatInfo)
-                .style(icon_button_style(p, toggled(app.chat_info_open))),
-        );
-
-    container(bar)
-        .width(Length::Fill)
-        .height(Length::Fixed(64.0))
-        .padding([0, 4])
-        .align_y(Alignment::Center)
-        .style(move |_| card_style(p.chat.chat_bg, 0.0))
-        .into()
-}
-
-/// `SelectionTopBar`: `surfaceContainerHigh`, close, "N selected", forward and delete.
-fn selection_top_bar<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Message> {
-    let count = app.selected_msg_ids.len();
-    container(
-        row![
-            icon_btn(ICON_CLOSE, p.on_surface, Message::ExitMultiSelect, p),
-            container(ty::title_large(format!("{count} selected")).color(p.on_surface))
-                .width(Length::Fill)
-                .padding([0, 12]),
-            icon_btn(ICON_FORWARD, p.on_surface_variant, Message::BatchForwardSelected, p),
-            icon_btn(ICON_DELETE, p.on_surface_variant, Message::BatchDeleteSelected, p),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .height(Length::Fixed(64.0))
-    .padding([0, 4])
-    .align_y(Alignment::Center)
-    .style(move |_| card_style(p.surface_container_high, 0.0))
-    .into()
-}
-
-/// `InChatSearchBar`: a `surfaceContainer` strip with a 42px rounded field, `n / N` counter,
-/// and Previous (`↑`) / Next (`↓`) match buttons.
-fn in_chat_search_bar<'a>(
-    app: &'a ZaloApp,
-    match_count: usize,
-    active_cursor: usize,
-    p: M3Palette,
-) -> Element<'a, Message> {
-    let has_query = !app.in_chat_search_query.trim().is_empty();
-    let has_matches = match_count > 0;
-
-    let mut field_row = row![
-        svg_icon(ICON_SEARCH, 18.0, p.on_surface_variant),
-        text_input("Search in chat", &app.in_chat_search_query)
-            .id(text_input::Id::new(IN_CHAT_SEARCH_INPUT_ID))
-            .on_input(Message::InChatSearchChanged)
-            .on_submit(Message::InChatSearchSubmit)
-            .size(14)
-            .padding(0)
-            .style(bare_input_style(p)),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    if has_query {
-        let counter_text = if has_matches {
-            format!("{} / {}", active_cursor + 1, match_count)
-        } else {
-            "0 / 0".to_string()
-        };
-        let counter_color = if has_matches {
-            p.primary
-        } else {
-            p.error
-        };
-        field_row = field_row.push(
-            container(
-                ty::label_medium(counter_text)
-                    .font(MEDIUM)
-                    .color(counter_color)
-                    .wrapping(Wrapping::None),
-            )
-            .padding([2, 6])
-            .style(move |_| {
-                card_style(
-                    if has_matches {
-                        with_alpha(p.primary_container, 0.7)
-                    } else {
-                        with_alpha(p.error_container, 0.7)
-                    },
-                    999.0,
-                )
-            }),
-        );
-    }
-
-    let field = container(field_row)
-        .width(Length::Fill)
-        .height(Length::Fixed(42.0))
-        .padding([0, 12])
-        .align_y(Alignment::Center)
-        .style(move |_| card_style(p.surface_container_high, 24.0));
-
-    let nav_tint = if has_matches {
-        p.on_surface_variant
-    } else {
-        with_alpha(p.on_surface_variant, 0.35)
-    };
-    let mut prev_btn = button(svg_icon(ICON_ARROW_UP, 22.0, nav_tint))
-        .padding(7)
-        .style(icon_button_style(p, None));
-    let mut next_btn = button(svg_icon(ICON_ARROW_DOWN, 22.0, nav_tint))
-        .padding(7)
-        .style(icon_button_style(p, None));
-    if has_matches {
-        prev_btn = prev_btn.on_press(Message::InChatSearchPrev);
-        next_btn = next_btn.on_press(Message::InChatSearchNext);
-    }
-
-    container(
-        row![
-            field,
-            prev_btn,
-            next_btn,
-            icon_btn(ICON_CLOSE, p.on_surface_variant, Message::ToggleInChatSearch, p),
-        ]
-        .spacing(2)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding(Padding {
-        top: 6.0,
-        right: 4.0,
-        bottom: 6.0,
-        left: 12.0,
-    })
-    .style(move |_| card_style(p.surface_container, 0.0))
-    .into()
-}
-
-/// `PinnedMessageBanner`: pin in a `primaryContainer` circle and the newest note.
-fn pinned_banner<'a>(info: &'a crate::ui::ThreadInfoState, p: M3Palette) -> Element<'a, Message> {
-    let top = &info.board_notes[0];
-    let count = info.board_notes.len();
-    // Android shows one line (`maxLines = 1`): the note's first non-blank line, clipped.
-    let first_line = top
-        .title
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    let line: String = if first_line.chars().count() > 140 {
-        first_line.chars().take(139).chain(std::iter::once('…')).collect()
-    } else {
-        first_line.to_string()
-    };
-    let mut texts = column![ty::body_medium(line)
-        .color(p.on_surface)
-        .wrapping(Wrapping::None)];
-    if count > 1 {
-        texts = texts.push(ty::body_small(format!("{count} pinned notes")).color(p.on_surface_variant));
-    }
-    container(
-        row![
-            container(svg_icon(ICON_PIN_OUTLINED, 16.0, p.on_primary_container))
-                .width(Length::Fixed(28.0))
-                .height(Length::Fixed(28.0))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(move |_| card_style(p.primary_container, 999.0)),
-            container(texts).width(Length::Fill).clip(true),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding([10, 14])
-    .style(move |_| card_style(p.surface_container_high, 0.0))
-    .into()
-}
-
-fn is_frameless_media(app: &ZaloApp, msg: &ChatMessage) -> bool {
-    if msg.recalled {
-        return false;
-    }
-    msg.attachment.as_ref().is_some_and(|a| {
-        matches!(a.kind.as_deref(), Some("photo" | "gif" | "video"))
-            && a.display_image_url()
-                .is_some_and(|u| app.image_cache.contains_key(u))
-    })
-}
-
-fn is_sticker(app: &ZaloApp, msg: &ChatMessage) -> bool {
-    !msg.recalled
-        && msg.attachment.as_ref().is_some_and(|a| {
-            a.kind.as_deref() == Some("sticker")
-                && a.display_image_url()
-                    .is_some_and(|u| app.image_cache.contains_key(u))
-        })
-}
-
-fn bubble_card_style(bg: Color, radius: Radius, match_state: SearchMatchState<'_>, p: M3Palette) -> container::Style {
-    let mut st = card_style(bg, radius);
-    match match_state {
-        SearchMatchState::Focused { .. } => {
-            st.border.width = 2.5;
-            st.border.color = p.tertiary;
-        }
-        SearchMatchState::Matched { .. } => {
-            st.border.width = 1.5;
-            st.border.color = with_alpha(p.tertiary, 0.65);
-        }
-        SearchMatchState::None => {}
-    }
-    st
-}
-
-/// Renders message text with `rich_text` span highlights when in-chat search matches it,
-/// or a plain `ty::body_large` with zero overhead otherwise.
-fn highlighted_body_text<'a>(
-    body: &'a str,
-    base_color: Color,
-    match_state: SearchMatchState<'a>,
-    p: M3Palette,
-) -> Element<'a, Message> {
-    let Some(query) = match_state.query() else {
-        return ty::body_large(body).color(base_color).into();
-    };
-    let ranges = find_highlight_ranges(body, query);
-    if ranges.is_empty() {
-        return ty::body_large(body).color(base_color).into();
-    }
-
-    let focused = match_state.is_focused();
-    let (hl_bg, hl_fg, hl_font) = if focused {
-        (hex(0xFFD54F), hex(0x1F1B00), SEMIBOLD)
-    } else {
-        (p.tertiary_container, p.on_tertiary_container, MEDIUM)
-    };
-
-    let mut spans: Vec<iced::widget::text::Span<'a, Message, iced::Font>> =
-        Vec::with_capacity(ranges.len() * 2 + 1);
-    let mut cursor = 0usize;
-    for (start, end) in ranges {
-        if start > cursor && start <= body.len() {
-            spans.push(span(&body[cursor..start]));
-        }
-        if start < end && end <= body.len() {
-            spans.push(
-                span(&body[start..end])
-                    .font(hl_font)
-                    .color(hl_fg)
-                    .background(hl_bg)
-                    .border(Border {
-                        radius: 4.0.into(),
-                        ..Default::default()
-                    })
-                    .padding([0, 2]),
-            );
-        }
-        cursor = end;
-    }
-    if cursor < body.len() {
-        spans.push(span(&body[cursor..]));
-    }
-
-    rich_text(spans)
-        .size(15.5)
-        .font(ty::ROBOTO)
-        .color(base_color)
-        .into()
-}
-
-/// One message (`MessageRow`): selection check, group avatar slot, the bubble and its reactions.
-fn view_message_item<'a>(
-    app: &'a ZaloApp,
-    thread: &'a ThreadSummary,
-    msg: &'a ChatMessage,
-    first_of_run: bool,
-    last_of_run: bool,
-    p: M3Palette,
-    max_bubble: f32,
-    match_state: SearchMatchState<'a>,
-) -> Element<'a, Message> {
-    let is_group = thread.kind == "group";
-    let is_self = msg.is_self;
-    let selection = app.multi_select_mode;
-    let selected = app.selected_msg_ids.contains(&msg.id);
-
-    let the_bubble = bubble(app, thread, msg, first_of_run, last_of_run, p, max_bubble, match_state);
-    let on_click = if selection {
-        Message::ToggleSelectMessage(msg.id.clone())
-    } else {
-        Message::ToggleMessageActions(msg.id.clone())
-    };
-    let clickable = mouse_area(the_bubble)
-        .on_press(on_click.clone())
-        .on_right_press(on_click);
-
-    let mut bubble_col = column![]
-        .spacing(2)
-        .align_x(if is_self { Alignment::End } else { Alignment::Start });
-    if let SearchMatchState::Focused { ordinal, total, .. } = match_state {
-        bubble_col = bubble_col.push(
-            container(
-                ty::label_small(format!("Match {ordinal} / {total}"))
-                    .font(SEMIBOLD)
-                    .color(p.on_tertiary_container),
-            )
-            .padding([2, 8])
-            .style(move |_| card_style(p.tertiary_container, 999.0)),
-        );
-    }
-    bubble_col = bubble_col.push(clickable);
-    if !msg.reactions.is_empty() {
-        bubble_col = bubble_col.push(
-            container(reactions_row(thread, msg, p)).padding(Padding {
-                top: 2.0,
-                right: 10.0,
-                bottom: 0.0,
-                left: 10.0,
-            }),
-        );
-    }
-
-    let mut line = row![].align_y(Alignment::End).width(Length::Fill);
-    if is_self {
-        line = line.push(horizontal_space()).push(bubble_col);
-    } else {
-        if is_group {
-            let slot: Element<'a, Message> = if last_of_run {
-                avatar_widget(
-                    &msg.from_name,
-                    None,
-                    &msg.from_id,
-                    false,
-                    28.0,
-                    app.settings.hide_avatars,
-                    &p,
-                )
-            } else {
-                horizontal_space().into()
-            };
-            line = line.push(container(slot).width(Length::Fixed(36.0)));
-        }
-        line = line.push(bubble_col).push(horizontal_space());
-    }
-
-    let mut outer = row![].align_y(Alignment::Center).width(Length::Fill);
-    if selection {
-        let (icon, tint) = if selected {
-            (ICON_CHECK_CIRCLE, p.primary)
-        } else {
-            (ICON_RECORD, with_alpha(p.on_surface_variant, 0.35))
-        };
-        outer = outer.push(
-            container(svg_icon(icon, 22.0, tint)).padding(Padding {
-                top: 0.0,
-                right: 8.0,
-                bottom: 0.0,
-                left: 4.0,
-            }),
-        );
-    }
-    outer = outer.push(line);
-
-    let highlight = if selected {
-        with_alpha(p.primary_container, 0.45)
-    } else if match_state.is_focused() {
-        with_alpha(p.tertiary_container, 0.42)
-    } else if match_state.is_matched() {
-        with_alpha(p.tertiary_container, 0.16)
-    } else {
-        Color::TRANSPARENT
-    };
-    let framed = container(outer)
-        .width(Length::Fill)
-        .padding(if match_state.is_matched() { [3, 4] } else { [0, 0] })
-        .style(move |_| card_style(highlight, 20.0));
-    let framed: Element<'a, Message> = if selection {
-        mouse_area(framed)
-            .on_press(Message::ToggleSelectMessage(msg.id.clone()))
-            .into()
-    } else {
-        framed.into()
-    };
-
-    container(framed)
-        .width(Length::Fill)
-        .padding(Padding {
-            top: if first_of_run { 8.0 } else { 2.0 },
-            right: 0.0,
-            bottom: 0.0,
-            left: 0.0,
-        })
-        .into()
 }
 
 /// Computes the flush row layout `(msg_idx, width, height)` for an album of 2..=9 photos.
@@ -1121,19 +341,1117 @@ fn album_grid_rows(indices: &[usize], max_bubble: f32) -> (f32, Vec<Vec<(usize, 
     }
 }
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn chat_display_name(app: &ZaloApp, thread: &ThreadSummary) -> String {
+    if app.settings.hide_names {
+        if thread.kind == "group" {
+            "Group chat".to_string()
+        } else {
+            "Contact".to_string()
+        }
+    } else if thread.name.is_empty() {
+        thread.id.clone()
+    } else {
+        thread.name.clone()
+    }
+}
+
+fn default_subtitle(is_group: bool, info: Option<&ThreadInfoState>, now: i64) -> Option<String> {
+    if is_group {
+        let count = info.map(|i| i.members.len()).unwrap_or(0);
+        (count > 0).then(|| format!("{count} members"))
+    } else {
+        info.and_then(|i| i.last_online)
+            .filter(|&t| t > 0)
+            .map(|t| format_presence(t, now))
+    }
+}
+
+/// `formatPresence`: "Active now" / "Active 5m ago" / "Active 2h ago" / "Active 3d ago".
+fn format_presence(last_online: i64, now: i64) -> String {
+    let ms = if last_online < 100_000_000_000 {
+        last_online * 1000
+    } else {
+        last_online
+    };
+    let diff = (now - ms).max(0);
+    let minute = 60_000;
+    if diff < 5 * minute {
+        return "Active now".to_string();
+    }
+    let mins = diff / minute;
+    if mins < 60 {
+        return format!("Active {mins}m ago");
+    }
+    let hours = mins / 60;
+    if hours < 24 {
+        return format!("Active {hours}h ago");
+    }
+    let days = hours / 24;
+    if days < 7 {
+        return format!("Active {days}d ago");
+    }
+    format!("Last seen {}", format_day_divider(ms, now))
+}
+
+/// Stops left-button mouse-down from bubbling to an outer message row click handler.
+fn stop_bubble_click(el: impl IntoElement) -> Div {
+    div()
+        .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(el)
+}
+
+/// Per-frame render environment shared with the virtualized timeline `list` closure.
+struct ChatEnv {
+    thread: ThreadSummary,
+    thread_key: String,
+    p: M3Palette,
+    motion: Motion,
+    now: i64,
+    max_bubble: f32,
+    display_items: Vec<MessageDisplayItem>,
+    flags: Vec<BubbleGroupFlags>,
+    search_query: String,
+    search_matches: Vec<usize>,
+    active_cursor: usize,
+    active_match_idx: Option<usize>,
+    typing: Option<String>,
+    total_rows: usize,
+}
+
+impl ChatEnv {
+    fn match_state_for(&self, idx: usize) -> SearchMatchState<'_> {
+        if self.search_matches.is_empty() {
+            SearchMatchState::None
+        } else if self.active_match_idx == Some(idx) {
+            SearchMatchState::Focused {
+                query: self.search_query.as_str(),
+                ordinal: self.active_cursor + 1,
+                total: self.search_matches.len(),
+            }
+        } else if self.search_matches.binary_search(&idx).is_ok() {
+            SearchMatchState::Matched {
+                query: self.search_query.as_str(),
+            }
+        } else {
+            SearchMatchState::None
+        }
+    }
+}
+
+/// The empty center pane shown before any chat is picked (`NoChatSelected`).
+pub fn view_no_chat_selected(p: &M3Palette) -> AnyElement {
+    div()
+        .size_full()
+        .bg(p.chat.chat_bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .px(px(14.0))
+                .py(px(6.0))
+                .rounded(px(16.0))
+                .bg(p.surface_container_high)
+                .child(
+                    ty::body_medium("Select a chat to start messaging")
+                        .text_color(p.on_surface_variant),
+                ),
+        )
+        .into_any_element()
+}
+
+/// The conversation pane for `thread`.
+pub fn view_chat_pane(
+    app: &ZaloApp,
+    thread: &ThreadSummary,
+    p: &M3Palette,
+    narrow: bool,
+    window: &mut Window,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
+    let p = *p;
+    let motion = app.motion();
+    let key = thread.key();
+    let is_group = thread.kind == "group";
+    let now = now_ms();
+    let info = app.thread_info.get(&key);
+
+    let pane_w = if narrow {
+        app.window_width
+    } else {
+        app.window_width
+            - list_pane_width(app.window_width)
+            - 1.0
+            - if app.chat_info_open {
+                INFO_DRAWER_WIDTH + 1.0
+            } else {
+                0.0
+            }
+    };
+    let max_bubble = ((pane_w - 16.0) * 0.78).clamp(220.0, 560.0);
+
+    let typing = app
+        .typing_by_thread
+        .get(&key)
+        .filter(|(_, ts)| now - *ts < 6_000)
+        .map(|(who, _)| who.clone());
+
+    // ---- Messages, grouping, and in-chat search matches
+    let messages = app
+        .messages_by_thread
+        .get(&key)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let flags = compute_bubble_grouping(messages);
+    let search_query_trimmed = app.in_chat_search_query.trim().to_string();
+    let search_matches = if app.in_chat_search_open && !search_query_trimmed.is_empty() {
+        compute_in_chat_search_matches(messages, &search_query_trimmed)
+    } else {
+        Vec::new()
+    };
+    let active_cursor = if search_matches.is_empty() {
+        0
+    } else {
+        app.in_chat_search_cursor.min(search_matches.len() - 1)
+    };
+    let active_match_idx = search_matches.get(active_cursor).copied();
+
+    let allow_albums = !app.multi_select_mode && !app.settings.hide_messages;
+    let display_items = group_messages_for_display(messages, &flags, allow_albums);
+    let total_rows = display_items.len() + usize::from(typing.is_some());
+
+    // ---- Sync virtualized `app.chat_list` with exact display row count
+    // Item index `ix` == display row index from `group_messages_for_display`, plus optional typing row.
+    let key_hash = {
+        let mut h = DefaultHasher::new();
+        key.hash(&mut h);
+        h.finish()
+    };
+    let (old_count, old_key) = app.chat_list_rows.get();
+    if key_hash != old_key || old_count == usize::MAX {
+        app.chat_list.reset(total_rows);
+        app.chat_list_rows.set((total_rows, key_hash));
+    } else if total_rows != old_count {
+        app.chat_list.splice(0..old_count, total_rows);
+        app.chat_list_rows.set((total_rows, key_hash));
+    }
+
+    // ---- Top bar (crossfade between normal top bar and multi-select action bar)
+    let sel_presence = motion::presence(
+        "chat-sel-bar",
+        app.multi_select_mode,
+        motion::duration::SHORT4,
+        window,
+        cx,
+    );
+    let sel_t = sel_presence.progress.clamp(0.0, 1.0);
+    let mut header = div().w_full().h(px(64.0)).flex_none().relative().overflow_hidden();
+    if sel_t < 1.0 {
+        header = header.child(
+            div()
+                .size_full()
+                .opacity(1.0 - sel_t)
+                .child(chat_top_bar(app, thread, info, typing.as_deref(), &p, motion, cx)),
+        );
+    }
+    if sel_presence.should_render() && sel_t > 0.0 {
+        header = header.child(
+            div()
+                .id("chat-sel-bar-layer")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .top(px((1.0 - sel_t) * -10.0))
+                .opacity(sel_t)
+                .child(selection_top_bar(app, &p, motion, cx)),
+        );
+    }
+
+    let mut top_section = col().w_full().flex_none().child(header);
+
+    // ---- Animated in-chat search bar
+    let search_presence = motion::presence(
+        "chat-in-search",
+        app.in_chat_search_open,
+        motion::duration::SHORT4,
+        window,
+        cx,
+    );
+    if search_presence.should_render() {
+        let st = search_presence.progress.clamp(0.0, 1.0);
+        top_section = top_section.child(
+            div()
+                .w_full()
+                .h(px(54.0 * st))
+                .overflow_hidden()
+                .opacity(st)
+                .child(in_chat_search_bar(
+                    app,
+                    search_matches.len(),
+                    active_cursor,
+                    &p,
+                    motion,
+                    window,
+                    cx,
+                )),
+        );
+    }
+
+    // ---- Pinned group board notes banner
+    if let Some(info) = info {
+        if is_group && !info.board_notes.is_empty() {
+            top_section = top_section.child(pinned_banner(info, &p, motion, cx));
+        }
+    }
+
+    // ---- Virtualized timeline body
+    let timeline: AnyElement = if total_rows == 0 {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(40.0))
+            .child(
+                ty::body_medium("No messages yet. Say hello!").text_color(p.on_surface_variant),
+            )
+            .into_any_element()
+    } else {
+        let env = Rc::new(ChatEnv {
+            thread: thread.clone(),
+            thread_key: key.clone(),
+            p,
+            motion,
+            now,
+            max_bubble,
+            display_items,
+            flags,
+            search_query: search_query_trimmed,
+            search_matches,
+            active_cursor,
+            active_match_idx,
+            typing,
+            total_rows,
+        });
+        let render_row = cx.processor(move |app: &mut ZaloApp, ix: usize, window, cx| {
+            render_timeline_row(app, &env, ix, window, cx)
+        });
+        list(app.chat_list.clone(), render_row)
+            .size_full()
+            .into_any_element()
+    };
+
+    // ---- Bottom composer (shared component in `composer.rs`)
+    let composer_el = composer::view_composer(app, thread, &p, window, cx);
+
+    let mut pane = div()
+        .size_full()
+        .relative()
+        .bg(p.chat.chat_bg)
+        .child(
+            col()
+                .size_full()
+                .child(top_section)
+                .child(div().flex_1().min_h(px(0.0)).w_full().child(timeline))
+                .child(composer_el),
+        );
+
+    // ---- Focused-message overlay (long-press / click action menu) with enter & exit presence
+    let focused_msg: Option<ChatMessage> = if app.multi_select_mode {
+        None
+    } else {
+        app.expanded_msg_id
+            .as_deref()
+            .and_then(|id| messages.iter().find(|m| m.id == id))
+            .cloned()
+    };
+    let last_focused: Entity<Option<ChatMessage>> =
+        window.use_keyed_state("chat-focus-last-msg", cx, |_, _| None::<ChatMessage>);
+    if let Some(ref m) = focused_msg {
+        if last_focused.read(cx).as_ref().map(|x| x.id.as_str()) != Some(m.id.as_str()) {
+            let m = m.clone();
+            last_focused.update(cx, |s, _| *s = Some(m));
+        }
+    }
+    let focus_presence = motion::presence(
+        "chat-focus-overlay",
+        focused_msg.is_some(),
+        motion::duration::SHORT4,
+        window,
+        cx,
+    );
+    if focus_presence.should_render() {
+        let shown_msg = focused_msg.or_else(|| last_focused.read(cx).clone());
+        if let Some(msg) = shown_msg {
+            pane = pane.child(focused_message_overlay(
+                app,
+                thread,
+                &msg,
+                &p,
+                motion,
+                max_bubble,
+                focus_presence.progress,
+                window,
+                cx,
+            ));
+        }
+    }
+
+    pane.into_any_element()
+}
+
+// ============================================================================
+// Top bars, search bar, pinned banner
+// ============================================================================
+
+/// The chat's `TopAppBar`, drawn on the chat background.
+fn chat_top_bar(
+    app: &ZaloApp,
+    thread: &ThreadSummary,
+    info: Option<&ThreadInfoState>,
+    typing: Option<&str>,
+    p: &M3Palette,
+    motion: Motion,
+    cx: &Context<ZaloApp>,
+) -> AnyElement {
+    let is_group = thread.kind == "group";
+    let now = now_ms();
+
+    let subtitle: Option<(String, Color)> = match typing {
+        Some(who) => Some((
+            if is_group && !who.is_empty() {
+                format!("{who} is typing…")
+            } else {
+                "typing…".to_string()
+            },
+            p.primary,
+        )),
+        None => default_subtitle(is_group, info, now).map(|s| (s, p.on_surface_variant)),
+    };
+
+    let mut title_col = col().flex_1().min_w(px(0.0)).child(
+        ty::title_medium(chat_display_name(app, thread))
+            .text_color(p.on_surface)
+            .truncate(),
+    );
+    if let Some((s, c)) = subtitle {
+        title_col = title_col.child(ty::body_small(s).text_color(c).truncate());
+    }
+
+    let title_btn = pressable("chat-header-title", p.on_surface)
+        .radius(12.0)
+        .motion(motion)
+        .flex_1()
+        .min_w(px(0.0))
+        .px(px(6.0))
+        .py(px(6.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .on_click_msg(Message::ToggleChatInfo, cx)
+        .child(avatar(
+            &thread.name,
+            app.image(&thread.avatar),
+            &thread.key(),
+            is_group,
+            36.0,
+            app.settings.hide_avatars,
+            p,
+        ))
+        .child(title_col);
+
+    let mut bar = row()
+        .w_full()
+        .h(px(64.0))
+        .px(px(4.0))
+        .gap(px(4.0))
+        .bg(p.chat.chat_bg)
+        .child(
+            icon_button("chat-back", ICON_BACK, p.on_surface, p, Message::CloseActiveThread, cx)
+                .motion(motion),
+        )
+        .child(title_btn);
+
+    if !is_group {
+        bar = bar
+            .child(
+                icon_button(
+                    "chat-call-voice",
+                    ICON_CALL,
+                    p.on_surface_variant,
+                    p,
+                    Message::StartCall {
+                        user_id: thread.id.clone(),
+                        video: false,
+                    },
+                    cx,
+                )
+                .motion(motion),
+            )
+            .child(
+                icon_button(
+                    "chat-call-video",
+                    ICON_VIDEOCAM,
+                    p.on_surface_variant,
+                    p,
+                    Message::StartCall {
+                        user_id: thread.id.clone(),
+                        video: true,
+                    },
+                    cx,
+                )
+                .motion(motion),
+            );
+    }
+
+    bar.child(
+        icon_button(
+            "chat-search-toggle",
+            ICON_SEARCH,
+            p.on_surface_variant,
+            p,
+            Message::ToggleInChatSearch,
+            cx,
+        )
+        .selected(app.in_chat_search_open)
+        .motion(motion),
+    )
+    .child(
+        icon_button(
+            "chat-info-toggle",
+            ICON_MORE_VERT,
+            p.on_surface_variant,
+            p,
+            Message::ToggleChatInfo,
+            cx,
+        )
+        .selected(app.chat_info_open)
+        .motion(motion),
+    )
+    .into_any_element()
+}
+
+/// `SelectionTopBar`: `surfaceContainerHigh`, close, "N selected", forward and delete.
+fn selection_top_bar(
+    app: &ZaloApp,
+    p: &M3Palette,
+    motion: Motion,
+    cx: &Context<ZaloApp>,
+) -> AnyElement {
+    let count = app.selected_msg_ids.len();
+    row()
+        .w_full()
+        .h(px(64.0))
+        .px(px(4.0))
+        .gap(px(4.0))
+        .bg(p.surface_container_high)
+        .child(
+            icon_button("sel-exit", ICON_CLOSE, p.on_surface, p, Message::ExitMultiSelect, cx)
+                .motion(motion),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .px(px(12.0))
+                .child(ty::title_large(format!("{count} selected")).text_color(p.on_surface)),
+        )
+        .child(
+            icon_button(
+                "sel-forward",
+                ICON_FORWARD,
+                p.on_surface_variant,
+                p,
+                Message::BatchForwardSelected,
+                cx,
+            )
+            .motion(motion),
+        )
+        .child(
+            icon_button(
+                "sel-delete",
+                ICON_DELETE,
+                p.on_surface_variant,
+                p,
+                Message::BatchDeleteSelected,
+                cx,
+            )
+            .motion(motion),
+        )
+        .into_any_element()
+}
+
+/// `InChatSearchBar`: a `surfaceContainer` strip with a 42px rounded field, `n / N` counter,
+/// and Previous (`↑`) / Next (`↓`) match buttons.
+fn in_chat_search_bar(
+    app: &ZaloApp,
+    match_count: usize,
+    active_cursor: usize,
+    p: &M3Palette,
+    motion: Motion,
+    window: &mut Window,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
+    let has_query = !app.in_chat_search_query.trim().is_empty();
+    let has_matches = match_count > 0;
+
+    let input = app.text_input(
+        IN_CHAT_SEARCH_INPUT_ID,
+        &app.in_chat_search_query,
+        InputOptions::placeholder("Search in chat"),
+        Message::InChatSearchChanged,
+        Some(Message::InChatSearchSubmit),
+        window,
+        cx,
+    );
+
+    let mut field_row = row()
+        .flex_1()
+        .min_w(px(0.0))
+        .h(px(42.0))
+        .px(px(12.0))
+        .gap(px(8.0))
+        .rounded(px(24.0))
+        .bg(p.surface_container_high)
+        .child(svg_icon(ICON_SEARCH, 18.0, p.on_surface_variant))
+        .child(bare_input(&input).text_size(px(14.0)));
+
+    if has_query {
+        let counter_text = if has_matches {
+            format!("{} / {}", active_cursor + 1, match_count)
+        } else {
+            "0 / 0".to_string()
+        };
+        let (badge_bg, badge_fg) = if has_matches {
+            (with_alpha(p.primary_container, 0.7), p.primary)
+        } else {
+            (with_alpha(p.error_container, 0.7), p.error)
+        };
+        field_row = field_row.child(
+            div()
+                .flex_none()
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded_full()
+                .bg(badge_bg)
+                .child(
+                    ty::label_medium(counter_text)
+                        .font_weight(MEDIUM)
+                        .text_color(badge_fg)
+                        .whitespace_nowrap(),
+                ),
+        );
+    }
+
+    let nav_tint = if has_matches {
+        p.on_surface_variant
+    } else {
+        with_alpha(p.on_surface_variant, 0.35)
+    };
+    let prev_btn = pressable("chat-search-prev", p.on_surface_variant)
+        .radius(18.0)
+        .size(px(36.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .disabled(!has_matches)
+        .motion(motion)
+        .on_click_msg(Message::InChatSearchPrev, cx)
+        .child(svg_icon(ICON_ARROW_UP, 22.0, nav_tint));
+
+    let next_btn = pressable("chat-search-next", p.on_surface_variant)
+        .radius(18.0)
+        .size(px(36.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .disabled(!has_matches)
+        .motion(motion)
+        .on_click_msg(Message::InChatSearchNext, cx)
+        .child(svg_icon(ICON_ARROW_DOWN, 22.0, nav_tint));
+
+    row()
+        .w_full()
+        .h(px(54.0))
+        .pl(px(12.0))
+        .pr(px(4.0))
+        .py(px(6.0))
+        .gap(px(2.0))
+        .bg(p.surface_container)
+        .child(field_row)
+        .child(prev_btn)
+        .child(next_btn)
+        .child(
+            icon_button(
+                "chat-search-close",
+                ICON_CLOSE,
+                p.on_surface_variant,
+                p,
+                Message::ToggleInChatSearch,
+                cx,
+            )
+            .motion(motion),
+        )
+        .into_any_element()
+}
+
+/// `PinnedMessageBanner`: pin in a `primaryContainer` circle and the newest note.
+fn pinned_banner(
+    info: &ThreadInfoState,
+    p: &M3Palette,
+    motion: Motion,
+    cx: &Context<ZaloApp>,
+) -> AnyElement {
+    let top = &info.board_notes[0];
+    let count = info.board_notes.len();
+    let first_line = top
+        .title
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let line = truncate_chars(first_line, 140);
+
+    let mut texts = col()
+        .flex_1()
+        .min_w(px(0.0))
+        .child(ty::body_medium(line).text_color(p.on_surface).truncate());
+    if count > 1 {
+        texts = texts.child(
+            ty::body_small(format!("{count} pinned notes")).text_color(p.on_surface_variant),
+        );
+    }
+
+    pressable("chat-pinned-banner", p.on_surface)
+        .surface(p.surface_container_high)
+        .motion(motion)
+        .w_full()
+        .px(px(14.0))
+        .py(px(10.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .on_click_msg(Message::ToggleChatInfo, cx)
+        .child(
+            div()
+                .size(px(28.0))
+                .flex_none()
+                .rounded_full()
+                .bg(p.primary_container)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(svg_icon(ICON_PIN_OUTLINED, 16.0, p.on_primary_container)),
+        )
+        .child(texts)
+        .into_any_element()
+}
+
+// ============================================================================
+// Virtualized timeline rows
+// ============================================================================
+
+fn render_timeline_row(
+    app: &mut ZaloApp,
+    env: &ChatEnv,
+    ix: usize,
+    window: &mut Window,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
+    let p = &env.p;
+    let is_last = ix + 1 == env.total_rows;
+
+    // Optional trailing typing row sits at `ix == env.display_items.len()`.
+    if ix == env.display_items.len() {
+        if let Some(who) = env.typing.as_deref() {
+            return div()
+                .w_full()
+                .px(px(8.0))
+                .pb(px(12.0))
+                .child(typing_bubble(app, env.thread.kind == "group", who, p))
+                .into_any_element();
+        }
+        return div().into_any_element();
+    }
+
+    let Some(messages) = app.messages_by_thread.get(env.thread_key.as_str()) else {
+        return div().into_any_element();
+    };
+    let Some(item) = env.display_items.get(ix) else {
+        return div().into_any_element();
+    };
+
+    let first_idx = match item {
+        MessageDisplayItem::Single(i) => *i,
+        MessageDisplayItem::Album(v) => v[0],
+    };
+    if first_idx >= messages.len() {
+        return div().into_any_element();
+    }
+
+    let mut wrapper = col()
+        .w_full()
+        .px(px(8.0))
+        .when(ix == 0, |el| el.pt(px(12.0)))
+        .when(is_last, |el| el.pb(px(12.0)));
+
+    // Row 0 carries the "Load earlier messages" trigger so display row indices stay 1:1.
+    if ix == 0 && !messages.is_empty() {
+        wrapper = wrapper.child(
+            div().w_full().flex().justify_center().pb(px(4.0)).child(
+                pressable("chat-load-older", p.primary)
+                    .radius(999.0)
+                    .motion(env.motion)
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .on_click_msg(Message::LoadOlderMessages(env.thread.thread_ref()), cx)
+                    .child(ty::label_large("Load earlier messages").text_color(p.primary)),
+            ),
+        );
+    }
+
+    if env.flags.get(first_idx).is_some_and(|f| f.show_day_divider) {
+        wrapper = wrapper.child(
+            div()
+                .w_full()
+                .pt(px(16.0))
+                .pb(px(8.0))
+                .flex()
+                .justify_center()
+                .child(
+                    ty::label_medium(format_day_divider(messages[first_idx].ts, env.now))
+                        .font_weight(SEMIBOLD)
+                        .text_color(p.on_surface_variant),
+                ),
+        );
+    }
+
+    let row_el = match item {
+        MessageDisplayItem::Single(idx) => {
+            let msg = &messages[*idx];
+            let flag = env.flags[*idx];
+            view_message_item(
+                app,
+                &env.thread,
+                msg,
+                flag.first_of_run,
+                flag.last_of_run,
+                p,
+                env.motion,
+                env.max_bubble,
+                env.match_state_for(*idx),
+                window,
+                cx,
+            )
+        }
+        MessageDisplayItem::Album(indices) => {
+            let first_flag = env.flags[indices[0]];
+            let last_flag = env.flags[*indices.last().unwrap()];
+            let album_match = indices
+                .iter()
+                .map(|&idx| env.match_state_for(idx))
+                .find(|s| s.is_focused())
+                .or_else(|| {
+                    indices
+                        .iter()
+                        .map(|&idx| env.match_state_for(idx))
+                        .find(|s| s.is_matched())
+                })
+                .unwrap_or(SearchMatchState::None);
+            view_album_item(
+                app,
+                &env.thread,
+                messages,
+                indices,
+                first_flag.first_of_run,
+                last_flag.last_of_run,
+                p,
+                env.motion,
+                env.max_bubble,
+                album_match,
+                cx,
+            )
+        }
+    };
+
+    wrapper.child(row_el).into_any_element()
+}
+
+// ============================================================================
+// Message rows, albums, bubbles
+// ============================================================================
+
+fn is_frameless_media(app: &ZaloApp, msg: &ChatMessage) -> bool {
+    if msg.recalled {
+        return false;
+    }
+    msg.attachment.as_ref().is_some_and(|a| {
+        matches!(a.kind.as_deref(), Some("photo" | "gif" | "video"))
+            && a.display_image_url()
+                .is_some_and(|u| app.image_cache.contains_key(u))
+    })
+}
+
+fn is_sticker(app: &ZaloApp, msg: &ChatMessage) -> bool {
+    !msg.recalled
+        && msg.attachment.as_ref().is_some_and(|a| {
+            a.kind.as_deref() == Some("sticker")
+                && a.display_image_url()
+                    .is_some_and(|u| app.image_cache.contains_key(u))
+        })
+}
+
+fn apply_bubble_card(
+    el: Div,
+    bg: Color,
+    radius: Radius,
+    match_state: SearchMatchState<'_>,
+    p: &M3Palette,
+) -> Div {
+    let el = with_radius(el.bg(bg), radius);
+    match match_state {
+        SearchMatchState::Focused { .. } => el.border(px(2.5)).border_color(p.tertiary),
+        SearchMatchState::Matched { .. } => {
+            el.border(px(1.5)).border_color(with_alpha(p.tertiary, 0.65))
+        }
+        SearchMatchState::None => el,
+    }
+}
+
+/// Renders message text with `StyledText` span highlights when in-chat search matches it,
+/// or a plain `ty::body_large` with zero overhead otherwise.
+fn highlighted_body_text(
+    body: &str,
+    base_color: Color,
+    match_state: SearchMatchState<'_>,
+    p: &M3Palette,
+) -> AnyElement {
+    let Some(query) = match_state.query() else {
+        return ty::body_large(body.to_string())
+            .text_color(base_color)
+            .into_any_element();
+    };
+    let ranges = find_highlight_ranges(body, query);
+    if ranges.is_empty() {
+        return ty::body_large(body.to_string())
+            .text_color(base_color)
+            .into_any_element();
+    }
+
+    let (hl_bg, hl_fg, hl_weight) = if match_state.is_focused() {
+        (hex(0xFFD54F), hex(0x1F1B00), SEMIBOLD)
+    } else {
+        (p.tertiary_container, p.on_tertiary_container, MEDIUM)
+    };
+    let style = HighlightStyle {
+        color: Some(hl_fg.to_hsla()),
+        background_color: Some(hl_bg.to_hsla()),
+        font_weight: Some(hl_weight),
+        ..Default::default()
+    };
+
+    div()
+        .font_family(ty::ROBOTO)
+        .text_size(px(15.5))
+        .font_weight(ty::REGULAR)
+        .line_height(px(22.0))
+        .text_color(base_color)
+        .child(
+            StyledText::new(body.to_string())
+                .with_highlights(ranges.into_iter().map(|(s, e)| (s..e, style))),
+        )
+        .into_any_element()
+}
+
+/// One message (`MessageRow`): selection check, group avatar slot, the bubble and its reactions.
+#[allow(clippy::too_many_arguments)]
+fn view_message_item(
+    app: &ZaloApp,
+    thread: &ThreadSummary,
+    msg: &ChatMessage,
+    first_of_run: bool,
+    last_of_run: bool,
+    p: &M3Palette,
+    motion: Motion,
+    max_bubble: f32,
+    match_state: SearchMatchState<'_>,
+    window: &mut Window,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
+    let is_group = thread.kind == "group";
+    let is_self = msg.is_self;
+    let selection = app.multi_select_mode;
+    let selected = app.selected_msg_ids.contains(&msg.id);
+
+    let the_bubble = bubble(
+        app,
+        thread,
+        msg,
+        first_of_run,
+        last_of_run,
+        p,
+        motion,
+        max_bubble,
+        match_state,
+        window,
+        cx,
+    );
+
+    let on_click_msg = if selection {
+        Message::ToggleSelectMessage(msg.id.clone())
+    } else {
+        Message::ToggleMessageActions(msg.id.clone())
+    };
+    let clickable = div()
+        .id(SharedString::from(format!("msg-bubble-{}", msg.id)))
+        .cursor_pointer()
+        .on_click(ZaloApp::on_click(on_click_msg.clone(), cx))
+        .on_mouse_down(
+            MouseButton::Right,
+            ZaloApp::on_event::<MouseDownEvent>(on_click_msg, cx),
+        )
+        .child(the_bubble);
+
+    let mut bubble_col = col()
+        .gap(px(2.0))
+        .when(is_self, |el| el.items_end())
+        .when(!is_self, |el| el.items_start());
+
+    if let SearchMatchState::Focused { ordinal, total, .. } = match_state {
+        bubble_col = bubble_col.child(
+            div()
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded_full()
+                .bg(p.tertiary_container)
+                .child(
+                    ty::label_small(format!("Match {ordinal} / {total}"))
+                        .font_weight(SEMIBOLD)
+                        .text_color(p.on_tertiary_container),
+                ),
+        );
+    }
+
+    bubble_col = bubble_col.child(clickable);
+
+    if !msg.reactions.is_empty() {
+        bubble_col = bubble_col.child(
+            div()
+                .pt(px(2.0))
+                .px(px(10.0))
+                .child(reactions_row(thread, msg, p, motion, cx)),
+        );
+    }
+
+    let mut line = div().flex().flex_row().items_end().w_full();
+    if is_self {
+        line = line.child(spacer()).child(bubble_col);
+    } else {
+        if is_group {
+            let mut slot = div().w(px(36.0)).flex_none();
+            if last_of_run {
+                slot = slot.child(avatar(
+                    &msg.from_name,
+                    None,
+                    &msg.from_id,
+                    false,
+                    28.0,
+                    app.settings.hide_avatars,
+                    p,
+                ));
+            }
+            line = line.child(slot);
+        }
+        line = line.child(bubble_col).child(spacer());
+    }
+
+    let mut outer = row().w_full();
+    if selection {
+        let (icon, tint) = if selected {
+            (ICON_CHECK_CIRCLE, p.primary)
+        } else {
+            (ICON_RECORD, with_alpha(p.on_surface_variant, 0.35))
+        };
+        outer = outer.child(
+            div()
+                .pl(px(4.0))
+                .pr(px(8.0))
+                .flex_none()
+                .child(svg_icon(icon, 22.0, tint)),
+        );
+    }
+    outer = outer.child(div().flex_1().min_w(px(0.0)).child(line));
+
+    let highlight = if selected {
+        with_alpha(p.primary_container, 0.45)
+    } else if match_state.is_focused() {
+        with_alpha(p.tertiary_container, 0.42)
+    } else if match_state.is_matched() {
+        with_alpha(p.tertiary_container, 0.16)
+    } else {
+        Color::TRANSPARENT
+    };
+
+    let framed_base = div()
+        .w_full()
+        .rounded(px(20.0))
+        .when(highlight.a > 0.0, |el| el.bg(highlight))
+        .when(selected || match_state.is_matched(), |el| {
+            el.px(px(4.0)).py(px(3.0))
+        })
+        .child(outer);
+
+    let framed: AnyElement = if selection {
+        div()
+            .id(SharedString::from(format!("msg-sel-row-{}", msg.id)))
+            .w_full()
+            .cursor_pointer()
+            .on_click(ZaloApp::on_click(Message::ToggleSelectMessage(msg.id.clone()), cx))
+            .child(framed_base)
+            .into_any_element()
+    } else {
+        framed_base.into_any_element()
+    };
+
+    div()
+        .w_full()
+        .pt(px(if first_of_run { 8.0 } else { 2.0 }))
+        .child(framed)
+        .into_any_element()
+}
+
 /// Multi-photo M3E Album Grid bubble for 2..=9 consecutive photo-only messages.
 #[allow(clippy::too_many_arguments)]
-fn view_album_item<'a>(
-    app: &'a ZaloApp,
-    thread: &'a ThreadSummary,
-    messages: &'a [ChatMessage],
+fn view_album_item(
+    app: &ZaloApp,
+    thread: &ThreadSummary,
+    messages: &[ChatMessage],
     indices: &[usize],
     first_of_run: bool,
     last_of_run: bool,
-    p: M3Palette,
+    p: &M3Palette,
+    motion: Motion,
     max_bubble: f32,
-    match_state: SearchMatchState<'a>,
-) -> Element<'a, Message> {
+    match_state: SearchMatchState<'_>,
+    cx: &Context<ZaloApp>,
+) -> AnyElement {
     let is_group = thread.kind == "group";
     let first_msg = &messages[indices[0]];
     let last_msg = &messages[*indices.last().unwrap()];
@@ -1154,10 +1472,10 @@ fn view_album_item<'a>(
     let (grid_w, layout_rows) = album_grid_rows(indices, max_bubble);
     let row_count = layout_rows.len();
 
-    let mut grid_col = column![].spacing(3).width(Length::Fixed(grid_w));
+    let mut grid_col = col().gap(px(3.0)).w(px(grid_w));
     for (r_idx, layout_row) in layout_rows.into_iter().enumerate() {
         let col_count = layout_row.len();
-        let mut tile_row = row![].spacing(3);
+        let mut tile_row = row().gap(px(3.0));
         for (c_idx, (msg_idx, tile_w, tile_h)) in layout_row.into_iter().enumerate() {
             let msg = &messages[msg_idx];
             let att = msg.attachment.as_ref();
@@ -1171,218 +1489,203 @@ fn view_album_item<'a>(
                 .unwrap_or_else(|| "Photo".to_string());
 
             let inner_r = 4.0_f32;
-            let tl = if r_idx == 0 && c_idx == 0 && !show_sender {
-                radius.top_left
-            } else {
-                inner_r
-            };
-            let tr = if r_idx == 0 && c_idx + 1 == col_count && !show_sender {
-                radius.top_right
-            } else {
-                inner_r
-            };
-            let br = if r_idx + 1 == row_count && c_idx + 1 == col_count {
-                radius.bottom_right
-            } else {
-                inner_r
-            };
-            let bl = if r_idx + 1 == row_count && c_idx == 0 {
-                radius.bottom_left
-            } else {
-                inner_r
-            };
-            let tile_radii = [tl, tr, br, bl];
-
-            let tile_visual: Element<'a, Message> = match app
-                .image_cache
-                .get(url)
-                .and_then(|b| rounded_image(b, tile_w, Some(tile_h), tile_h, tile_radii))
-            {
-                Some((handle, _)) => image::Image::new(handle)
-                    .width(Length::Fixed(tile_w))
-                    .height(Length::Fixed(tile_h))
-                    .content_fit(iced::ContentFit::Fill)
-                    .into(),
-                None => {
-                    let placeholder_r = Radius {
-                        top_left: tl,
-                        top_right: tr,
-                        bottom_right: br,
-                        bottom_left: bl,
-                    };
-                    container(svg_icon(ICON_PHOTO, 24.0, p.on_surface_variant))
-                        .width(Length::Fixed(tile_w))
-                        .height(Length::Fixed(tile_h))
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center)
-                        .style(move |_| card_style(p.surface_container_high, placeholder_r))
-                        .into()
-                }
+            let tile_radius = Radius {
+                top_left: if r_idx == 0 && c_idx == 0 && !show_sender {
+                    radius.top_left
+                } else {
+                    inner_r
+                },
+                top_right: if r_idx == 0 && c_idx + 1 == col_count && !show_sender {
+                    radius.top_right
+                } else {
+                    inner_r
+                },
+                bottom_right: if r_idx + 1 == row_count && c_idx + 1 == col_count {
+                    radius.bottom_right
+                } else {
+                    inner_r
+                },
+                bottom_left: if r_idx + 1 == row_count && c_idx == 0 {
+                    radius.bottom_left
+                } else {
+                    inner_r
+                },
             };
 
-            let clickable_tile = mouse_area(
-                button(tile_visual)
-                    .padding(0)
-                    .on_press(Message::OpenLightbox {
+            let tile_visual: AnyElement = match app.image(url) {
+                Some(image) => rounded_image(image, tile_w, tile_h, tile_radius),
+                None => with_radius(
+                    div()
+                        .w(px(tile_w))
+                        .h(px(tile_h))
+                        .flex_none()
+                        .bg(p.surface_container_high)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(svg_icon(ICON_PHOTO, 24.0, p.on_surface_variant)),
+                    tile_radius,
+                )
+                .into_any_element(),
+            };
+
+            let clickable_tile = div()
+                .id(SharedString::from(format!("album-tile-{}", msg.id)))
+                .cursor_pointer()
+                .on_click(ZaloApp::on_click(
+                    Message::OpenLightbox {
                         url: full_url,
                         title,
-                    })
-                    .style(|_theme, _status| button::Style::default()),
-            )
-            .on_right_press(Message::ToggleMessageActions(msg.id.clone()));
+                    },
+                    cx,
+                ))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    ZaloApp::on_event::<MouseDownEvent>(
+                        Message::ToggleMessageActions(msg.id.clone()),
+                        cx,
+                    ),
+                )
+                .child(tile_visual);
 
-            tile_row = tile_row.push(clickable_tile);
+            tile_row = tile_row.child(clickable_tile);
         }
-        grid_col = grid_col.push(tile_row);
+        grid_col = grid_col.child(tile_row);
     }
 
     // One shared timestamp + DeliveryIcon pill at the bottom-right of the album grid.
     let pill_bg = Color::from_rgba(0.0, 0.0, 0.0, 0.55);
-    let pill = container(bubble_footer(app, last_msg, Color::WHITE, pill_bg))
-        .padding([3, 8])
-        .style(move |_| card_style(pill_bg, 999.0));
-    let grid_with_pill: Element<'a, Message> = stack![
-        grid_col,
-        container(pill)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::End)
-            .align_y(Alignment::End)
-            .padding(8),
-    ]
-    .into();
+    let grid_with_pill = div().relative().w(px(grid_w)).child(grid_col).child(
+        div()
+            .absolute()
+            .right(px(8.0))
+            .bottom(px(8.0))
+            .px(px(8.0))
+            .py(px(3.0))
+            .rounded_full()
+            .bg(pill_bg)
+            .child(bubble_footer(app, last_msg, Color::WHITE, pill_bg)),
+    );
 
-    let mut album_inner = column![].width(Length::Fixed(grid_w));
+    let mut album_inner = col().w(px(grid_w));
     if show_sender {
-        album_inner = album_inner.push(
-            container(ty::one_line(
-                ty::label_large(first_msg.from_name.as_str())
-                    .font(SEMIBOLD)
-                    .color(sender_name_color(&first_msg.from_id, p.chat.dark)),
-            ))
-            .padding(Padding {
-                top: 8.0,
-                right: 12.0,
-                bottom: 4.0,
-                left: 12.0,
-            }),
+        album_inner = album_inner.child(
+            div().pt(px(8.0)).pb(px(4.0)).px(px(12.0)).child(
+                ty::label_large(first_msg.from_name.clone())
+                    .font_weight(SEMIBOLD)
+                    .text_color(sender_name_color(&first_msg.from_id, p.chat.dark))
+                    .truncate(),
+            ),
         );
     }
-    album_inner = album_inner.push(grid_with_pill);
+    album_inner = album_inner.child(grid_with_pill);
 
-    let album_bubble = container(album_inner)
-        .clip(true)
-        .style(move |_| bubble_card_style(container_bg, radius, match_state, p));
+    let album_bubble = apply_bubble_card(div().overflow_hidden().child(album_inner), container_bg, radius, match_state, p);
 
-    let mut bubble_col = column![album_bubble]
-        .spacing(0)
-        .align_x(if is_self { Alignment::End } else { Alignment::Start });
+    let mut bubble_col = col()
+        .when(is_self, |el| el.items_end())
+        .when(!is_self, |el| el.items_start())
+        .child(album_bubble);
 
-    // Surface any reactions attached to photos inside the album.
     for &msg_idx in indices {
         let m = &messages[msg_idx];
         if !m.reactions.is_empty() {
-            bubble_col = bubble_col.push(
-                container(reactions_row(thread, m, p)).padding(Padding {
-                    top: 2.0,
-                    right: 10.0,
-                    bottom: 0.0,
-                    left: 10.0,
-                }),
+            bubble_col = bubble_col.child(
+                div()
+                    .pt(px(2.0))
+                    .px(px(10.0))
+                    .child(reactions_row(thread, m, p, motion, cx)),
             );
         }
     }
 
-    let mut line = row![].align_y(Alignment::End).width(Length::Fill);
+    let mut line = div().flex().flex_row().items_end().w_full();
     if is_self {
-        line = line.push(horizontal_space()).push(bubble_col);
+        line = line.child(spacer()).child(bubble_col);
     } else {
         if is_group {
-            let slot: Element<'a, Message> = if last_of_run {
-                avatar_widget(
+            let mut slot = div().w(px(36.0)).flex_none();
+            if last_of_run {
+                slot = slot.child(avatar(
                     &first_msg.from_name,
                     None,
                     &first_msg.from_id,
                     false,
                     28.0,
                     app.settings.hide_avatars,
-                    &p,
-                )
-            } else {
-                horizontal_space().into()
-            };
-            line = line.push(container(slot).width(Length::Fixed(36.0)));
+                    p,
+                ));
+            }
+            line = line.child(slot);
         }
-        line = line.push(bubble_col).push(horizontal_space());
+        line = line.child(bubble_col).child(spacer());
     }
 
-    container(line)
-        .width(Length::Fill)
-        .padding(Padding {
-            top: if first_of_run { 8.0 } else { 2.0 },
-            right: 0.0,
-            bottom: 0.0,
-            left: 0.0,
-        })
-        .into()
+    div()
+        .w_full()
+        .pt(px(if first_of_run { 8.0 } else { 2.0 }))
+        .child(line)
+        .into_any_element()
 }
 
 /// Time (+ saved mark + delivery checks) shown at the end of every bubble.
-fn bubble_footer<'a>(
-    app: &'a ZaloApp,
-    msg: &'a ChatMessage,
-    meta: Color,
-    check_bg: Color,
-) -> Element<'a, Message> {
-    let mut r = row![].spacing(3).align_y(Alignment::Center);
+fn bubble_footer(app: &ZaloApp, msg: &ChatMessage, meta: Color, check_bg: Color) -> Div {
+    let mut r = row().gap(px(3.0)).flex_none();
     if app.settings.saved_messages.iter().any(|s| s.id == msg.id) {
-        r = r.push(svg_icon(ICON_BOOKMARK, 12.0, meta));
+        r = r.child(svg_icon(ICON_BOOKMARK, 12.0, meta));
     }
-    r = r.push(ty::label_small(format_clock(msg.ts)).font(ty::ROBOTO).color(meta));
+    r = r.child(
+        ty::label_small(format_clock(msg.ts))
+            .font_weight(ty::REGULAR)
+            .text_color(meta)
+            .whitespace_nowrap(),
+    );
     if msg.is_self && !msg.recalled {
         if let Some(deliv) = DeliveryState::for_message(msg) {
             let w = if deliv == DeliveryState::Sent { 12.0 } else { 18.0 };
             r = r
-                .push(container(horizontal_space()).width(Length::Fixed(1.0)))
-                .push(svg_raw(delivery_icon_svg(deliv, meta, check_bg), w, 12.0));
+                .child(div().w(px(1.0)))
+                .child(svg_raw(delivery_icon_svg(deliv, meta, check_bg), w, 12.0));
         }
     }
-    r.into()
+    r
 }
 
 /// `TextWithFooter`: the time sits on the text's last line when it fits, else on its own line.
-fn text_with_footer<'a>(
-    body: Element<'a, Message>,
+fn text_with_footer(
+    body: AnyElement,
     text_len: usize,
     multiline: bool,
-    footer: Element<'a, Message>,
+    footer: Div,
     max_inner: f32,
-) -> Element<'a, Message> {
-    // ~7.6px per character at 15.5px Roboto; the footer needs ~70px.
+) -> AnyElement {
     let fits_inline = !multiline && (text_len as f32) * 7.6 + 78.0 <= max_inner;
     if fits_inline {
-        row![body, footer]
-            .spacing(8)
-            .align_y(Alignment::End)
-            .into()
+        div()
+            .flex()
+            .flex_row()
+            .items_end()
+            .gap(px(8.0))
+            .child(body)
+            .child(footer)
+            .into_any_element()
     } else {
-        column![
-            body,
-            container(footer).width(Length::Fill).align_x(Alignment::End),
-        ]
-        .spacing(2)
-        .into()
+        col()
+            .gap(px(2.0))
+            .child(body)
+            .child(div().w_full().flex().justify_end().child(footer))
+            .into_any_element()
     }
 }
 
 /// `QuoteBlock`: a 4px bar, sender in `labelLarge` SemiBold and up to 3 lines of text.
-fn quote_block<'a>(
+fn quote_block(
     from: &str,
     body: &str,
     on_outgoing: bool,
     content: Color,
-    p: M3Palette,
-) -> Element<'a, Message> {
+    p: &M3Palette,
+) -> Div {
     let bar = if on_outgoing {
         p.chat.on_outgoing
     } else {
@@ -1398,47 +1701,52 @@ fn quote_block<'a>(
     } else {
         truncate_chars(body, 160)
     };
-    container(
-        row![
-            container(horizontal_space())
-                .width(Length::Fixed(4.0))
-                .height(Length::Fill)
-                .style(move |_| card_style(bar, 0.0)),
-            container(
-                column![
-                    ty::label_large(if from.is_empty() {
-                        "Message".to_string()
-                    } else {
-                        from.to_string()
-                    })
-                    .font(SEMIBOLD)
-                    .color(content)
-                    .wrapping(Wrapping::None),
-                    ty::body_medium(quoted).color(content),
-                ]
-                .spacing(1),
-            )
-            .padding([6, 10]),
-        ]
-        .height(Length::Shrink),
-    )
-    .clip(true)
-    .style(move |_| card_style(bg, 10.0))
-    .into()
+    let sender = if from.is_empty() {
+        "Message".to_string()
+    } else {
+        from.to_string()
+    };
+
+    div()
+        .flex()
+        .flex_row()
+        .items_stretch()
+        .rounded(px(10.0))
+        .overflow_hidden()
+        .bg(bg)
+        .child(div().w(px(4.0)).flex_none().bg(bar))
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(0.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .gap(px(1.0))
+                .child(
+                    ty::label_large(sender)
+                        .font_weight(SEMIBOLD)
+                        .text_color(content)
+                        .truncate(),
+                )
+                .child(ty::body_medium(quoted).text_color(content)),
+        )
 }
 
 /// The bubble itself (`Bubble` / `StickerBubble`), also drawn in the focused-message overlay.
 #[allow(clippy::too_many_arguments)]
-fn bubble<'a>(
-    app: &'a ZaloApp,
-    thread: &'a ThreadSummary,
-    msg: &'a ChatMessage,
+fn bubble(
+    app: &ZaloApp,
+    thread: &ThreadSummary,
+    msg: &ChatMessage,
     first_of_run: bool,
     last_of_run: bool,
-    p: M3Palette,
+    p: &M3Palette,
+    motion: Motion,
     max_bubble: f32,
-    match_state: SearchMatchState<'a>,
-) -> Element<'a, Message> {
+    match_state: SearchMatchState<'_>,
+    window: &mut Window,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
     let is_group = thread.kind == "group";
     let is_self = msg.is_self;
     let obscured = app.settings.hide_messages && !app.peeked_msg_ids.contains(&msg.id);
@@ -1454,65 +1762,77 @@ fn bubble<'a>(
     };
     let meta = with_alpha(content, 0.75);
     let radius = grouped_bubble_radius(is_self, first_of_run, last_of_run);
-    let show_sender =
-        is_group && !is_self && first_of_run && !msg.from_name.is_empty() && !app.settings.hide_names;
-    let sender_label = || -> Element<'a, Message> {
-        ty::one_line(
-            ty::label_large(msg.from_name.as_str())
-                .font(SEMIBOLD)
-                .color(sender_name_color(&msg.from_id, p.chat.dark)),
-        )
+    let show_sender = is_group
+        && !is_self
+        && first_of_run
+        && !msg.from_name.is_empty()
+        && !app.settings.hide_names;
+
+    let sender_label = || -> Div {
+        ty::label_large(msg.from_name.clone())
+            .font_weight(SEMIBOLD)
+            .text_color(sender_name_color(&msg.from_id, p.chat.dark))
+            .truncate()
     };
 
     // "Hide messages": a dim placeholder until clicked (peek).
     if obscured {
-        return mouse_area(
-            container(
-                row![
+        let card = apply_bubble_card(
+            div()
+                .px(px(12.0))
+                .py(px(8.0))
+                .flex()
+                .flex_row()
+                .items_end()
+                .gap(px(8.0))
+                .child(
                     ty::body_large("Hidden message · click to show")
-                        .font(ITALIC)
-                        .color(meta),
-                    bubble_footer(app, msg, meta, container_bg),
-                ]
-                .spacing(8)
-                .align_y(Alignment::End),
-            )
-            .padding([8, 12])
-            .style(move |_| bubble_card_style(container_bg, radius, match_state, p)),
+                        .italic()
+                        .text_color(meta),
+                )
+                .child(bubble_footer(app, msg, meta, container_bg)),
+            container_bg,
+            radius,
+            match_state,
+            p,
+        );
+        return stop_bubble_click(
+            div()
+                .id(SharedString::from(format!("peek-{}", msg.id)))
+                .cursor_pointer()
+                .on_click(ZaloApp::on_click(Message::PeekMessage(msg.id.clone()), cx))
+                .child(card),
         )
-        .on_press(Message::PeekMessage(msg.id.clone()))
-        .into();
+        .into_any_element();
     }
 
     // Stickers stand alone, with the time under them.
     if is_sticker(app, msg) {
         let att = msg.attachment.as_ref().expect("sticker attachment");
         let url = att.display_image_url().unwrap_or_default();
-        let mut col = column![].spacing(2).align_x(if is_self {
-            Alignment::End
-        } else {
-            Alignment::Start
-        });
+        let mut c = col()
+            .gap(px(2.0))
+            .when(is_self, |el| el.items_end())
+            .when(!is_self, |el| el.items_start());
         if show_sender {
-            col = col.push(container(sender_label()).padding([0, 4]));
+            c = c.child(div().px(px(4.0)).child(sender_label()));
         }
-        if let Some(bytes) = app.image_cache.get(url) {
-            col = col.push(
-                image::Image::new(cached_image(bytes))
-                    .width(Length::Fixed(148.0))
-                    .height(Length::Fixed(148.0))
-                    .content_fit(iced::ContentFit::Contain),
+        if let Some(image) = app.image(url) {
+            c = c.child(
+                img(image)
+                    .w(px(148.0))
+                    .h(px(148.0))
+                    .object_fit(ObjectFit::Contain),
             );
         }
-        col = col.push(
-            container(
+        c = c.child(
+            div().px(px(4.0)).child(
                 ty::label_small(format_clock(msg.ts))
-                    .font(ty::ROBOTO)
-                    .color(p.on_surface_variant),
-            )
-            .padding([0, 4]),
+                    .font_weight(ty::REGULAR)
+                    .text_color(p.on_surface_variant),
+            ),
         );
-        return col.into();
+        return c.into_any_element();
     }
 
     // Edge-to-edge photo / GIF / video, clipped by the bubble shape, with a time pill.
@@ -1520,116 +1840,103 @@ fn bubble<'a>(
         let att = msg.attachment.as_ref().expect("media attachment");
         let url = att.display_image_url().unwrap_or_default();
         let media_w = 280.0_f32.min(max_bubble);
-        let mut col = column![].width(Length::Fixed(media_w));
-        if show_sender || msg.quote.is_some() {
-            let mut header = column![].spacing(2);
+        let mut c = col().w(px(media_w));
+        let has_header = show_sender || msg.quote.is_some();
+        if has_header {
+            let mut header = col().gap(px(2.0)).pt(px(8.0)).pb(px(4.0)).px(px(12.0));
             if show_sender {
-                header = header.push(sender_label());
+                header = header.child(sender_label());
             }
             if let Some(q) = &msg.quote {
-                header = header.push(quote_block(&q.from_name, &q.text, is_self, content, p));
+                header = header.child(quote_block(&q.from_name, &q.text, is_self, content, p));
             }
-            col = col.push(container(header).padding(Padding {
-                top: 8.0,
-                right: 12.0,
-                bottom: 4.0,
-                left: 12.0,
-            }));
+            c = c.child(header);
         }
+
         let caption = msg.text.trim();
-        // The picture's own corners follow the bubble, except where a header or caption meets it.
-        let has_header = show_sender || msg.quote.is_some();
         let has_caption = !caption.is_empty();
-        let img_radii = [
-            if has_header { 0.0 } else { radius.top_left },
-            if has_header { 0.0 } else { radius.top_right },
-            if has_caption { 0.0 } else { radius.bottom_right },
-            if has_caption { 0.0 } else { radius.bottom_left },
-        ];
-        let fixed_h = match (att.width, att.height) {
-            (Some(w), Some(h)) if w > 0 && h > 0 => {
-                Some((media_w * h as f32 / w as f32).clamp(120.0, 360.0))
-            }
-            _ => None,
+        let img_radius = Radius {
+            top_left: if has_header { 0.0 } else { radius.top_left },
+            top_right: if has_header { 0.0 } else { radius.top_right },
+            bottom_right: if has_caption { 0.0 } else { radius.bottom_right },
+            bottom_left: if has_caption { 0.0 } else { radius.bottom_left },
         };
-        let img: Element<'a, Message> = match app
-            .image_cache
-            .get(url)
-            .and_then(|b| rounded_image(b, media_w, fixed_h, 360.0, img_radii))
-        {
-            Some((handle, draw_h)) => {
-                let picture = image::Image::new(handle)
-                    .width(Length::Fixed(media_w))
-                    .height(Length::Fixed(draw_h))
-                    .content_fit(iced::ContentFit::Fill);
-                let full_url = att.remote_href().unwrap_or(url).to_string();
-                let title = att.title.clone().unwrap_or_else(|| "Photo".to_string());
-                button(picture)
-                    .padding(0)
-                    .on_press(Message::OpenLightbox {
-                        url: full_url,
-                        title,
-                    })
-                    .style(|_theme, _status| button::Style::default())
-                    .into()
+
+        let media_el: AnyElement = if let Some(image) = app.image(url) {
+            let dims = match (att.width, att.height) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
+                _ => image_dimensions(&image),
+            };
+            let draw_h = dims
+                .map(|(w, h)| (media_w * h as f32 / w as f32).clamp(120.0, 360.0))
+                .unwrap_or(200.0);
+            let full_url = att.remote_href().unwrap_or(url).to_string();
+            let title = att.title.clone().unwrap_or_else(|| "Photo".to_string());
+            let picture = stop_bubble_click(
+                div()
+                    .id(SharedString::from(format!("media-img-{}", msg.id)))
+                    .cursor_pointer()
+                    .on_click(ZaloApp::on_click(
+                        Message::OpenLightbox {
+                            url: full_url,
+                            title,
+                        },
+                        cx,
+                    ))
+                    .child(rounded_image(image, media_w, draw_h, img_radius)),
+            );
+            if has_caption {
+                picture.into_any_element()
+            } else {
+                let pill_bg = Color::from_rgba(0.0, 0.0, 0.0, 0.5);
+                div()
+                    .relative()
+                    .w(px(media_w))
+                    .h(px(draw_h))
+                    .child(picture)
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(8.0))
+                            .bottom(px(8.0))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .bg(pill_bg)
+                            .child(bubble_footer(app, msg, Color::WHITE, pill_bg)),
+                    )
+                    .into_any_element()
             }
-            None => horizontal_space().into(),
-        };
-        let media: Element<'a, Message> = if caption.is_empty() {
-            let pill_bg = Color::from_rgba(0.0, 0.0, 0.0, 0.5);
-            let pill = container(bubble_footer(app, msg, Color::WHITE, pill_bg))
-                .padding([3, 8])
-                .style(move |_| card_style(pill_bg, 999.0));
-            stack![
-                img,
-                container(pill)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_x(Alignment::End)
-                    .align_y(Alignment::End)
-                    .padding(8),
-            ]
-            .into()
         } else {
-            img
+            div().into_any_element()
         };
-        col = col.push(media);
-        if !caption.is_empty() {
-            col = col.push(
-                container(text_with_footer(
+
+        c = c.child(media_el);
+        if has_caption {
+            c = c.child(
+                div().px(px(12.0)).py(px(8.0)).child(text_with_footer(
                     highlighted_body_text(caption, content, match_state, p),
                     caption.chars().count(),
                     caption.contains('\n'),
                     bubble_footer(app, msg, meta, container_bg),
                     media_w - 24.0,
-                ))
-                .padding([8, 12]),
+                )),
             );
         }
-        return container(col)
-            .clip(true)
-            .style(move |_| bubble_card_style(container_bg, radius, match_state, p))
-            .into();
+        return apply_bubble_card(div().overflow_hidden().child(c), container_bg, radius, match_state, p)
+            .into_any_element();
     }
 
     // Regular bubble.
-    let mut inner = column![].spacing(0);
+    let mut inner = col();
     if show_sender {
-        inner = inner.push(container(sender_label()).padding(Padding {
-            top: 0.0,
-            right: 0.0,
-            bottom: 2.0,
-            left: 0.0,
-        }));
+        inner = inner.child(div().pb(px(2.0)).child(sender_label()));
     }
     if let Some(q) = &msg.quote {
-        inner = inner.push(
-            container(quote_block(&q.from_name, &q.text, is_self, content, p)).padding(Padding {
-                top: 0.0,
-                right: 0.0,
-                bottom: 6.0,
-                left: 0.0,
-            }),
+        inner = inner.child(
+            div()
+                .pb(px(6.0))
+                .child(quote_block(&q.from_name, &q.text, is_self, content, p)),
         );
     }
 
@@ -1638,20 +1945,26 @@ fn bubble<'a>(
         if let Some(orig) = msg.recalled_text.as_deref().filter(|s| !s.is_empty()) {
             // "Keep recalled messages": the original stays readable but dimmed, with a tag.
             inner = inner
-                .push(
-                    row![
-                        svg_icon(ICON_UNDO, 14.0, meta),
-                        ty::label_small("Recalled").font(ITALIC).color(meta),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
+                .child(
+                    row()
+                        .gap(px(4.0))
+                        .pb(px(4.0))
+                        .child(svg_icon(ICON_UNDO, 14.0, meta))
+                        .child(ty::label_small("Recalled").italic().text_color(meta)),
                 )
-                .push(container(horizontal_space()).height(Length::Fixed(4.0)))
-                .push(highlighted_body_text(orig, with_alpha(content, 0.6), match_state, p))
-                .push(container(footer).width(Length::Fill).align_x(Alignment::End));
+                .child(highlighted_body_text(
+                    orig,
+                    with_alpha(content, 0.6),
+                    match_state,
+                    p,
+                ))
+                .child(div().w_full().flex().justify_end().pt(px(2.0)).child(footer));
         } else {
-            inner = inner.push(text_with_footer(
-                ty::body_large("Message recalled").font(ITALIC).color(meta).into(),
+            inner = inner.child(text_with_footer(
+                ty::body_large("Message recalled")
+                    .italic()
+                    .text_color(meta)
+                    .into_any_element(),
                 16,
                 false,
                 footer,
@@ -1660,44 +1973,37 @@ fn bubble<'a>(
         }
     } else {
         if let Some(att) = &msg.attachment {
-            inner = inner
-                .push(view_attachment(app, thread, att, msg, content, p))
-                .push(container(horizontal_space()).height(Length::Fixed(4.0)));
+            inner = inner.child(
+                div().pb(px(4.0)).child(view_attachment(
+                    app, thread, att, msg, content, p, motion, window, cx,
+                )),
+            );
         }
         let body_text = msg.text.trim_end();
-        let body: Element<'a, Message> = if body_text.is_empty() {
-            horizontal_space().width(Length::Fixed(0.0)).into()
+        if body_text.is_empty() {
+            inner = inner.child(div().w_full().flex().justify_end().child(footer));
         } else {
-            highlighted_body_text(body_text, content, match_state, p)
-        };
-        inner = inner.push(text_with_footer(
-            body,
-            body_text.chars().count(),
-            body_text.contains('\n'),
-            footer,
-            max_bubble - 24.0,
-        ));
+            inner = inner.child(text_with_footer(
+                highlighted_body_text(body_text, content, match_state, p),
+                body_text.chars().count(),
+                body_text.contains('\n'),
+                footer,
+                max_bubble - 24.0,
+            ));
+        }
 
         if let Some(translated) = app.translations.get(&msg.id) {
-            inner = inner.push(
-                container(
-                    column![
-                        row![
-                            svg_icon(ICON_TRANSLATE, 12.0, meta),
-                            ty::label_small("Translated").color(meta),
-                        ]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
-                        ty::body_medium(translated.as_str()).color(content),
-                    ]
-                    .spacing(2),
-                )
-                .padding(Padding {
-                    top: 6.0,
-                    right: 0.0,
-                    bottom: 0.0,
-                    left: 0.0,
-                }),
+            inner = inner.child(
+                col()
+                    .pt(px(6.0))
+                    .gap(px(2.0))
+                    .child(
+                        row()
+                            .gap(px(4.0))
+                            .child(svg_icon(ICON_TRANSLATE, 12.0, meta))
+                            .child(ty::label_small("Translated").text_color(meta)),
+                    )
+                    .child(ty::body_medium(translated.clone()).text_color(content)),
             );
         }
 
@@ -1708,47 +2014,71 @@ fn bubble<'a>(
                 .or_else(|| msg.attachment.as_ref().and_then(|a| a.otp.clone()))
                 .or_else(|| extract_otp_code(&msg.text));
             if let Some(code) = otp {
-                inner = inner.push(container(otp_chip(code, p)).padding(Padding {
-                    top: 8.0,
-                    right: 0.0,
-                    bottom: 0.0,
-                    left: 0.0,
-                }));
+                inner = inner.child(
+                    div()
+                        .pt(px(8.0))
+                        .flex()
+                        .flex_row()
+                        .child(otp_chip(&msg.id, code, p, motion, cx)),
+                );
             }
         }
     }
 
-    container(inner)
-        .padding([8, 12])
-        .max_width(max_bubble)
-        .style(move |_| bubble_card_style(container_bg, radius, match_state, p))
-        .into()
+    apply_bubble_card(
+        div().px(px(12.0)).py(px(8.0)).max_w(px(max_bubble)).child(inner),
+        container_bg,
+        radius,
+        match_state,
+        p,
+    )
+    .into_any_element()
 }
 
 /// `OtpCopyChip`: tonal pill with a copy icon and the code.
-fn otp_chip<'a>(code: String, p: M3Palette) -> Element<'a, Message> {
-    button(
-        row![
-            svg_icon(ICON_COPY, 16.0, p.on_secondary_container),
-            ty::label_large(format!("Copy code {code}")).color(p.on_secondary_container),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+fn otp_chip(
+    msg_id: &str,
+    code: String,
+    p: &M3Palette,
+    motion: Motion,
+    cx: &Context<ZaloApp>,
+) -> Div {
+    let label = format!("Copy code {code}");
+    stop_bubble_click(
+        pressable(
+            SharedString::from(format!("otp-{msg_id}")),
+            p.on_secondary_container,
+        )
+        .surface(p.secondary_container)
+        .radius(20.0)
+        .pressed_radius(12.0)
+        .motion(motion)
+        .px(px(14.0))
+        .py(px(8.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .on_click_msg(Message::CopyText(code), cx)
+        .child(svg_icon(ICON_COPY, 16.0, p.on_secondary_container))
+        .child(
+            ty::label_large(label)
+                .text_color(p.on_secondary_container)
+                .whitespace_nowrap(),
+        ),
     )
-    .padding([8, 14])
-    .on_press(Message::CopyText(code))
-    .style(tonal_button_style(p, false))
-    .into()
 }
 
 /// `Reactions`: round chips under the bubble with a 2px ring in the chat background.
-fn reactions_row<'a>(
-    thread: &'a ThreadSummary,
-    msg: &'a ChatMessage,
-    p: M3Palette,
-) -> Element<'a, Message> {
-    let mut r = row![].spacing(4);
-    for rx in &msg.reactions {
+fn reactions_row(
+    thread: &ThreadSummary,
+    msg: &ChatMessage,
+    p: &M3Palette,
+    motion: Motion,
+    cx: &Context<ZaloApp>,
+) -> Div {
+    let mut r = row().gap(px(4.0)).flex_wrap();
+    for (idx, rx) in msg.reactions.iter().enumerate() {
         let label = if rx.count > 1 {
             format!("{} {}", rx.emoji, rx.count)
         } else {
@@ -1760,196 +2090,237 @@ fn reactions_row<'a>(
             p.chat.incoming
         };
         let fg = p.chat.on_incoming;
-        r = r.push(
-            button(ty::label_medium(truncate_chars(&label, 18)).color(fg))
-                .padding([3, 8])
-                .on_press(Message::SendReaction {
+        r = r.child(
+            pressable(
+                SharedString::from(format!("rx-{}-{idx}", msg.id)),
+                fg,
+            )
+            .surface(bg)
+            .radius(999.0)
+            .motion(motion)
+            .px(px(8.0))
+            .py(px(3.0))
+            .border_2()
+            .border_color(p.chat.chat_bg)
+            .on_click_msg(
+                Message::SendReaction {
                     tref: thread.thread_ref(),
                     msg_id: msg.id.clone(),
                     reaction: rx.key.clone(),
-                })
-                .style(move |_theme, status| button::Style {
-                    background: Some(Background::Color(match status {
-                        button::Status::Hovered => lerp_color(bg, fg, 0.08),
-                        _ => bg,
-                    })),
-                    text_color: fg,
-                    border: Border {
-                        radius: 999.0.into(),
-                        width: 2.0,
-                        color: p.chat.chat_bg,
-                    },
-                    ..Default::default()
-                }),
+                },
+                cx,
+            )
+            .child(ty::label_medium(truncate_chars(&label, 18)).text_color(fg)),
         );
     }
-    r.into()
+    r
 }
 
-/// `TypingBubble`: three dots in an incoming bubble.
-fn typing_bubble<'a>(
-    app: &'a ZaloApp,
-    is_group: bool,
-    who: &str,
-    now: i64,
-    p: M3Palette,
-) -> Element<'a, Message> {
-    let phase = (now / 150) as usize;
-    let mut dots = row![].spacing(5);
-    for i in 0..3usize {
-        let alpha = if (phase + 3 - i) % 3 == 0 { 0.9 } else { 0.35 };
-        dots = dots.push(
-            container(horizontal_space())
-                .width(Length::Fixed(8.0))
-                .height(Length::Fixed(8.0))
-                .style(move |_| card_style(with_alpha(p.chat.on_incoming, alpha * 0.7), 999.0)),
-        );
-    }
-    let bubble = container(dots)
-        .padding([14, 16])
-        .style(move |_| card_style(p.chat.incoming, 18.0));
-    let mut r = row![].align_y(Alignment::End);
+/// `TypingBubble`: three smoothly pulsing dots in an incoming bubble.
+fn typing_bubble(app: &ZaloApp, is_group: bool, who: &str, p: &M3Palette) -> Div {
+    let dot_color = p.chat.on_incoming;
+    let dots = row().gap(px(5.0)).children((0..3usize).map(move |i| {
+        div()
+            .size(px(8.0))
+            .rounded_full()
+            .bg(dot_color)
+            .with_animation(
+                SharedString::from(format!("typing-dot-{i}")),
+                Animation::new(Duration::from_millis(1200)).repeat(),
+                move |el, t| {
+                    let phase = (t + i as f32 * 0.22) % 1.0;
+                    let wave = (phase * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                    el.opacity(0.28 + 0.62 * wave)
+                        .relative()
+                        .top(px(-2.5 * wave))
+                },
+            )
+    }));
+
+    let bubble = div()
+        .px(px(16.0))
+        .py(px(14.0))
+        .rounded(px(18.0))
+        .bg(p.chat.incoming)
+        .child(dots);
+
+    let mut r = div().flex().flex_row().items_end();
     if is_group {
-        r = r.push(
-            container(avatar_widget(
+        r = r.child(
+            div().w(px(36.0)).flex_none().child(avatar(
                 who,
                 None,
                 who,
                 false,
                 28.0,
                 app.settings.hide_avatars,
-                &p,
-            ))
-            .width(Length::Fixed(36.0)),
+                p,
+            )),
         );
     }
-    container(r.push(bubble))
-        .padding(Padding {
-            top: 8.0,
-            right: 0.0,
-            bottom: 0.0,
-            left: 0.0,
-        })
-        .into()
+    div().pt(px(8.0)).child(r.child(bubble))
 }
 
-/// `FocusedMessageOverlay`: dimmed backdrop, a reaction pill, the bubble and a floating toolbar.
-fn focused_message_overlay<'a>(
-    app: &'a ZaloApp,
-    thread: &'a ThreadSummary,
-    msg: &'a ChatMessage,
-    p: M3Palette,
+// ============================================================================
+// Focused-message overlay (long-press / click action menu)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn focused_message_overlay(
+    app: &ZaloApp,
+    thread: &ThreadSummary,
+    msg: &ChatMessage,
+    p: &M3Palette,
+    motion: Motion,
     max_bubble: f32,
-) -> Element<'a, Message> {
+    progress: f32,
+    window: &mut Window,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
+    let t = progress.clamp(0.0, 1.0);
     let is_group = thread.kind == "group";
     let dismiss = Message::ToggleMessageActions(msg.id.clone());
-    let scrim = mouse_area(
-        container(horizontal_space())
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|_| card_style(Color::from_rgba(0.0, 0.0, 0.0, 0.55), 0.0)),
-    )
-    .on_press(dismiss);
 
-    let mut col = column![]
-        .spacing(14)
-        .width(Length::Fill)
-        .align_x(if msg.is_self {
-            Alignment::End
-        } else {
-            Alignment::Start
-        });
+    let mut stack_col = col()
+        .w_full()
+        .gap(px(14.0))
+        .when(msg.is_self, |el| el.items_end())
+        .when(!msg.is_self, |el| el.items_start());
 
+    // ---- Floating quick reactions pill
     if !msg.recalled {
-        let mut reacts = row![].spacing(2).align_y(Alignment::Center);
+        let mut reacts = row().gap(px(2.0));
         for (rkey, emoji) in QUICK_REACTIONS {
             let mine = msg.reactions.iter().any(|r| r.mine && r.key == rkey);
-            reacts = reacts.push(
-                button(
-                    container(text(emoji).size(24).shaping(iced::widget::text::Shaping::Advanced))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center),
-                )
-                .width(Length::Fixed(44.0))
-                .height(Length::Fixed(44.0))
-                .padding(0)
-                .on_press(Message::SendReaction {
+            let mut btn = pressable(
+                SharedString::from(format!("focus-rx-{}-{rkey}", msg.id)),
+                p.on_surface,
+            )
+            .radius(22.0)
+            .pressed_radius(14.0)
+            .motion(motion)
+            .size(px(44.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click_msg(
+                Message::SendReaction {
                     tref: thread.thread_ref(),
                     msg_id: msg.id.clone(),
                     reaction: rkey.to_string(),
-                })
-                .style(icon_button_style(
-                    p,
-                    if mine { Some(p.primary_container) } else { None },
-                )),
-            );
+                },
+                cx,
+            )
+            .child(div().text_size(px(24.0)).child(emoji));
+            if mine {
+                btn = btn.surface(p.primary_container);
+            }
+            reacts = reacts.child(btn);
         }
         if app.settings.custom_reactions {
-            reacts = reacts.push(
-                text_input("✨", &app.custom_react_input)
-                    .on_input(Message::CustomReactInputChanged)
-                    .on_submit(Message::SendCustomReaction {
-                        tref: thread.thread_ref(),
-                        msg_id: msg.id.clone(),
-                    })
-                    .width(Length::Fixed(64.0))
-                    .padding([8, 10])
-                    .size(14)
-                    .style(pill_input_style(p, 999.0)),
+            let custom_input = app.text_input(
+                "chat-custom-react",
+                &app.custom_react_input,
+                InputOptions::placeholder("✨"),
+                Message::CustomReactInputChanged,
+                Some(Message::SendCustomReaction {
+                    tref: thread.thread_ref(),
+                    msg_id: msg.id.clone(),
+                }),
+                window,
+                cx,
+            );
+            reacts = reacts.child(
+                div()
+                    .w(px(68.0))
+                    .h(px(36.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .bg(p.surface_container_highest)
+                    .flex()
+                    .items_center()
+                    .child(bare_input(&custom_input).text_size(px(14.0))),
             );
         }
-        col = col.push(opaque(
-            container(reacts)
-                .padding([6, 8])
-                .style(move |_| elevated(p.surface_container_high, 28.0, 6.0)),
-        ));
+        stack_col = stack_col.child(
+            div()
+                .id("focus-react-pill")
+                .occlude()
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(28.0))
+                .bg(p.surface_container_high)
+                .shadow(elevation_shadow(p, 3))
+                .relative()
+                .top(px((1.0 - t) * 14.0))
+                .opacity(t)
+                .child(reacts),
+        );
     }
 
-    col = col.push(opaque(
-        container(bubble(
-            app,
-            thread,
-            msg,
-            true,
-            true,
-            p,
-            max_bubble.min(310.0),
-            SearchMatchState::None,
-        ))
-        .style(
-            move |_| container::Style {
-                shadow: Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-                    offset: Vector::new(0.0, 4.0),
-                    blur_radius: 16.0,
-                },
-                border: Border {
-                    radius: 20.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        ),
-    ));
+    // ---- Elevated preview of the focused bubble
+    let preview_bubble = bubble(
+        app,
+        thread,
+        msg,
+        true,
+        true,
+        p,
+        motion,
+        max_bubble.min(310.0),
+        SearchMatchState::None,
+        window,
+        cx,
+    );
+    stack_col = stack_col.child(
+        div()
+            .id("focus-bubble-preview")
+            .occlude()
+            .rounded(px(20.0))
+            .shadow(elevation_shadow(p, 4))
+            .opacity(t)
+            .child(preview_bubble),
+    );
 
-    // Floating toolbar actions, in Android's order.
-    let mut items: Vec<Element<'a, Message>> = Vec::new();
+    // ---- Floating action toolbar (in Android's exact order)
+    let mut items: Vec<AnyElement> = Vec::new();
     if !msg.recalled {
-        items.push(toolbar_item(ICON_REPLY, "Reply", false, Message::StartReply(msg.clone()), p));
+        items.push(toolbar_item(
+            "tb-reply",
+            ICON_REPLY,
+            "Reply",
+            false,
+            Message::StartReply(msg.clone()),
+            p,
+            motion,
+            cx,
+        ));
         if !msg.text.trim().is_empty() && msg.attachment.is_none() {
-            items.push(toolbar_item(ICON_COPY, "Copy", false, Message::CopyText(msg.text.clone()), p));
+            items.push(toolbar_item(
+                "tb-copy",
+                ICON_COPY,
+                "Copy",
+                false,
+                Message::CopyText(msg.text.clone()),
+                p,
+                motion,
+                cx,
+            ));
         }
         items.push(toolbar_item(
+            "tb-forward",
             ICON_FORWARD,
             "Forward",
             false,
             Message::OpenForwardModal(vec![msg.id.clone()]),
             p,
+            motion,
+            cx,
         ));
         if app.settings.translation_enabled && !msg.text.trim().is_empty() {
             items.push(toolbar_item(
+                "tb-translate",
                 ICON_TRANSLATE,
                 "Translate",
                 false,
@@ -1958,10 +2329,13 @@ fn focused_message_overlay<'a>(
                     text: msg.text.clone(),
                 },
                 p,
+                motion,
+                cx,
             ));
         }
         if app.settings.notes_reminders_enabled {
             items.push(toolbar_item(
+                "tb-remind",
                 ICON_REMINDER,
                 "Remind me",
                 false,
@@ -1971,10 +2345,13 @@ fn focused_message_overlay<'a>(
                     text: msg.text.clone(),
                 },
                 p,
+                motion,
+                cx,
             ));
         }
         if app.settings.saved_messages_enabled {
             items.push(toolbar_item(
+                "tb-save",
                 ICON_BOOKMARK,
                 "Save",
                 false,
@@ -1984,10 +2361,13 @@ fn focused_message_overlay<'a>(
                     msg: msg.clone(),
                 },
                 p,
+                motion,
+                cx,
             ));
         }
         if is_group && !msg.text.trim().is_empty() {
             items.push(toolbar_item(
+                "tb-pin",
                 ICON_PIN_OUTLINED,
                 "Pin note",
                 false,
@@ -1996,18 +2376,24 @@ fn focused_message_overlay<'a>(
                     text: msg.text.clone(),
                 },
                 p,
+                motion,
+                cx,
             ));
         }
     }
     items.push(toolbar_item(
+        "tb-select",
         ICON_CHECK_CIRCLE,
         "Select",
         false,
         Message::StartMultiSelect(msg.id.clone()),
         p,
+        motion,
+        cx,
     ));
     if !msg.recalled && msg.is_self {
         items.push(toolbar_item(
+            "tb-recall",
             ICON_UNDO,
             "Recall",
             true,
@@ -2016,9 +2402,12 @@ fn focused_message_overlay<'a>(
                 msg_id: msg.id.clone(),
             },
             p,
+            motion,
+            cx,
         ));
     }
     items.push(toolbar_item(
+        "tb-delete",
         ICON_DELETE,
         "Delete for me",
         true,
@@ -2027,89 +2416,96 @@ fn focused_message_overlay<'a>(
             msg_id: msg.id.clone(),
         },
         p,
+        motion,
+        cx,
     ));
 
-    let toolbar = container(
-        scrollable(row(items).spacing(0).align_y(Alignment::Center)).direction(
-            scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(0).scroller_width(0)),
-        ),
-    )
-    .padding([4, 8])
-    .max_width(640)
-    .style(move |_| elevated(p.surface_container, 999.0, 6.0));
-    col = col.push(opaque(toolbar));
+    let toolbar = div()
+        .id("focus-action-toolbar")
+        .occlude()
+        .max_w(px(640.0))
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded_full()
+        .bg(p.surface_container)
+        .shadow(elevation_shadow(p, 3))
+        .relative()
+        .top(px((1.0 - t) * -12.0))
+        .opacity(t)
+        .child(hscroll_area("focus-toolbar-scroll").children(items));
 
-    let centered = container(col)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(16)
-        .align_y(Alignment::Center);
+    stack_col = stack_col.child(toolbar);
 
-    stack![scrim, centered]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-}
-
-fn elevated(bg: Color, radius: f32, blur: f32) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(bg)),
-        border: Border {
-            radius: radius.into(),
-            width: 0.0,
-            color: Color::TRANSPARENT,
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.30),
-            offset: Vector::new(0.0, 3.0),
-            blur_radius: blur * 2.0,
-        },
-        ..Default::default()
-    }
+    div()
+        .id("chat-focus-scrim")
+        .absolute()
+        .inset_0()
+        .bg(Color::from_rgba(0.0, 0.0, 0.0, 0.55 * t))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(16.0))
+        .on_click(ZaloApp::on_click(dismiss, cx))
+        .child(stack_col)
+        .into_any_element()
 }
 
 /// `ToolbarActionItem`: a 20px icon over a `labelSmall` label.
-fn toolbar_item<'a>(
+#[allow(clippy::too_many_arguments)]
+fn toolbar_item(
+    id: &'static str,
     icon: &'static str,
-    label: &'a str,
+    label: &'static str,
     destructive: bool,
     msg: Message,
-    p: M3Palette,
-) -> Element<'a, Message> {
+    p: &M3Palette,
+    motion: Motion,
+    cx: &Context<ZaloApp>,
+) -> AnyElement {
     let tint = if destructive { p.error } else { p.on_surface };
-    button(
-        column![
-            svg_icon(icon, 20.0, tint),
-            ty::label_small(label).color(tint).wrapping(Wrapping::None),
-        ]
-        .spacing(2)
-        .align_x(Alignment::Center),
-    )
-    .padding([6, 8])
-    .on_press(msg)
-    .style(menu_item_button_style(p, 16.0))
-    .into()
+    pressable(id, tint)
+        .radius(16.0)
+        .pressed_radius(10.0)
+        .motion(motion)
+        .px(px(10.0))
+        .py(px(6.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(2.0))
+        .flex_none()
+        .on_click_msg(msg, cx)
+        .child(svg_icon(icon, 20.0, tint))
+        .child(ty::label_small(label).text_color(tint).whitespace_nowrap())
+        .into_any_element()
 }
 
-/// Card shared by file, link, contact and poll attachments: a translucent tint of the bubble text.
-fn attachment_card<'a>(
-    content: impl Into<Element<'a, Message>>,
-    fg: Color,
-) -> Element<'a, Message> {
-    container(content)
-        .padding([10, 12])
-        .style(move |_| card_style(with_alpha(fg, 0.10), 14.0))
-        .into()
+// ============================================================================
+// Attachments & interactive polls
+// ============================================================================
+
+/// Card shared by file, link, contact, call and poll attachments: a translucent tint of bubble text.
+fn attachment_card(content: impl IntoElement, fg: Color) -> Div {
+    div()
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(14.0))
+        .bg(with_alpha(fg, 0.10))
+        .child(content)
 }
 
-fn view_attachment<'a>(
-    app: &'a ZaloApp,
-    thread: &'a ThreadSummary,
-    att: &'a Attachment,
-    msg: &'a ChatMessage,
+#[allow(clippy::too_many_arguments)]
+fn view_attachment(
+    app: &ZaloApp,
+    thread: &ThreadSummary,
+    att: &Attachment,
+    msg: &ChatMessage,
     fg: Color,
-    p: M3Palette,
-) -> Element<'a, Message> {
+    p: &M3Palette,
+    motion: Motion,
+    window: &mut Window,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
     let kind = if att.kind.as_deref() == Some("call") || att.call.is_some() {
         "call"
     } else {
@@ -2117,57 +2513,62 @@ fn view_attachment<'a>(
     };
     let sub = with_alpha(fg, 0.72);
     match kind {
-        "photo" | "gif" | "sticker" | "video" => {
-            // Shown framed only while the picture is not cached yet (frameless otherwise).
-            attachment_card(
-                row![
-                    svg_icon(ICON_PHOTO, 18.0, fg),
+        "photo" | "gif" | "sticker" | "video" => attachment_card(
+            row()
+                .gap(px(8.0))
+                .child(svg_icon(ICON_PHOTO, 18.0, fg))
+                .child(
                     ty::body_medium(if app.settings.data_saver {
                         "Media not loaded (Data saver)"
                     } else {
                         "Loading media…"
                     })
-                    .color(fg),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                fg,
-            )
-        }
+                    .text_color(fg),
+                ),
+            fg,
+        )
+        .into_any_element(),
+
         "voice" => {
             let dur = att.duration.unwrap_or(0).max(0) as u64 / 1000;
             let href = att.href.clone().unwrap_or_default();
-            let mut play = button(
-                container(svg_icon(ICON_MIC, 22.0, p.chat.outgoing))
-                    .width(Length::Fixed(40.0))
-                    .height(Length::Fixed(40.0))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-            )
-            .padding(0)
-            .style(filled_icon_button_style(
-                if msg.is_self {
-                    p.chat.on_outgoing
-                } else {
-                    p.chat.chat_bg
-                },
+            let play_bg = if msg.is_self {
+                p.chat.on_outgoing
+            } else {
+                p.chat.chat_bg
+            };
+            let play_btn = filled_icon_button(
+                SharedString::from(format!("voice-play-{}", msg.id)),
+                ICON_MIC,
+                40.0,
+                play_bg,
                 p.chat.outgoing,
-            ));
-            if !href.is_empty() {
-                play = play.on_press(Message::OpenExternalUrl(href));
-            }
-            row![
-                play,
-                column![
-                    ty::body_medium("Voice message").font(MEDIUM).color(fg),
-                    ty::label_small(format_duration_secs(dur)).color(sub),
-                ]
-                .spacing(1),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .into()
+                if href.is_empty() {
+                    Message::Noop
+                } else {
+                    Message::OpenExternalUrl(href.clone())
+                },
+                cx,
+            )
+            .disabled(href.is_empty())
+            .motion(motion);
+
+            row()
+                .gap(px(10.0))
+                .child(stop_bubble_click(play_btn))
+                .child(
+                    col()
+                        .gap(px(1.0))
+                        .child(
+                            ty::body_medium("Voice message")
+                                .font_weight(MEDIUM)
+                                .text_color(fg),
+                        )
+                        .child(ty::label_small(format_duration_secs(dur)).text_color(sub)),
+                )
+                .into_any_element()
         }
+
         "file" => {
             let name = att.title.as_deref().unwrap_or("Attachment");
             let size = att.size.map(format_bytes).unwrap_or_default();
@@ -2177,110 +2578,162 @@ fn view_attachment<'a>(
                 .unwrap_or_default()
                 .to_ascii_uppercase();
             let href = att.href.clone().unwrap_or_default();
-            let badge = container(
-                ty::label_small(if ext.is_empty() { "FILE".to_string() } else { truncate_chars(&ext, 4) })
-                    .font(ty::BOLD)
-                    .color(p.on_primary_container),
-            )
-            .width(Length::Fixed(40.0))
-            .height(Length::Fixed(40.0))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(move |_| card_style(p.primary_container, 10.0));
-            let card = row![
-                badge,
-                column![
-                    ty::body_medium(truncate_chars(name, 40)).font(MEDIUM).color(fg),
-                    ty::body_small(size).color(sub),
-                ]
-                .spacing(2),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
+            let badge = div()
+                .size(px(40.0))
+                .flex_none()
+                .rounded(px(10.0))
+                .bg(p.primary_container)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    ty::label_small(if ext.is_empty() {
+                        "FILE".to_string()
+                    } else {
+                        truncate_chars(&ext, 4)
+                    })
+                    .font_weight(BOLD)
+                    .text_color(p.on_primary_container),
+                );
+            let card_inner = row()
+                .gap(px(10.0))
+                .child(badge)
+                .child(
+                    col()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            ty::body_medium(truncate_chars(name, 40))
+                                .font_weight(MEDIUM)
+                                .text_color(fg),
+                        )
+                        .child(ty::body_small(size).text_color(sub)),
+                );
             if href.is_empty() {
-                attachment_card(card, fg)
+                attachment_card(card_inner, fg).into_any_element()
             } else {
-                button(attachment_card(card, fg))
-                    .padding(0)
-                    .on_press(Message::OpenExternalUrl(href))
-                    .style(|_theme, _status| button::Style::default())
-                    .into()
+                stop_bubble_click(
+                    pressable(SharedString::from(format!("file-{}", msg.id)), fg)
+                        .surface(with_alpha(fg, 0.10))
+                        .radius(14.0)
+                        .motion(motion)
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .on_click_msg(Message::OpenExternalUrl(href), cx)
+                        .child(card_inner),
+                )
+                .into_any_element()
             }
         }
+
         "link" | "oa" | "zns" => {
             let title = att.title.as_deref().unwrap_or("Link");
             let desc = att.description.as_deref().unwrap_or("");
             let domain = att.domain.as_deref().unwrap_or("");
             let href = att.href.clone().unwrap_or_default();
             let cta = att.action_label.as_deref().unwrap_or("Open");
-            let mut col = column![ty::body_medium(title).font(SEMIBOLD).color(fg)].spacing(4);
+            let mut c = col()
+                .gap(px(4.0))
+                .child(ty::body_medium(title.to_string()).font_weight(SEMIBOLD).text_color(fg));
             if !desc.is_empty() {
-                col = col.push(ty::body_small(truncate_chars(desc, 200)).color(sub));
+                c = c.child(ty::body_small(truncate_chars(desc, 200)).text_color(sub));
             }
             if !domain.is_empty() {
-                col = col.push(ty::label_small(domain).color(sub));
+                c = c.child(ty::label_small(domain.to_string()).text_color(sub));
             }
             if !href.is_empty() {
-                col = col.push(
-                    button(ty::label_large(cta).color(p.on_secondary_container))
-                        .padding([8, 14])
-                        .on_press(Message::OpenExternalUrl(href))
-                        .style(tonal_button_style(p, false)),
-                );
+                c = c.child(div().pt(px(4.0)).child(stop_bubble_click(
+                    button(
+                        SharedString::from(format!("link-cta-{}", msg.id)),
+                        cta.to_string(),
+                        ButtonKind::Tonal,
+                        p,
+                        Message::OpenExternalUrl(href),
+                        cx,
+                    )
+                    .h(px(34.0))
+                    .px(px(14.0))
+                    .motion(motion),
+                )));
             }
-            attachment_card(col, fg)
+            attachment_card(c, fg).into_any_element()
         }
+
         "contact" | "card" => {
             let name = att.title.as_deref().unwrap_or("Contact card");
             let uid = att.user_id.clone().unwrap_or_default();
             let phone = att.phone.as_deref().unwrap_or("");
-            let mut card = row![
-                avatar_widget(
+            let mut card = row()
+                .gap(px(10.0))
+                .child(avatar(
                     name,
                     None,
                     &format!("user:{uid}"),
                     false,
                     40.0,
                     app.settings.hide_avatars,
-                    &p,
-                ),
-                column![
-                    ty::body_medium(name).font(MEDIUM).color(fg),
-                    ty::body_small(if phone.is_empty() { "Zalo contact" } else { phone }).color(sub),
-                ]
-                .spacing(2),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
+                    p,
+                ))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(ty::body_medium(name.to_string()).font_weight(MEDIUM).text_color(fg))
+                        .child(
+                            ty::body_small(if phone.is_empty() {
+                                "Zalo contact".to_string()
+                            } else {
+                                phone.to_string()
+                            })
+                            .text_color(sub),
+                        ),
+                );
             if !uid.is_empty() {
-                card = card.push(horizontal_space()).push(
-                    button(ty::label_large("Message").color(p.on_secondary_container))
-                        .padding([8, 14])
-                        .on_press(Message::OpenUserThread {
+                card = card.child(stop_bubble_click(
+                    button(
+                        SharedString::from(format!("contact-msg-{}", msg.id)),
+                        "Message",
+                        ButtonKind::Tonal,
+                        p,
+                        Message::OpenUserThread {
                             user_id: uid,
                             name: name.to_string(),
-                        })
-                        .style(tonal_button_style(p, false)),
-                );
+                        },
+                        cx,
+                    )
+                    .h(px(34.0))
+                    .px(px(14.0))
+                    .motion(motion),
+                ));
             }
-            attachment_card(card, fg)
+            attachment_card(card, fg).into_any_element()
         }
+
         "location" => {
             let title = att.title.as_deref().unwrap_or("Shared location");
             let href = att.href.clone().unwrap_or_default();
-            let mut r = row![ty::body_medium(format!("📍 {title}")).color(fg)]
-                .spacing(10)
-                .align_y(Alignment::Center);
+            let mut r = row()
+                .gap(px(10.0))
+                .child(ty::body_medium(format!("📍 {title}")).text_color(fg));
             if !href.is_empty() {
-                r = r.push(
-                    button(ty::label_large("Map").color(p.on_secondary_container))
-                        .padding([8, 14])
-                        .on_press(Message::OpenExternalUrl(href))
-                        .style(tonal_button_style(p, false)),
-                );
+                r = r.child(stop_bubble_click(
+                    button(
+                        SharedString::from(format!("loc-map-{}", msg.id)),
+                        "Map",
+                        ButtonKind::Tonal,
+                        p,
+                        Message::OpenExternalUrl(href),
+                        cx,
+                    )
+                    .h(px(34.0))
+                    .px(px(14.0))
+                    .motion(motion),
+                ));
             }
-            attachment_card(r, fg)
+            attachment_card(r, fg).into_any_element()
         }
+
         "call" => {
             let call = att.call.as_ref();
             let video = call.is_some_and(|c| c.video);
@@ -2297,125 +2750,157 @@ fn view_attachment<'a>(
             let tint = if missed { p.error } else { fg };
             let call_icon = if video { ICON_VIDEOCAM } else { ICON_CALL };
 
-            let mut info_col = column![ty::body_medium(label).font(MEDIUM).color(tint)].spacing(1);
+            let mut info_col = col()
+                .gap(px(1.0))
+                .child(ty::body_medium(label).font_weight(MEDIUM).text_color(tint));
             if let Some(dur_ms) = att.duration.filter(|&d| d > 0) {
                 let secs = if dur_ms > 3_600 * 10 {
                     (dur_ms / 1000) as u64
                 } else {
                     dur_ms as u64
                 };
-                info_col = info_col.push(ty::label_small(format_duration_secs(secs)).color(sub));
+                info_col = info_col.child(ty::label_small(format_duration_secs(secs)).text_color(sub));
             }
 
-            let header = row![
-                container(svg_icon(call_icon, 20.0, tint))
-                    .width(Length::Fixed(36.0))
-                    .height(Length::Fixed(36.0))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .style(move |_| card_style(with_alpha(fg, 0.12), 999.0)),
-                info_col,
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
+            let header = row()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .size(px(36.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(with_alpha(fg, 0.12))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(svg_icon(call_icon, 20.0, tint)),
+                )
+                .child(info_col);
 
             if thread.kind == "user" {
-                let call_back_btn = button(
-                    row![
-                        svg_icon(call_icon, 16.0, p.on_secondary_container),
+                let call_back_btn = stop_bubble_click(
+                    pressable(
+                        SharedString::from(format!("call-back-{}", msg.id)),
+                        p.on_secondary_container,
+                    )
+                    .surface(p.secondary_container)
+                    .radius(20.0)
+                    .pressed_radius(12.0)
+                    .motion(motion)
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .on_click_msg(
+                        Message::StartCall {
+                            user_id: thread.id.clone(),
+                            video,
+                        },
+                        cx,
+                    )
+                    .child(svg_icon(call_icon, 16.0, p.on_secondary_container))
+                    .child(
                         ty::label_medium("Call back")
-                            .font(MEDIUM)
-                            .color(p.on_secondary_container)
-                            .wrapping(Wrapping::None),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([6, 12])
-                .on_press(Message::StartCall {
-                    user_id: thread.id.clone(),
-                    video,
-                })
-                .style(tonal_button_style(p, false));
-
-                attachment_card(
-                    column![header, call_back_btn].spacing(8),
-                    fg,
-                )
+                            .font_weight(MEDIUM)
+                            .text_color(p.on_secondary_container)
+                            .whitespace_nowrap(),
+                    ),
+                );
+                attachment_card(col().gap(px(8.0)).items_start().child(header).child(call_back_btn), fg)
+                    .into_any_element()
             } else {
-                header.into()
+                header.into_any_element()
             }
         }
+
         "poll" => {
             if let Some(pref) = &att.poll {
                 if let Some(detail) = app.polls.get(&pref.poll_id) {
-                    return view_poll_card(app, detail, fg, p);
+                    return view_poll_card(app, detail, fg, p, motion, window, cx);
                 }
                 let pid = pref.poll_id;
+                let q = if pref.question.is_empty() {
+                    "Group poll".to_string()
+                } else {
+                    pref.question.clone()
+                };
                 return attachment_card(
-                    column![
-                        row![
-                            svg_icon(ICON_POLL, 18.0, fg),
-                            ty::body_medium(if pref.question.is_empty() {
-                                "Group poll".to_string()
-                            } else {
-                                pref.question.clone()
-                            })
-                            .font(SEMIBOLD)
-                            .color(fg),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                        button(ty::label_large("Show poll").color(p.on_secondary_container))
-                            .padding([8, 14])
-                            .on_press(Message::FetchPoll(pid))
-                            .style(tonal_button_style(p, false)),
-                    ]
-                    .spacing(8),
+                    col()
+                        .gap(px(8.0))
+                        .items_start()
+                        .child(
+                            row()
+                                .gap(px(8.0))
+                                .child(svg_icon(ICON_POLL, 18.0, fg))
+                                .child(ty::body_medium(q).font_weight(SEMIBOLD).text_color(fg)),
+                        )
+                        .child(stop_bubble_click(
+                            button(
+                                SharedString::from(format!("poll-fetch-{pid}")),
+                                "Show poll",
+                                ButtonKind::Tonal,
+                                p,
+                                Message::FetchPoll(pid),
+                                cx,
+                            )
+                            .h(px(34.0))
+                            .px(px(14.0))
+                            .motion(motion),
+                        )),
                     fg,
-                );
+                )
+                .into_any_element();
             }
-            ty::body_medium("Poll").color(fg).into()
+            ty::body_medium("Poll").text_color(fg).into_any_element()
         }
+
         _ => {
             let fallback = att
                 .title
                 .as_deref()
                 .or(att.description.as_deref())
                 .unwrap_or("Attachment");
-            ty::body_medium(format!("📎 {fallback}")).color(fg).into()
+            ty::body_medium(format!("📎 {fallback}"))
+                .text_color(fg)
+                .into_any_element()
         }
     }
 }
 
-fn view_poll_card<'a>(
-    app: &'a ZaloApp,
-    poll: &'a PollDetail,
+fn view_poll_card(
+    app: &ZaloApp,
+    poll: &PollDetail,
     fg: Color,
-    p: M3Palette,
-) -> Element<'a, Message> {
+    p: &M3Palette,
+    motion: Motion,
+    window: &mut Window,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
     let sub = with_alpha(fg, 0.72);
-    let mut col = column![
-        row![
-            svg_icon(ICON_POLL, 18.0, fg),
-            ty::title_medium(poll.question.as_str()).color(fg),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-        ty::body_small(format!(
-            "{} votes · {}{}",
-            poll.total_votes,
-            if poll.closed || poll.expired {
-                "Closed"
-            } else {
-                "Open"
-            },
-            if poll.anonymous { " · Anonymous" } else { "" }
-        ))
-        .color(sub),
-    ]
-    .spacing(8)
-    .width(Length::Fixed(280.0));
+    let mut c = col()
+        .w(px(280.0))
+        .gap(px(8.0))
+        .child(
+            row()
+                .gap(px(8.0))
+                .child(svg_icon(ICON_POLL, 18.0, fg))
+                .child(ty::title_medium(poll.question.clone()).text_color(fg)),
+        )
+        .child(
+            ty::body_small(format!(
+                "{} votes · {}{}",
+                poll.total_votes,
+                if poll.closed || poll.expired {
+                    "Closed"
+                } else {
+                    "Open"
+                },
+                if poll.anonymous { " · Anonymous" } else { "" }
+            ))
+            .text_color(sub),
+        );
 
     let can_vote = poll.can_vote && !poll.closed && !poll.expired;
     for opt in &poll.options {
@@ -2430,45 +2915,60 @@ fn view_poll_card<'a>(
         } else {
             with_alpha(fg, 0.16)
         };
-        // The option's share of votes fills the row like a progress bar.
-        let fill = container(horizontal_space())
-            .width(Length::FillPortion(((pct * 1000.0) as u16).max(1)))
-            .height(Length::Fill)
-            .style(move |_| card_style(bar_fill, 12.0));
-        let rest = container(horizontal_space())
-            .width(Length::FillPortion((((1.0 - pct) * 1000.0) as u16).max(1)))
-            .height(Length::Fill);
-        let label = row![
-            svg_icon(if voted { ICON_CHECK_CIRCLE } else { ICON_RECORD }, 18.0, if voted { fg } else { with_alpha(fg, 0.4) }),
-            container(ty::body_medium(opt.text.as_str()).color(fg)).width(Length::Fill),
-            ty::label_medium(format!("{}%", (pct * 100.0).round() as i32)).color(sub),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        let opt_body = stack![
-            row![fill, rest].height(Length::Fill),
-            container(label).padding([0, 10]).height(Length::Fill).align_y(Alignment::Center),
-        ]
-        .height(Length::Fixed(40.0));
-        let mut opt_btn = button(opt_body)
-            .width(Length::Fill)
-            .padding(0)
-            .style(move |_theme, _status| button::Style {
-                background: Some(Background::Color(with_alpha(fg, 0.06))),
-                border: Border {
-                    radius: 12.0.into(),
-                    width: 0.0,
-                    color: Color::TRANSPARENT,
-                },
-                ..Default::default()
-            });
-        if can_vote {
-            opt_btn = opt_btn.on_press(Message::VotePollOption {
+
+        let opt_btn = pressable(
+            SharedString::from(format!("poll-{}-opt-{}", poll.poll_id, opt.id)),
+            fg,
+        )
+        .surface(with_alpha(fg, 0.06))
+        .radius(12.0)
+        .motion(motion)
+        .w_full()
+        .h(px(40.0))
+        .disabled(!can_vote)
+        .on_click_msg(
+            Message::VotePollOption {
                 poll_id: poll.poll_id,
                 option_id: opt.id,
-            });
-        }
-        col = col.push(opt_btn);
+            },
+            cx,
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(relative(pct.max(0.01)))
+                .rounded(px(12.0))
+                .bg(bar_fill),
+        )
+        .child(
+            row()
+                .size_full()
+                .px(px(10.0))
+                .gap(px(8.0))
+                .relative()
+                .child(svg_icon(
+                    if voted { ICON_CHECK_CIRCLE } else { ICON_RECORD },
+                    18.0,
+                    if voted { fg } else { with_alpha(fg, 0.4) },
+                ))
+                .child(
+                    ty::body_medium(opt.text.clone())
+                        .text_color(fg)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate(),
+                )
+                .child(
+                    ty::label_medium(format!("{}%", (pct * 100.0).round() as i32))
+                        .text_color(sub)
+                        .whitespace_nowrap(),
+                ),
+        );
+
+        c = c.child(stop_bubble_click(opt_btn));
     }
 
     if poll.can_add_options && !poll.closed && !poll.expired {
@@ -2478,528 +2978,62 @@ fn view_poll_card<'a>(
             .cloned()
             .unwrap_or_default();
         let pid = poll.poll_id;
-        col = col.push(
-            row![
-                text_input("Add option…", &draft)
-                    .on_input(move |v| Message::PollNewOptionChanged { poll_id: pid, text: v })
-                    .on_submit(Message::AddPollOption(pid))
-                    .padding([8, 12])
-                    .size(14)
-                    .style(pill_input_style(p, 999.0)),
-                button(ty::label_large("Add").color(p.on_secondary_container))
-                    .padding([8, 14])
-                    .on_press(Message::AddPollOption(pid))
-                    .style(tonal_button_style(p, false)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
+        let input = app.text_input(
+            SharedString::from(format!("poll-add-opt-{pid}")),
+            &draft,
+            InputOptions::placeholder("Add option…"),
+            move |v| Message::PollNewOptionChanged { poll_id: pid, text: v },
+            Some(Message::AddPollOption(pid)),
+            window,
+            cx,
         );
+        c = c.child(stop_bubble_click(
+            row()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(36.0))
+                        .px(px(12.0))
+                        .rounded_full()
+                        .bg(p.surface_container_high)
+                        .flex()
+                        .items_center()
+                        .child(bare_input(&input).text_size(px(14.0))),
+                )
+                .child(
+                    button(
+                        SharedString::from(format!("poll-add-btn-{pid}")),
+                        "Add",
+                        ButtonKind::Tonal,
+                        p,
+                        Message::AddPollOption(pid),
+                        cx,
+                    )
+                    .h(px(36.0))
+                    .px(px(14.0))
+                    .motion(motion),
+                ),
+        ));
     }
 
     if poll.can_close && !poll.closed {
-        col = col.push(
-            button(ty::label_large("Close poll").color(fg))
-                .padding([8, 12])
-                .on_press(Message::LockPoll(poll.poll_id))
-                .style(menu_item_button_style(p, 999.0)),
-        );
-    }
-
-    col.into()
-}
-
-/// A rounded surface floating above the composer (suggestions and drawers).
-fn composer_drawer<'a>(
-    content: impl Into<Element<'a, Message>>,
-    bg: Color,
-    radius: f32,
-) -> Element<'a, Message> {
-    container(
-        container(content)
-            .width(Length::Fill)
-            .padding([8, 8])
-            .style(move |_| card_style(bg, radius)),
-    )
-    .width(Length::Fill)
-    .padding([4, 8])
-    .into()
-}
-
-/// `AttachmentTile`: a 60px rounded square with an icon, and a label under it.
-fn attachment_tile<'a>(
-    icon: &'static str,
-    label: &'a str,
-    bg: Color,
-    fg: Color,
-    msg: Message,
-    p: M3Palette,
-) -> Element<'a, Message> {
-    button(
-        column![
-            container(svg_icon(icon, 28.0, fg))
-                .width(Length::Fixed(60.0))
-                .height(Length::Fixed(60.0))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(move |_| card_style(bg, 20.0)),
-            ty::label_medium(label).color(p.on_surface).wrapping(Wrapping::None),
-        ]
-        .spacing(8)
-        .align_x(Alignment::Center),
-    )
-    .padding([8, 6])
-    .on_press(msg)
-    .style(menu_item_button_style(p, 20.0))
-    .into()
-}
-
-fn view_composer<'a>(
-    app: &'a ZaloApp,
-    thread: &'a ThreadSummary,
-    p: M3Palette,
-) -> Element<'a, Message> {
-    let key = thread.key();
-    let is_group = thread.kind == "group";
-    let mut stack_col: Column<'a, Message> = column![].width(Length::Fill);
-
-    // `@mention` suggestions in groups.
-    if is_group {
-        if let Some(at_pos) = app.composer_text.rfind('@') {
-            let query = &app.composer_text[at_pos + 1..];
-            if !query.contains(' ') {
-                let qf = fold_for_search(query);
-                if let Some(info) = app.thread_info.get(&key) {
-                    let matches: Vec<_> = info
-                        .members
-                        .iter()
-                        .filter(|m| qf.is_empty() || fold_for_search(&m.name).contains(&qf))
-                        .take(5)
-                        .collect();
-                    if !matches.is_empty() {
-                        let mut list = column![].spacing(0);
-                        for m in matches {
-                            list = list.push(
-                                button(
-                                    row![
-                                        avatar_widget(
-                                            &m.name,
-                                            None,
-                                            &m.id,
-                                            false,
-                                            32.0,
-                                            app.settings.hide_avatars,
-                                            &p,
-                                        ),
-                                        ty::body_large(m.name.as_str()).color(p.on_surface),
-                                    ]
-                                    .spacing(12)
-                                    .align_y(Alignment::Center),
-                                )
-                                .width(Length::Fill)
-                                .padding([8, 12])
-                                .on_press(Message::InsertMention {
-                                    name: m.name.clone(),
-                                })
-                                .style(menu_item_button_style(p, 12.0)),
-                            );
-                        }
-                        stack_col = stack_col.push(composer_drawer(list, p.surface_container_high, 16.0));
-                    }
-                }
-            }
-        }
-    }
-
-    // `/` quick replies.
-    if app.settings.quick_replies_enabled && app.composer_text.starts_with('/') {
-        let q = app.composer_text.trim_start_matches('/').to_ascii_lowercase();
-        let templates: Vec<_> = app
-            .settings
-            .quick_replies
-            .iter()
-            .filter(|t| q.is_empty() || t.shortcut.to_ascii_lowercase().contains(&q))
-            .take(5)
-            .collect();
-        if !templates.is_empty() {
-            let mut list = column![].spacing(0);
-            for tpl in templates {
-                list = list.push(
-                    button(
-                        column![
-                            ty::label_large(format!("/{}", tpl.shortcut)).color(p.primary),
-                            ty::body_medium(truncate_chars(&tpl.text, 80)).color(p.on_surface_variant),
-                        ]
-                        .spacing(2),
-                    )
-                    .width(Length::Fill)
-                    .padding([8, 12])
-                    .on_press(Message::ApplyQuickReply(tpl.text.clone()))
-                    .style(menu_item_button_style(p, 12.0)),
-                );
-            }
-            stack_col = stack_col.push(composer_drawer(list, p.surface_container_high, 16.0));
-        }
-    }
-
-    // Drawers: attachments, contact cards, stickers, emoji.
-    match app.composer_panel {
-        ComposerPanel::None => {}
-        ComposerPanel::Attachments => {
-            let mut tiles = row![
-                attachment_tile(
-                    ICON_PHOTO,
-                    "Photo & file",
-                    p.primary_container,
-                    p.on_primary_container,
-                    Message::PickAttachmentFile,
-                    p,
-                ),
-                attachment_tile(
-                    ICON_PERSON,
-                    "Contact",
-                    p.secondary_container,
-                    p.on_secondary_container,
-                    Message::SetComposerPanel(ComposerPanel::ContactCard),
-                    p,
-                ),
-                attachment_tile(
-                    ICON_STICKER,
-                    "Sticker",
-                    p.tertiary_container,
-                    p.on_tertiary_container,
-                    Message::SetComposerPanel(ComposerPanel::Stickers),
-                    p,
-                ),
-            ]
-            .spacing(8);
-            if is_group {
-                tiles = tiles.push(attachment_tile(
-                    ICON_POLL,
-                    "Poll",
-                    p.secondary_container,
-                    p.on_secondary_container,
-                    Message::OpenCreatePollModal,
-                    p,
-                ));
-            }
-            if app.settings.scheduled_enabled {
-                tiles = tiles.push(attachment_tile(
-                    ICON_SCHEDULE,
-                    "Schedule",
-                    p.primary_container,
-                    p.on_primary_container,
-                    Message::OpenScheduleModal,
-                    p,
-                ));
-            }
-            stack_col = stack_col.push(composer_drawer(
-                container(tiles).padding([4, 8]),
-                p.surface_container_low,
-                28.0,
-            ));
-        }
-        ComposerPanel::ContactCard => {
-            let mut list = column![ty::title_small("Share a contact")
-                .font(SEMIBOLD)
-                .color(p.on_surface)]
-            .spacing(4);
-            let mut chips = row![].spacing(6);
-            for f in app.friends.iter().take(24) {
-                chips = chips.push(pill_chip(
-                    f.name.clone(),
-                    false,
-                    Message::SendContactCard {
-                        tref: thread.thread_ref(),
-                        user_id: f.id.clone(),
-                    },
-                    p,
-                ));
-            }
-            list = list.push(
-                scrollable(chips).direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::new().width(3).scroller_width(3),
-                )),
-            );
-            stack_col = stack_col.push(composer_drawer(
-                container(list).padding([4, 8]),
-                p.surface_container_low,
-                28.0,
-            ));
-        }
-        ComposerPanel::Stickers => {
-            let search = container(
-                row![
-                    svg_icon(ICON_SEARCH, 18.0, p.on_surface_variant),
-                    text_input("Search stickers", &app.sticker_query)
-                        .on_input(Message::StickerSearchChanged)
-                        .on_submit(Message::SearchStickers)
-                        .size(14)
-                        .padding(0)
-                        .style(bare_input_style(p)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+        c = c.child(stop_bubble_click(
+            pressable(
+                SharedString::from(format!("poll-close-{}", poll.poll_id)),
+                fg,
             )
-            .height(Length::Fixed(42.0))
-            .padding([0, 12])
-            .align_y(Alignment::Center)
-            .style(move |_| card_style(p.surface_container_high, 24.0));
-
-            let mut col = column![search].spacing(8);
-            let stickers: Vec<_> = if !app.sticker_results.is_empty() {
-                app.sticker_results.iter().take(24).collect()
-            } else {
-                app.settings.favorite_stickers.iter().take(24).collect()
-            };
-            if stickers.is_empty() {
-                col = col.push(
-                    container(
-                        ty::body_medium("Type a word (hi, love, haha…) and press Enter.")
-                            .color(p.on_surface_variant),
-                    )
-                    .padding([4, 4]),
-                );
-            } else {
-                let mut grid = row![].spacing(4);
-                for st in stickers {
-                    let preview: Element<'a, Message> = match app.image_cache.get(&st.url) {
-                        Some(bytes) => image::Image::new(cached_image(bytes))
-                            .width(Length::Fixed(64.0))
-                            .height(Length::Fixed(64.0))
-                            .content_fit(iced::ContentFit::Contain)
-                            .into(),
-                        None => container(horizontal_space())
-                            .width(Length::Fixed(64.0))
-                            .height(Length::Fixed(64.0))
-                            .style(move |_| card_style(p.surface_container_high, 12.0))
-                            .into(),
-                    };
-                    grid = grid.push(
-                        button(preview)
-                            .padding(4)
-                            .on_press(Message::SendSticker {
-                                tref: thread.thread_ref(),
-                                sticker: st.clone(),
-                            })
-                            .style(menu_item_button_style(p, 12.0)),
-                    );
-                }
-                col = col.push(scrollable(grid).direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::new().width(3).scroller_width(3),
-                )));
-            }
-            stack_col = stack_col.push(composer_drawer(
-                container(col).padding([4, 4]),
-                p.surface_container_low,
-                28.0,
-            ));
-        }
-        ComposerPanel::Emoji => {
-            let mut grid = row![].spacing(2);
-            for em in QUICK_EMOJIS {
-                grid = grid.push(
-                    button(
-                        container(text(em).size(24).shaping(iced::widget::text::Shaping::Advanced))
-                            .width(Length::Fixed(40.0))
-                            .height(Length::Fixed(40.0))
-                            .align_x(Alignment::Center)
-                            .align_y(Alignment::Center),
-                    )
-                    .padding(2)
-                    .on_press(Message::AppendEmoji(em.to_string()))
-                    .style(menu_item_button_style(p, 12.0)),
-                );
-            }
-            stack_col = stack_col.push(composer_drawer(
-                scrollable(grid).direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::new().width(3).scroller_width(3),
-                )),
-                p.surface_container_low,
-                28.0,
-            ));
-        }
+            .radius(999.0)
+            .motion(motion)
+            .px(px(12.0))
+            .py(px(8.0))
+            .on_click_msg(Message::LockPoll(poll.poll_id), cx)
+            .child(ty::label_large("Close poll").text_color(fg)),
+        ));
     }
 
-    let outgoing = p.chat.outgoing;
-    let on_outgoing = p.chat.on_outgoing;
-    let circle = |icon: &'static str, icon_size: f32, bg: Color, fg: Color, msg: Message| {
-        button(
-            container(svg_icon(icon, icon_size, fg))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-        )
-        .width(Length::Fixed(48.0))
-        .height(Length::Fixed(48.0))
-        .padding(0)
-        .on_press(msg)
-        .style(filled_icon_button_style(bg, fg))
-    };
-
-    let has_text = !app.composer_text.trim().is_empty();
-    let field: Element<'a, Message> = if app.recording_voice {
-        // `VoiceRecordingBar`
-        let secs = ((now_ms() - app.recording_started_ms).max(0) / 1000) as u64;
-        container(
-            row![
-                svg_icon(ICON_RECORD, 14.0, p.error),
-                ty::body_large(format_duration_secs(secs)).color(p.on_surface),
-                container(
-                    ty::body_medium("Recording… press send to finish")
-                        .color(p.on_surface_variant)
-                        .wrapping(Wrapping::None),
-                )
-                .width(Length::Fill)
-                .clip(true),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fixed(48.0))
-        .padding([0, 16])
-        .align_y(Alignment::Center)
-        .style(move |_| card_style(p.surface_container_high, 24.0))
-        .into()
-    } else {
-        let panel_tint = |on: bool| if on { Some(with_alpha(p.on_surface, 0.10)) } else { None };
-        let mut pill = column![];
-        if let Some(reply) = &app.reply_to {
-            pill = pill.push(reply_preview(reply, p));
-        }
-        pill = pill.push(
-            row![
-                button(svg_icon(ICON_EMOJI, 24.0, p.on_surface_variant))
-                    .padding(12)
-                    .on_press(Message::ToggleComposerPanel(ComposerPanel::Emoji))
-                    .style(icon_button_style(
-                        p,
-                        panel_tint(matches!(app.composer_panel, ComposerPanel::Emoji)),
-                    )),
-                text_input("Message", &app.composer_text)
-                    .id(text_input::Id::new(COMPOSER_INPUT_ID))
-                    .on_input(Message::ComposerTextChanged)
-                    .on_submit(Message::ComposerSubmit)
-                    .size(15.5)
-                    .padding([13, 0])
-                    .style(bare_input_style(p)),
-                button(svg_icon(ICON_STICKER, 24.0, p.on_surface_variant))
-                    .padding(12)
-                    .on_press(Message::ToggleComposerPanel(ComposerPanel::Stickers))
-                    .style(icon_button_style(
-                        p,
-                        panel_tint(matches!(app.composer_panel, ComposerPanel::Stickers)),
-                    )),
-            ]
-            .spacing(0)
-            .align_y(Alignment::Center),
-        );
-        container(pill)
-            .width(Length::Fill)
-            .style(move |_| card_style(p.surface_container_high, 24.0))
-            .into()
-    };
-
-    let attach_open = matches!(
-        app.composer_panel,
-        ComposerPanel::Attachments | ComposerPanel::ContactCard
-    );
-    let plus = circle(
-        if attach_open { ICON_CLOSE } else { ICON_ADD },
-        26.0,
-        outgoing,
-        on_outgoing,
-        Message::ToggleComposerPanel(ComposerPanel::Attachments),
-    );
-
-    let trailing = if app.recording_voice {
-        circle(ICON_SEND, 24.0, outgoing, on_outgoing, Message::ToggleVoiceRecording)
-    } else if has_text {
-        circle(ICON_SEND, 24.0, outgoing, on_outgoing, Message::SendMessage)
-    } else {
-        circle(ICON_MIC, 24.0, outgoing, on_outgoing, Message::ToggleVoiceRecording)
-    };
-
-    let mut composer_row = row![].spacing(8).align_y(Alignment::End);
-    if !app.recording_voice {
-        composer_row = composer_row.push(plus);
-    }
-    composer_row = composer_row.push(field).push(trailing);
-
-    stack_col = stack_col.push(container(composer_row).width(Length::Fill).padding(Padding {
-        top: 4.0,
-        right: 8.0,
-        bottom: 8.0,
-        left: 8.0,
-    }));
-
-    container(stack_col)
-        .width(Length::Fill)
-        .style(move |_| card_style(p.chat.chat_bg, 0.0))
-        .into()
-}
-
-/// `ReplyPreview`: inside the composer field, a `surfaceContainerHighest` card with a primary bar.
-fn reply_preview<'a>(reply: &'a ChatMessage, p: M3Palette) -> Element<'a, Message> {
-    let who = if reply.is_self {
-        "You".to_string()
-    } else if reply.from_name.is_empty() {
-        "Message".to_string()
-    } else {
-        reply.from_name.clone()
-    };
-    let body = if reply.recalled {
-        "Message recalled".to_string()
-    } else if reply.text.trim().is_empty() {
-        "Attachment".to_string()
-    } else {
-        truncate_chars(&reply.text.replace('\n', " "), 90)
-    };
-    container(
-        container(
-            row![
-                container(horizontal_space())
-                    .width(Length::Fixed(4.0))
-                    .height(Length::Fixed(44.0))
-                    .style(move |_| card_style(p.primary, 0.0)),
-                container(
-                    column![
-                        ty::label_large(who).color(p.primary),
-                        ty::body_small(body)
-                            .color(p.on_surface)
-                            .wrapping(Wrapping::None),
-                    ]
-                    .spacing(1),
-                )
-                .width(Length::Fill)
-                .clip(true)
-                .padding([0, 10]),
-                icon_btn(ICON_CLOSE, p.on_surface_variant, Message::CancelReply, p),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .clip(true)
-        .style(move |_| card_style(p.surface_container_highest, 14.0)),
-    )
-    .padding(Padding {
-        top: 8.0,
-        right: 8.0,
-        bottom: 0.0,
-        left: 8.0,
-    })
-    .into()
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
+    c.into_any_element()
 }
 
 #[cfg(test)]
@@ -3066,15 +3100,15 @@ mod tests {
 
         let msgs = vec![
             photo_msg("p0", "u1", false, base),
-            photo_msg("p1", "u1", false, base + 1_000),        // pairs with p0 -> Album([0, 1])
-            captioned,                                         // caption breaks album -> Single(2)
-            photo_msg("p3", "u1", false, base + 3_000),        // alone before >10s gap -> Single(3)
-            photo_msg("p4", "u1", false, base + 15_000),       // >10s after p3 -> Single(4)
-            recalled,                                          // recalled -> Single(5)
-            quoted,                                            // quoted -> Single(6)
-            photo_msg("p7", "u2", false, base + 16_000),       // different sender -> Single(7)
-            photo_msg("p8", "me", true, base + 17_000),        // self photo 1
-            photo_msg("p9", "me", true, base + 22_000),        // self photo 2 (within 10s) -> Album([8, 9])
+            photo_msg("p1", "u1", false, base + 1_000), // pairs with p0 -> Album([0, 1])
+            captioned,                                  // caption breaks album -> Single(2)
+            photo_msg("p3", "u1", false, base + 3_000), // alone before >10s gap -> Single(3)
+            photo_msg("p4", "u1", false, base + 15_000), // >10s after p3 -> Single(4)
+            recalled,                                   // recalled -> Single(5)
+            quoted,                                     // quoted -> Single(6)
+            photo_msg("p7", "u2", false, base + 16_000), // different sender -> Single(7)
+            photo_msg("p8", "me", true, base + 17_000), // self photo 1
+            photo_msg("p9", "me", true, base + 22_000), // self photo 2 (within 10s) -> Album([8, 9])
         ];
         let flags = compute_bubble_grouping(&msgs);
         let items = group_messages_for_display(&msgs, &flags, true);
@@ -3096,7 +3130,9 @@ mod tests {
         // When allow_albums is false (e.g., multi-select), every message stays individual.
         let flat = group_messages_for_display(&msgs, &flags, false);
         assert_eq!(flat.len(), msgs.len());
-        assert!(flat.iter().all(|it| matches!(it, MessageDisplayItem::Single(_))));
+        assert!(flat
+            .iter()
+            .all(|it| matches!(it, MessageDisplayItem::Single(_))));
     }
 
     #[test]
@@ -3133,7 +3169,10 @@ mod tests {
 
         assert!(compute_in_chat_search_matches(&msgs, "   ").is_empty());
         assert_eq!(compute_in_chat_search_matches(&msgs, "duc"), vec![0, 2, 4]);
-        assert_eq!(compute_in_chat_search_matches(&msgs, "tieng viet"), vec![3]);
+        assert_eq!(
+            compute_in_chat_search_matches(&msgs, "tieng viet"),
+            vec![3]
+        );
         assert!(compute_in_chat_search_matches(&msgs, "nonexistent").is_empty());
     }
 
@@ -3153,4 +3192,3 @@ mod tests {
         assert!((compute_anchor_bottom_relative_y(0, 1) - 0.0).abs() < 1e-5);
     }
 }
-

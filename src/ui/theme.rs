@@ -1,18 +1,100 @@
 //! Material 3 Expressive (M3E) theme tokens, 7 accents + Windows DWM dynamic color,
-//! AMOLED Pure Black surface ladder, ReptDoc Gold warm dark theme, shapes, and `iced 0.13.1` style builders.
+//! AMOLED Pure Black surface ladder, ReptDoc Gold warm dark theme, and shapes.
 //!
-//! Ported 1:1 from `zalom3ui/android/.../ui/Theme.kt`.
+//! Ported 1:1 from `zalom3ui/android/.../ui/Theme.kt`. Colors are kept as plain sRGB floats
+//! ([`Color`]) so the palette math stays exact; they convert to GPUI's `Hsla`/`Rgba` with `.into()`.
 
-use std::sync::Arc;
-
-use iced::border::Radius;
-use iced::widget::{button, container, pick_list, scrollable, slider, text_input, toggler};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+use gpui_kit::{Corners, Hsla, Pixels, Rgba};
 
 use crate::models::{AppearanceSettings, ChatAccent, ThemeMode};
 use crate::utils::avatar_color_index;
 
-/// Helper to construct an opaque sRGB `iced::Color` from `0xRRGGBB`.
+/// An sRGB color with straight alpha, each channel in `0.0..=1.0`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Color {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl Color {
+    pub const TRANSPARENT: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+    pub const BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+    pub const WHITE: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+
+    pub const fn from_rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// The same color at `a` alpha.
+    pub const fn alpha(self, a: f32) -> Self {
+        Self { a, ..self }
+    }
+
+    /// This color with `on`'s state layer drawn over it at `opacity` (M3 hover 0.08, pressed 0.10–0.12).
+    pub fn state_layer(self, on: Color, opacity: f32) -> Self {
+        lerp_color(self, on, opacity)
+    }
+
+    pub fn to_rgba(self) -> Rgba {
+        Rgba { r: self.r, g: self.g, b: self.b, a: self.a }
+    }
+
+    pub fn to_hsla(self) -> Hsla {
+        self.to_rgba().into()
+    }
+}
+
+impl From<Color> for Hsla {
+    fn from(c: Color) -> Self {
+        c.to_hsla()
+    }
+}
+
+impl From<Color> for Rgba {
+    fn from(c: Color) -> Self {
+        c.to_rgba()
+    }
+}
+
+impl From<Color> for gpui_kit::Fill {
+    fn from(c: Color) -> Self {
+        gpui_kit::Fill::from(c.to_hsla())
+    }
+}
+
+/// Per-corner radii in logical pixels (`top_left, top_right, bottom_right, bottom_left`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Radius {
+    pub top_left: f32,
+    pub top_right: f32,
+    pub bottom_right: f32,
+    pub bottom_left: f32,
+}
+
+impl Radius {
+    pub const fn all(r: f32) -> Self {
+        Self { top_left: r, top_right: r, bottom_right: r, bottom_left: r }
+    }
+
+    pub fn to_corners(self) -> Corners<Pixels> {
+        Corners {
+            top_left: gpui_kit::px(self.top_left),
+            top_right: gpui_kit::px(self.top_right),
+            bottom_right: gpui_kit::px(self.bottom_right),
+            bottom_left: gpui_kit::px(self.bottom_left),
+        }
+    }
+}
+
+impl From<f32> for Radius {
+    fn from(r: f32) -> Self {
+        Self::all(r)
+    }
+}
+
+/// Helper to construct an opaque sRGB [`Color`] from `0xRRGGBB`.
 pub const fn hex(rgb: u32) -> Color {
     Color {
         r: ((rgb >> 16) & 0xFF) as f32 / 255.0,
@@ -38,7 +120,7 @@ pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
-/// Formats an `iced::Color` as `#RRGGBB` hex string (for dynamic SVG injection).
+/// Formats a [`Color`] as `#RRGGBB` hex string (for dynamic SVG injection).
 pub fn color_to_hex(c: Color) -> String {
     let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
     let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -46,7 +128,7 @@ pub fn color_to_hex(c: Color) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
 }
 
-/// Parses `#RRGGBB` or `RRGGBB` into an `iced::Color`.
+/// Parses `#RRGGBB` or `RRGGBB` into a [`Color`].
 pub fn parse_hex_color(s: &str) -> Option<Color> {
     let trimmed = s.trim().trim_start_matches('#');
     if trimmed.len() != 6 {
@@ -627,31 +709,6 @@ impl M3Palette {
             None => *self,
         }
     }
-
-    /// Converts into an `iced::Theme::Custom`.
-    pub fn to_iced_theme(&self) -> Theme {
-        let name = if self.dark {
-            if self.amoled {
-                "Zalỏ M3E AMOLED".to_string()
-            } else if self.gold {
-                "Zalỏ M3E Gold".to_string()
-            } else {
-                "Zalỏ M3E Dark".to_string()
-            }
-        } else {
-            "Zalỏ M3E Light".to_string()
-        };
-        Theme::Custom(Arc::new(iced::theme::Custom::new(
-            name,
-            iced::theme::Palette {
-                background: self.background,
-                text: self.on_surface,
-                primary: self.primary,
-                success: hex(0x1E7D54),
-                danger: self.error,
-            },
-        )))
-    }
 }
 
 /// Letter avatar container & content colors (exact 12-color `AvatarPalette` from `Theme.kt`).
@@ -692,7 +749,7 @@ pub fn sender_name_color(key: &str, dark: bool) -> Color {
 }
 
 // ============================================================================
-// Reusable Material 3 Expressive `iced 0.13.1` style builders
+// Shape and surface helpers shared by the widgets
 // ============================================================================
 
 /// Corner radius helper for Material 3 Expressive stacked settings cards (`24px` outer / `6px` inner).
@@ -739,255 +796,6 @@ pub fn grouped_bubble_radius(is_self: bool, first_of_run: bool, last_of_run: boo
     }
 }
 
-/// Container style with flat background and rounded corners.
-pub fn card_style(bg: Color, radius: impl Into<Radius>) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(bg)),
-        border: Border {
-            radius: radius.into(),
-            width: 0.0,
-            color: Color::TRANSPARENT,
-        },
-        ..Default::default()
-    }
-}
-
-/// Container style with border + rounded corners.
-pub fn bordered_card_style(
-    bg: Color,
-    border_color: Color,
-    border_width: f32,
-    radius: impl Into<Radius>,
-) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(bg)),
-        border: Border {
-            radius: radius.into(),
-            width: border_width,
-            color: border_color,
-        },
-        ..Default::default()
-    }
-}
-
-/// M3 `AlertDialog` surface: `surfaceContainerHigh`, no outline, soft level-3 shadow.
-pub fn elevated_card_style(p: &M3Palette, radius: f32) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(p.surface_container_high)),
-        text_color: Some(p.on_surface),
-        border: Border {
-            radius: radius.into(),
-            width: 0.0,
-            color: Color::TRANSPARENT,
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if p.dark { 0.45 } else { 0.18 }),
-            offset: Vector::new(0.0, 6.0),
-            blur_radius: 18.0,
-        },
-    }
-}
-
-/// Expressive stacked settings item container style.
-pub fn expressive_settings_item_style(p: &M3Palette, index: usize, count: usize) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(p.surface_container_low)),
-        text_color: Some(p.on_surface),
-        border: Border {
-            radius: expressive_group_radius(index, count),
-            width: 0.0,
-            color: Color::TRANSPARENT,
-        },
-        ..Default::default()
-    }
-}
-
-/// Primary filled pill button (`M3E` filled button).
-pub fn pill_button_style(p: M3Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let base_bg = p.primary;
-        let bg = match status {
-            button::Status::Active => base_bg,
-            button::Status::Hovered => lerp_color(base_bg, p.on_primary, 0.10),
-            button::Status::Pressed => lerp_color(base_bg, p.on_primary, 0.18),
-            button::Status::Disabled => with_alpha(p.on_surface, 0.12),
-        };
-        let fg = match status {
-            button::Status::Disabled => with_alpha(p.on_surface, 0.38),
-            _ => p.on_primary,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: fg,
-            border: Border {
-                radius: 999.0.into(),
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
-            shadow: Shadow::default(),
-        }
-    }
-}
-
-/// Danger filled pill button (for hang up / delete confirm).
-pub fn danger_pill_button_style(p: M3Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let base_bg = p.error;
-        let bg = match status {
-            button::Status::Active => base_bg,
-            button::Status::Hovered => lerp_color(base_bg, p.on_error, 0.12),
-            button::Status::Pressed => lerp_color(base_bg, p.on_error, 0.22),
-            button::Status::Disabled => with_alpha(p.on_surface, 0.12),
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: p.on_error,
-            border: Border {
-                radius: 999.0.into(),
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
-            shadow: Shadow::default(),
-        }
-    }
-}
-
-/// Tonal pill button (`secondaryContainer` / `primaryContainer`).
-pub fn tonal_button_style(
-    p: M3Palette,
-    primary_tint: bool,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let (base_bg, fg) = if primary_tint {
-            (p.primary_container, p.on_primary_container)
-        } else {
-            (p.secondary_container, p.on_secondary_container)
-        };
-        let bg = match status {
-            button::Status::Active => base_bg,
-            button::Status::Hovered => lerp_color(base_bg, fg, 0.08),
-            button::Status::Pressed => lerp_color(base_bg, fg, 0.15),
-            button::Status::Disabled => with_alpha(p.on_surface, 0.10),
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: if matches!(status, button::Status::Disabled) {
-                with_alpha(p.on_surface, 0.38)
-            } else {
-                fg
-            },
-            border: Border {
-                radius: 999.0.into(),
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
-            shadow: Shadow::default(),
-        }
-    }
-}
-
-/// Outlined pill button.
-pub fn outlined_button_style(p: M3Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let bg = match status {
-            button::Status::Hovered => with_alpha(p.primary, 0.08),
-            button::Status::Pressed => with_alpha(p.primary, 0.14),
-            _ => Color::TRANSPARENT,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: p.primary,
-            border: Border {
-                radius: 999.0.into(),
-                width: 1.0,
-                color: p.outline,
-            },
-            shadow: Shadow::default(),
-        }
-    }
-}
-
-/// Subtle ghost / icon button (`Circle` or soft rounded pill).
-pub fn icon_button_style(
-    p: M3Palette,
-    active_bg: Option<Color>,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let rest = active_bg.unwrap_or(Color::TRANSPARENT);
-        let bg = match status {
-            button::Status::Active => rest,
-            button::Status::Hovered => lerp_color(
-                if rest.a == 0.0 { p.surface_container } else { rest },
-                p.on_surface,
-                0.08,
-            ),
-            button::Status::Pressed => lerp_color(
-                if rest.a == 0.0 { p.surface_container_high } else { rest },
-                p.on_surface,
-                0.14,
-            ),
-            button::Status::Disabled => Color::TRANSPARENT,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: p.on_surface,
-            border: Border {
-                radius: 999.0.into(),
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
-            shadow: Shadow::default(),
-        }
-    }
-}
-
-/// Row button style for clickable list rows (threads, settings entries, contacts).
-pub fn list_row_button_style(
-    p: M3Palette,
-    selected: bool,
-    radius: f32,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let base = if selected {
-            p.secondary_container
-        } else {
-            Color::TRANSPARENT
-        };
-        let bg = match status {
-            button::Status::Active => base,
-            button::Status::Hovered => {
-                if selected {
-                    lerp_color(p.secondary_container, p.on_secondary_container, 0.06)
-                } else {
-                    with_alpha(p.on_surface, 0.06)
-                }
-            }
-            button::Status::Pressed => {
-                if selected {
-                    lerp_color(p.secondary_container, p.on_secondary_container, 0.12)
-                } else {
-                    with_alpha(p.on_surface, 0.11)
-                }
-            }
-            button::Status::Disabled => Color::TRANSPARENT,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: if selected {
-                p.on_secondary_container
-            } else {
-                p.on_surface
-            },
-            border: Border {
-                radius: radius.into(),
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
-            shadow: Shadow::default(),
-        }
-    }
-}
-
 /// M3 `inverseSurface` (snackbars), derived from the palette like Compose's baseline schemes.
 pub fn inverse_surface(p: &M3Palette) -> Color {
     if p.dark {
@@ -1006,312 +814,25 @@ pub fn inverse_on_surface(p: &M3Palette) -> Color {
     }
 }
 
-/// Snackbar surface (`SnackbarHost` in `App.kt`): inverse surface, small corners, soft shadow.
-pub fn snackbar_style(p: &M3Palette) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(inverse_surface(p))),
-        text_color: Some(inverse_on_surface(p)),
-        border: Border {
-            radius: p.shapes.extra_small.into(),
-            width: 0.0,
-            color: Color::TRANSPARENT,
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.28),
-            offset: Vector::new(0.0, 3.0),
-            blur_radius: 8.0,
-        },
-    }
-}
+/// M3 scrim behind dialogs and sheets (32% black).
+pub const SCRIM: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.32);
 
-/// Chat list row (`ConversationRow`): full-bleed on the page, or a 16px rounded
-/// `surfaceContainerHighest` card when it is the chat open beside the list.
-pub fn chat_row_button_style(
-    p: M3Palette,
-    selected: bool,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let base = if selected {
-            p.surface_container_highest
-        } else {
-            p.background
-        };
-        let bg = match status {
-            button::Status::Hovered => lerp_color(base, p.on_surface, 0.05),
-            button::Status::Pressed => lerp_color(base, p.on_surface, 0.10),
-            _ => base,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: p.on_surface,
-            border: Border {
-                radius: if selected { 16.0.into() } else { 0.0.into() },
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
-            shadow: Shadow::default(),
-        }
-    }
-}
-
-/// Floating action button (`FloatingActionButton` on the chat list): `primaryContainer`, 20px corners.
-pub fn fab_style(p: M3Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let base = p.primary_container;
-        let bg = match status {
-            button::Status::Hovered => lerp_color(base, p.on_primary_container, 0.08),
-            button::Status::Pressed => lerp_color(base, p.on_primary_container, 0.14),
-            _ => base,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: p.on_primary_container,
-            border: Border {
-                radius: 20.0.into(),
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, if p.dark { 0.45 } else { 0.22 }),
-                offset: Vector::new(0.0, 3.0),
-                blur_radius: if matches!(status, button::Status::Hovered) { 10.0 } else { 6.0 },
-            },
-        }
-    }
-}
-
-/// Circular `FilledIconButton` with explicit colors (composer `+`, send and mic buttons).
-pub fn filled_icon_button_style(
-    bg: Color,
-    fg: Color,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let fill = match status {
-            button::Status::Hovered => lerp_color(bg, fg, 0.10),
-            button::Status::Pressed => lerp_color(bg, fg, 0.18),
-            button::Status::Disabled => with_alpha(bg, 0.38),
-            button::Status::Active => bg,
-        };
-        button::Style {
-            background: Some(Background::Color(fill)),
-            text_color: fg,
-            border: Border {
-                radius: 999.0.into(),
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
-            shadow: Shadow::default(),
-        }
-    }
-}
-
-/// Sheet / menu action row (`SheetActionRow`, `DropdownMenuItem`): transparent, 16px rounded hover.
-pub fn menu_item_button_style(
-    p: M3Palette,
-    radius: f32,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let bg = match status {
-            button::Status::Hovered => with_alpha(p.on_surface, 0.08),
-            button::Status::Pressed => with_alpha(p.on_surface, 0.12),
-            _ => Color::TRANSPARENT,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: p.on_surface,
-            border: Border {
-                radius: radius.into(),
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
-            shadow: Shadow::default(),
-        }
-    }
-}
-
-/// Borderless text field that sits inside a rounded `Surface` (composer, search bar).
-pub fn bare_input_style(p: M3Palette) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
-    move |_theme, _status| text_input::Style {
-        background: Background::Color(Color::TRANSPARENT),
-        border: Border {
-            radius: 0.0.into(),
-            width: 0.0,
-            color: Color::TRANSPARENT,
-        },
-        icon: p.on_surface_variant,
-        placeholder: p.on_surface_variant,
-        value: p.on_surface,
-        selection: with_alpha(p.primary, 0.30),
-    }
-}
-
-/// Connected M3E toggle pill button (`All / Unread / Groups`, `This PC / Remote server`).
-pub fn connected_pill_button_style(
-    p: M3Palette,
-    selected: bool,
-    index: usize,
-    count: usize,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let radius = if selected || count <= 1 {
-            Radius::from(999.0)
-        } else if index == 0 {
-            Radius {
-                top_left: 999.0,
-                bottom_left: 999.0,
-                top_right: 8.0,
-                bottom_right: 8.0,
-            }
-        } else if index + 1 == count {
-            Radius {
-                top_left: 8.0,
-                bottom_left: 8.0,
-                top_right: 999.0,
-                bottom_right: 999.0,
-            }
-        } else {
-            Radius::from(8.0)
-        };
-        let (base_bg, fg) = if selected {
-            (p.primary_container, p.on_primary_container)
-        } else {
-            (p.surface_container_high, p.on_surface_variant)
-        };
-        let bg = match status {
-            button::Status::Hovered => lerp_color(base_bg, fg, 0.08),
-            button::Status::Pressed => lerp_color(base_bg, fg, 0.14),
-            _ => base_bg,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: fg,
-            border: Border {
-                radius,
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
-            shadow: Shadow::default(),
-        }
-    }
-}
-
-/// Rounded search / composer pill text input style.
-pub fn pill_input_style(p: M3Palette, radius: f32) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
-    move |_theme, status| {
-        let focused = matches!(status, text_input::Status::Focused);
-        text_input::Style {
-            background: Background::Color(p.surface_container_high),
-            border: Border {
-                radius: radius.into(),
-                width: if focused { 1.5 } else { 0.0 },
-                color: if focused { p.primary } else { Color::TRANSPARENT },
-            },
-            icon: p.on_surface_variant,
-            placeholder: with_alpha(p.on_surface_variant, 0.75),
-            value: p.on_surface,
-            selection: with_alpha(p.primary, 0.30),
-        }
-    }
-}
-
-/// M3E slim scrollable rail style.
-pub fn m3_scrollable_style(p: M3Palette) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
-    move |_theme, status| {
-        let scroller_alpha = match status {
-            scrollable::Status::Hovered { .. } | scrollable::Status::Dragged { .. } => 0.45,
-            scrollable::Status::Active => 0.22,
-        };
-        let rail = scrollable::Rail {
-            background: None,
-            border: Border::default(),
-            scroller: scrollable::Scroller {
-                color: with_alpha(p.on_surface_variant, scroller_alpha),
-                border: Border {
-                    radius: 999.0.into(),
-                    width: 0.0,
-                    color: Color::TRANSPARENT,
-                },
-            },
-        };
-        scrollable::Style {
-            container: container::Style::default(),
-            vertical_rail: rail,
-            horizontal_rail: rail,
-            gap: None,
-        }
-    }
-}
-
-/// M3E switch (`toggler`) style.
-pub fn m3_toggler_style(p: M3Palette) -> impl Fn(&Theme, toggler::Status) -> toggler::Style {
-    move |_theme, status| {
-        let is_toggled = matches!(
-            status,
-            toggler::Status::Active { is_toggled: true } | toggler::Status::Hovered { is_toggled: true }
-        );
-        toggler::Style {
-            background: if is_toggled {
-                p.primary
-            } else {
-                p.surface_container_highest
-            },
-            background_border_width: if is_toggled { 0.0 } else { 1.5 },
-            background_border_color: if is_toggled {
-                Color::TRANSPARENT
-            } else {
-                p.outline
-            },
-            foreground: if is_toggled {
-                p.on_primary
-            } else {
-                p.outline
-            },
-            foreground_border_width: 0.0,
-            foreground_border_color: Color::TRANSPARENT,
-        }
-    }
-}
-
-/// M3E dropdown (`pick_list`) style.
-pub fn m3_pick_list_style(p: M3Palette) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
-    move |_theme, status| {
-        let hovered = matches!(status, pick_list::Status::Hovered | pick_list::Status::Opened);
-        pick_list::Style {
-            text_color: p.on_surface,
-            placeholder_color: p.on_surface_variant,
-            handle_color: p.on_surface_variant,
-            background: Background::Color(p.surface_container_high),
-            border: Border {
-                radius: 14.0.into(),
-                width: 1.0,
-                color: if hovered { p.primary } else { p.outline_variant },
-            },
-        }
-    }
-}
-
-/// M3E slider style.
-pub fn m3_slider_style(p: M3Palette) -> impl Fn(&Theme, slider::Status) -> slider::Style {
-    move |_theme, _status| slider::Style {
-        rail: slider::Rail {
-            backgrounds: (
-                Background::Color(p.primary),
-                Background::Color(p.surface_container_highest),
-            ),
-            width: 6.0,
-            border: Border {
-                radius: 999.0.into(),
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
-        },
-        handle: slider::Handle {
-            shape: slider::HandleShape::Circle { radius: 9.0 },
-            background: Background::Color(p.primary),
-            border_width: 2.0,
-            border_color: p.on_primary,
-        },
-    }
+/// Level-3 elevation shadow (dialogs, menus, FAB) for the palette's light/dark mode.
+pub fn elevation_shadow(p: &M3Palette, level: u8) -> Vec<gpui_kit::BoxShadow> {
+    let (y, blur, alpha) = match level {
+        0 => return Vec::new(),
+        1 => (1.0, 3.0, if p.dark { 0.40 } else { 0.14 }),
+        2 => (2.0, 6.0, if p.dark { 0.42 } else { 0.16 }),
+        3 => (4.0, 12.0, if p.dark { 0.45 } else { 0.18 }),
+        _ => (6.0, 18.0, if p.dark { 0.50 } else { 0.22 }),
+    };
+    vec![gpui_kit::BoxShadow {
+        color: Color::from_rgba(0.0, 0.0, 0.0, alpha).into(),
+        offset: gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(y)),
+        blur_radius: gpui_kit::px(blur),
+        spread_radius: gpui_kit::px(0.0),
+        inset: false,
+    }]
 }
 
 #[cfg(test)]

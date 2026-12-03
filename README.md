@@ -2,7 +2,7 @@
 
 **Zalỏ for Windows** is a **100% pure-Rust, zero-WebView2** native Windows desktop client for a **personal Zalo account** with the same **Material 3 Expressive (M3E)** UI as [Zalỏ for Android](https://github.com/ReptalicaReborn/zalom3ui).
 
-It embeds the exact same Rust core (`zalo-proto`, `zalo-media`, `zalo-server`) from [`ReptalicaReborn/zalom3ui`](https://github.com/ReptalicaReborn/zalom3ui) directly **in-process** inside a single native `iced` (`wgpu` / `tiny-skia`) executable — **no WebView2, no Electron, no Node.js, no JVM, and no local HTTP port**.
+It embeds the exact same Rust core (`zalo-proto`, `zalo-media`, `zalo-server`) from [`ReptalicaReborn/zalom3ui`](https://github.com/ReptalicaReborn/zalom3ui) directly **in-process** inside a single native [GPUI](https://gpui.rs) executable (Zed's GPU UI framework: Direct3D 11 + DirectWrite on Windows) — **no WebView2, no Electron, no Node.js, no JVM, and no local HTTP port**.
 
 > [!WARNING]
 > This is **unofficial**. It is not affiliated with or endorsed by Zalo/VNG, and using it is against Zalo's Terms of Service. Use a secondary account if you can, and expect it to break if Zalo changes its web protocol.
@@ -12,8 +12,8 @@ It embeds the exact same Rust core (`zalo-proto`, `zalo-media`, `zalo-server`) f
 ```
  ┌────────────────────── zalom3ui-windows.exe (Single Native Process) ─────────────────────┐
  │                                                                                         │
- │  Native iced M3E UI (wgpu hardware GPU + tiny-skia software fallback)                   │
- │    └─ Zero WebView2 processes (~30–55 MB RAM open, ~15–22 MB RAM minimized to tray)     │
+ │  Native GPUI M3E UI (Direct3D 11 + DirectWrite, spring-based M3 Expressive motion)      │
+ │    └─ Zero WebView2 processes; closing to the tray releases the window and its GPU memory │
  │                                                                                         │
  │  In-Process Rust Backend                                                                │
  │    ├─ EmbeddedCore (zalo-server git dep) ──────────────► Zalo Web HTTPS / WS / zrtc     │
@@ -29,6 +29,8 @@ It embeds the exact same Rust core (`zalo-proto`, `zalo-media`, `zalo-server`) f
                              (Scan QR or Settings → Remote server)
 ```
 
+- **Android-like motion**: Material 3 Expressive springs (GPUI's spring physics keep velocity when interrupted): ripples and state layers on every surface, buttons and chips that morph shape while pressed, spring switches, dialogs/sheets/menus that animate in *and* out, shared-axis page transitions, a growing chat-info drawer, rising new messages, M3E loading indicator and wavy progress. *Settings → Appearance → Ultra expressive* switches to the bouncier expressive spring scheme; *Reduced motion* (or Windows' "Animation effects" off) turns motion off.
+- **Fast on long chats**: the conversation is a virtualized list (only visible rows are laid out and drawn), and nothing redraws on plain mouse moves.
 - **Zero WebView2**: Single native `.exe` process — zero `msedgewebview2.exe` background processes ever spawned.
 - **Built-in Android Relay with Scannable QR**: Zalo only allows one web login per account. Enable *Settings → Connection → Relay to Android* to share your Windows app's live Zalo session with **Zalỏ Android** simultaneously over LAN or Tailscale — scan the pairing QR code (`zalom3ui://connect?url=...&token=...`) with your phone's camera to connect in one tap.
 
@@ -54,7 +56,8 @@ It embeds the exact same Rust core (`zalo-proto`, `zalo-media`, `zalo-server`) f
 ### Prerequisites
 - [Rust](https://rustup.rs/) (stable) — **no Node.js, npm, or WebView2 required**
 - On Windows: Microsoft C++ Build Tools (MSVC)
-- On Linux (for development/tests): `libasound2-dev libxkbcommon-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev pkg-config`
+- On Windows: release builds compile GPUI's HLSL shaders with `fxc.exe` from the Windows SDK (installed with the C++ Build Tools)
+- On Linux (for development/tests): `libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libx11-xcb-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev pkg-config`
 
 ### Build & Test
 
@@ -68,6 +71,13 @@ cargo run --release
 # Build optimized standalone executable
 cargo build --release --bin zalom3ui-windows
 ```
+
+### Demo Mode (UI development)
+
+`ZALO_DEMO=1 cargo run` starts with sample chats instead of a Zalo session, so every screen can be
+seen and screenshotted. `ZALO_DEMO_VIEW` opens a specific screen (`chat`, `info`, `settings:appearance`,
+`modal:contacts`, `call:incoming`, … — see `src/ui/demo.rs`), `ZALO_DEMO_SIZE=420x760` the narrow
+layout and `ZALO_DEMO_DARK=1` the dark theme.
 
 ### Portable Mode
 Create an empty file named `portable.flag` next to `zalom3ui-windows.exe` to store all session data, cache, and settings in a `data/` folder beside the executable instead of `%LOCALAPPDATA%\Zalom3UI`.

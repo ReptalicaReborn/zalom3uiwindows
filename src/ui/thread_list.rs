@@ -1,36 +1,48 @@
 //! Chat list pane, matching `ThreadListScreen.kt` on Android:
 //! - `MediumFlexibleTopAppBar`: own avatar (opens Settings), Contacts with a request badge, Search, and an
-//!   overflow menu (Mark all read, Join group by link, Saved messages, Settings), above a large bold "Zalỏ" title.
-//! - `SearchTopBar` while searching (`Ctrl+K`): back arrow and a 44px pill field, with Chats / Contacts / Messages hits.
+//!   overflow menu (Mark all read, Join group by link, Saved messages, History sync, Settings), above a
+//!   large bold "Zalỏ" title.
+//! - `SearchTopBar` while searching (`Ctrl+K`): back arrow and a 44px pill field, with Chats / Contacts /
+//!   Messages hits (diacritic-folded matching, highlighted message snippets).
 //! - Error-container status card, connected `All / Unread · N / Groups` toggle bar and label filter chips.
-//! - Full-bleed 72px `ConversationRow`s (52px avatar, bold unread names, primary times, `Draft:`/typing lines,
-//!   delivery checks, `@` and unread badges); the open chat is a rounded `surfaceContainerHighest` card.
-//! - Right-click a chat for the Android long-press bottom sheet (Pin, Mute, Read/Unread, Hide, Delete…).
+//! - Full-bleed 72px `ConversationRow`s (56px avatar, bold unread names, primary times, `Draft:`/typing
+//!   lines, delivery checks, `@` and unread badges); the open chat is a rounded `surfaceContainerHighest`
+//!   card that fades in on a spring.
+//! - Right-click a chat for the Android long-press bottom sheet (Pin, Mute, VIP, Read/Unread, Hide, Delete…).
 //! - "Message requests (N)" and "Hidden chats (N)" rows that switch the list, as on Android.
-//! - Pencil FAB (`primaryContainer`, 20px corners), or a SoftBurst in "4x faster" mode.
+//! - Pencil FAB (`primaryContainer`), or a SoftBurst in "ultra expressive" mode.
+//!
+//! The rows are virtualized with GPUI's `list`; everything (banner, filters, headers, rows) is a list
+//! item so the whole pane scrolls like the Compose `LazyColumn`.
 
-use iced::widget::text::Wrapping;
-use iced::widget::{
-    button, column, container, horizontal_space, mouse_area, row, scrollable, stack, text_input,
-    Column,
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::{
+    div, list, px, AnimationExt as _, AnyElement, Context, Div, Entity, HighlightStyle,
+    InteractiveElement as _, IntoElement, StatefulInteractiveElement as _, ListAlignment, ListState, MouseButton, MouseDownEvent,
+    ParentElement as _, Radians, SharedString, SpringAnimation, Styled as _, StyledText, Svg,
+    Transformation, Window,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
 use crate::models::{DeliveryState, ThreadSummary};
 use crate::ui::icons::{
-    delivery_icon_svg, soft_burst_svg, svg_icon, svg_raw, ICON_BACK, ICON_CAMPAIGN, ICON_CHAT,
-    ICON_CLOSE, ICON_DELETE, ICON_DRAFTS, ICON_EDIT, ICON_EYE_OFF, ICON_MARK_UNREAD,
-    ICON_MORE_VERT, ICON_MUTE, ICON_PEOPLE, ICON_PIN, ICON_PIN_OUTLINED, ICON_SEARCH, ICON_STAR,
-    ICON_UNMUTE, ICON_VISIBILITY, ICON_WIFI_OFF,
+    delivery_icon_svg, soft_burst_svg, svg_icon, svg_raw, svg_shape, ICON_BACK, ICON_CAMPAIGN,
+    ICON_CHAT, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_DELETE, ICON_DRAFTS, ICON_EDIT, ICON_EYE_OFF,
+    ICON_MARK_UNREAD, ICON_MORE_VERT, ICON_MUTE, ICON_PEOPLE, ICON_PIN, ICON_PIN_OUTLINED,
+    ICON_SEARCH, ICON_STAR, ICON_UNMUTE, ICON_VISIBILITY, ICON_WIFI_OFF,
 };
-use crate::ui::theme::{
-    bare_input_style, card_style, chat_row_button_style, fab_style, icon_button_style,
-    m3_scrollable_style, menu_item_button_style, with_alpha, M3Palette,
-};
+use crate::ui::motion::{self, Motion};
+use crate::ui::runtime::InputOptions;
+use crate::ui::theme::{hex, M3Palette};
 use crate::ui::typography::{self as ty, BOLD, MEDIUM, SEMIBOLD};
 use crate::ui::widgets::{
-    avatar_widget, bottom_sheet, connected_button_group, count_badge, dropdown_menu, empty_state,
-    icon_btn, section_header, sheet_action_row,
+    avatar, bare_input, bottom_sheet, button, col, connected_button_group, count_badge, divider,
+    dropdown_menu, empty_state, fab, filter_chip, hscroll_area, icon_button, pressable, row,
+    section_header, sheet_action_row, spacer, ButtonKind,
 };
 use crate::ui::{ContactsTab, Message, ThreadFilter, ZaloApp};
 use crate::utils::{fold_for_search, format_thread_time, now_ms};
@@ -43,277 +55,89 @@ pub fn list_pane_width(window_width: f32) -> f32 {
     (window_width * 0.36).clamp(320.0, 440.0)
 }
 
-pub fn view_thread_list<'a>(
-    app: &'a ZaloApp,
-    palette: M3Palette,
-    full_width: bool,
-) -> Element<'a, Message> {
-    let p = palette;
-    let now = now_ms();
-    let pane_w = if full_width {
-        app.window_width.max(320.0)
-    } else {
-        list_pane_width(app.window_width)
-    };
-    // Rough character budgets so names and previews stay on one line (iced has no ellipsis).
-    let name_budget = char_budget(pane_w - 32.0 - 52.0 - 14.0 - 64.0, 8.6);
-    let preview_budget = char_budget(pane_w - 32.0 - 52.0 - 14.0 - 34.0, 7.2);
+// ============================================================================
+// List model
+// ============================================================================
 
-    let header = if app.search_open {
-        search_top_bar(app, p)
-    } else {
-        medium_top_bar(app, p)
-    };
+#[derive(Clone, Copy, PartialEq)]
+enum BannerKind {
+    Disconnected,
+    Paused,
+}
 
-    let mut list = column![].width(Length::Fill);
-    let q_folded = fold_for_search(app.search_query.trim());
+#[derive(Clone, Copy, PartialEq)]
+enum SwitchKind {
+    Requests,
+    Hidden,
+}
 
-    if app.search_open && !q_folded.is_empty() {
-        list = push_search_results(app, list, &q_folded, now, p, name_budget, preview_budget);
-    } else {
-        list = push_chat_list(app, list, now, p, name_budget, preview_budget);
-    }
+/// One entry of the virtualized list. Thread / contact / hit entries hold indices into the app
+/// vectors (valid for the frame that built them).
+#[derive(Clone)]
+enum Item {
+    Banner(BannerKind),
+    Filters { unread_chats: usize },
+    Labels,
+    Switch { kind: SwitchKind, label: String, hint: &'static str, expanded: bool },
+    Header(&'static str),
+    Thread(usize),
+    Contact(usize),
+    Hit(usize),
+    Empty { title: &'static str, subtitle: &'static str, action: Option<(&'static str, Message)> },
+    NoResults(String),
+    Footer,
+}
 
-    // Room under the last chat so the FAB never covers it (Android adds 120dp).
-    list = list.push(container(horizontal_space()).height(Length::Fixed(120.0)));
+/// Remembers when each animated element first appeared so a scroll back doesn't replay its entrance.
+#[derive(Clone, Default)]
+struct Seen(Rc<RefCell<HashMap<String, Instant>>>);
 
-    let list_scroll = scrollable(list)
-        .height(Length::Fill)
-        .style(m3_scrollable_style(p));
+/// How long an entrance keeps being driven after the element first showed (springs need to settle).
+const FRESH: Duration = Duration::from_millis(1500);
 
-    let mut layers: Vec<Element<'a, Message>> = vec![column![header, list_scroll]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()];
-
-    if !app.search_open {
-        layers.push(
-            container(fab(p))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::End)
-                .align_y(Alignment::End)
-                .padding(16)
-                .into(),
-        );
-    }
-
-    if app.list_menu_open && !app.search_open {
-        let unread_chats = app.threads.iter().filter(|t| t.unread > 0).count();
-        let mut items = vec![
-            ("Mark all read", unread_chats > 0, Message::MarkAllRead),
-            (
-                "Join group by link",
-                true,
-                Message::OpenContacts(ContactsTab::JoinLink),
-            ),
-        ];
-        if app.settings.saved_messages_enabled {
-            items.push(("Saved messages", true, Message::OpenSavedMessages));
+impl Seen {
+    fn fresh(&self, key: &str) -> bool {
+        let now = Instant::now();
+        let mut map = self.0.borrow_mut();
+        if let Some(t) = map.get(key) {
+            return now.duration_since(*t) < FRESH;
         }
-        items.push(("Settings", true, Message::OpenSettings(true)));
-        layers.push(dropdown_menu(items, 52.0, Message::ToggleListMenu, p));
-    }
-
-    if let Some(key) = app.thread_menu_open.as_deref() {
-        if let Some(thread) = app.threads.iter().find(|t| t.key() == key) {
-            layers.push(thread_actions_sheet(app, thread, p));
+        if map.len() > 3000 {
+            map.retain(|_, t| now.duration_since(*t) < FRESH);
         }
+        map.insert(key.to_string(), now);
+        true
     }
-
-    container(stack(layers).width(Length::Fill).height(Length::Fill))
-        .width(if full_width {
-            Length::Fill
-        } else {
-            Length::Fixed(pane_w)
-        })
-        .height(Length::Fill)
-        .style(move |_| card_style(p.background, 0.0))
-        .into()
 }
 
-fn char_budget(width_px: f32, px_per_char: f32) -> usize {
-    ((width_px / px_per_char).floor() as usize).clamp(8, 80)
-}
-
-/// `MediumFlexibleTopAppBar` (expanded): a 64px action row, then the headline title.
-fn medium_top_bar<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Message> {
-    let own_name = app.status.own_name.as_deref().unwrap_or("Me");
-    let own_avatar = app
-        .status
-        .own_avatar
-        .as_deref()
-        .and_then(|u| app.image_cache.get(u).map(Vec::as_slice));
-    let own_key = app
-        .status
-        .own_id
-        .clone()
-        .unwrap_or_else(|| "me".to_string());
-
-    let avatar_btn = button(avatar_widget(
-        own_name,
-        own_avatar,
-        &own_key,
-        false,
-        32.0,
-        app.settings.hide_avatars,
-        &p,
-    ))
-    .padding(4)
-    .on_press(Message::OpenSettings(true))
-    .style(icon_button_style(p, None));
-
-    // Contacts with a `BadgedBox` for waiting friend requests.
-    let pending = app.friend_requests.len();
-    let people_icon = container(svg_icon(ICON_PEOPLE, 24.0, p.on_surface_variant))
-        .width(Length::Fixed(40.0))
-        .height(Length::Fixed(40.0))
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
-    let contacts_content: Element<'a, Message> = if pending > 0 {
-        let badge = container(
-            ty::label_small(if pending > 99 {
-                "99+".to_string()
-            } else {
-                pending.to_string()
-            })
-            .color(p.on_error),
-        )
-        .padding([0, 4])
-        .height(Length::Fixed(16.0))
-        .align_y(Alignment::Center)
-        .style(move |_| card_style(p.error, 999.0));
-        stack![
-            people_icon,
-            container(badge)
-                .width(Length::Fixed(40.0))
-                .height(Length::Fixed(40.0))
-                .align_x(Alignment::End)
-                .align_y(Alignment::Start)
-                .padding(Padding {
-                    top: 3.0,
-                    right: 2.0,
-                    bottom: 0.0,
-                    left: 0.0,
-                }),
-        ]
-        .into()
-    } else {
-        people_icon.into()
-    };
-    let contacts_btn = button(contacts_content)
-        .padding(0)
-        .on_press(Message::OpenContacts(ContactsTab::Friends))
-        .style(icon_button_style(p, None));
-
-    let more_bg = if app.list_menu_open {
-        Some(with_alpha(p.on_surface, 0.10))
-    } else {
-        None
-    };
-    let more_btn = button(svg_icon(ICON_MORE_VERT, 24.0, p.on_surface_variant))
-        .padding(8)
-        .on_press(Message::ToggleListMenu)
-        .style(icon_button_style(p, more_bg));
-
-    let action_row = row![
-        avatar_btn,
-        horizontal_space(),
-        contacts_btn,
-        icon_btn(ICON_SEARCH, p.on_surface_variant, Message::ToggleGlobalSearch, p),
-        more_btn,
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center)
-    .height(Length::Fixed(64.0))
-    .padding([0, 4]);
-
-    let title = container(ty::headline_medium("Zalỏ").color(p.on_surface)).padding(Padding {
-        top: 0.0,
-        right: 16.0,
-        bottom: 12.0,
-        left: 16.0,
-    });
-
-    column![action_row, title].width(Length::Fill).into()
-}
-
-/// `SearchTopBar`: back arrow and a 44px pill field in `surfaceContainerHigh`.
-fn search_top_bar<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Message> {
-    let mut field_row = row![text_input("Search", &app.search_query)
-        .id(text_input::Id::new(GLOBAL_SEARCH_INPUT_ID))
-        .on_input(Message::GlobalSearchChanged)
-        .size(15.5)
-        .padding([0, 0])
-        .style(bare_input_style(p))]
-    .align_y(Alignment::Center)
-    .height(Length::Fill);
-    if !app.search_query.is_empty() {
-        field_row = field_row.push(icon_btn(
-            ICON_CLOSE,
-            p.on_surface_variant,
-            Message::GlobalSearchChanged(String::new()),
-            p,
-        ));
-    }
-    let pill = container(field_row)
-        .width(Length::Fill)
-        .height(Length::Fixed(44.0))
-        .padding(Padding {
-            top: 0.0,
-            right: 2.0,
-            bottom: 0.0,
-            left: 16.0,
-        })
-        .style(move |_| card_style(p.surface_container_high, 999.0));
-
-    row![
-        icon_btn(ICON_BACK, p.on_surface, Message::ToggleGlobalSearch, p),
-        pill,
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center)
-    .height(Length::Fixed(64.0))
-    .padding(Padding {
-        top: 0.0,
-        right: 12.0,
-        bottom: 0.0,
-        left: 4.0,
-    })
-    .into()
-}
-
-fn push_chat_list<'a>(
-    app: &'a ZaloApp,
-    mut list: Column<'a, Message>,
-    now: i64,
+/// Per-frame render context shared by every list item.
+struct Env {
     p: M3Palette,
-    name_budget: usize,
-    preview_budget: usize,
-) -> Column<'a, Message> {
+    motion: Motion,
+    now: i64,
+    seen: Seen,
+    items: Rc<Vec<Item>>,
+    q_folded: Rc<String>,
+}
+
+fn is_request_thread(app: &ZaloApp, t: &ThreadSummary, friend_ids: &HashSet<&str>) -> bool {
+    app.settings.message_requests_enabled
+        && t.kind == "user"
+        && !t.is_official_account
+        && !friend_ids.is_empty()
+        && !friend_ids.contains(t.id.as_str())
+        && !app.settings.moved_to_main.contains(&t.key())
+}
+
+fn build_chat_items(app: &ZaloApp) -> Vec<Item> {
+    let mut items = Vec::new();
     if app.status.state == "disconnected" {
-        list = list.push(status_banner(
-            "Can't reach Zalo. Reconnecting…",
-            ICON_WIFI_OFF,
-            Some(("Reconnect", Message::RetryConnection)),
-            p.error_container,
-            p.on_error_container,
-            p,
-        ));
+        items.push(Item::Banner(BannerKind::Disconnected));
     } else if app.status.is_paused() {
-        list = list.push(status_banner(
-            "Listener paused. New messages won't arrive.",
-            ICON_WIFI_OFF,
-            Some(("Resume", Message::ResumeListener)),
-            p.surface_container_high,
-            p.on_surface,
-            p,
-        ));
+        items.push(Item::Banner(BannerKind::Paused));
     }
 
-    // Partition: pinned / main / hidden (OA + hidden by hand) / message requests.
-    let friend_ids: std::collections::HashSet<&str> =
-        app.friends.iter().map(|f| f.id.as_str()).collect();
+    let friend_ids: HashSet<&str> = app.friends.iter().map(|f| f.id.as_str()).collect();
     let active_label = app
         .active_label_id
         .and_then(|id| app.labels.iter().find(|l| l.id == id));
@@ -345,7 +169,7 @@ fn push_chat_list<'a>(
     let mut request_threads = Vec::new();
     let mut unread_chats = 0usize;
     let mut conversations = 0usize;
-    for t in &app.threads {
+    for (idx, t) in app.threads.iter().enumerate() {
         let key = t.key();
         // Like Android, the list shows conversations; contacts never messaged are under search.
         let has_draft = app
@@ -359,13 +183,7 @@ fn push_chat_list<'a>(
         conversations += 1;
         let is_hidden = app.settings.hidden_chats.contains(&key)
             || (app.settings.hide_official_accounts && t.is_official_account);
-        let is_request = !is_hidden
-            && app.settings.message_requests_enabled
-            && t.kind == "user"
-            && !t.is_official_account
-            && !friend_ids.is_empty()
-            && !friend_ids.contains(t.id.as_str())
-            && !app.settings.moved_to_main.contains(&key);
+        let is_request = !is_hidden && is_request_thread(app, t, &friend_ids);
         if !is_hidden && !is_request && t.unread > 0 {
             unread_chats += 1;
         }
@@ -373,125 +191,62 @@ fn push_chat_list<'a>(
             continue;
         }
         if is_hidden {
-            hidden_threads.push(t);
+            hidden_threads.push(idx);
         } else if is_request {
-            request_threads.push(t);
+            request_threads.push(idx);
         } else if t.pinned {
-            pinned.push(t);
+            pinned.push(idx);
         } else {
-            main_threads.push(t);
+            main_threads.push(idx);
         }
     }
 
     if conversations > 0 {
-        let unread_label = if unread_chats > 0 {
-            format!("Unread · {unread_chats}")
-        } else {
-            "Unread".to_string()
-        };
-        list = list.push(
-            container(connected_button_group(
-                vec![
-                    (
-                        "All".to_string(),
-                        app.filter == ThreadFilter::All,
-                        Message::SetThreadFilter(ThreadFilter::All),
-                    ),
-                    (
-                        unread_label,
-                        app.filter == ThreadFilter::Unread,
-                        Message::SetThreadFilter(ThreadFilter::Unread),
-                    ),
-                    (
-                        "Groups".to_string(),
-                        app.filter == ThreadFilter::Groups,
-                        Message::SetThreadFilter(ThreadFilter::Groups),
-                    ),
-                ],
-                p,
-            ))
-            .padding([8, 16]),
-        );
+        items.push(Item::Filters { unread_chats });
     }
-
     if app.settings.labels_enabled && !app.labels.is_empty() {
-        let mut chips = row![filter_chip(
-            "All".to_string(),
-            app.active_label_id.is_none(),
-            Message::SelectLabelFilter(None),
-            p,
-        )]
-        .spacing(8);
-        for lbl in &app.labels {
-            let selected = app.active_label_id == Some(lbl.id);
-            let label = if lbl.emoji.trim().is_empty() {
-                lbl.text.clone()
-            } else {
-                format!("{} {}", lbl.emoji, lbl.text)
-            };
-            chips = chips.push(filter_chip(
-                label,
-                selected,
-                Message::SelectLabelFilter(if selected { None } else { Some(lbl.id) }),
-                p,
-            ));
-        }
-        list = list.push(
-            scrollable(container(chips).padding(Padding {
-                top: 0.0,
-                right: 16.0,
-                bottom: 4.0,
-                left: 16.0,
-            }))
-            .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(0).scroller_width(0),
-            )),
-        );
+        items.push(Item::Labels);
     }
 
     // Android switches the whole list to requests or hidden chats, with a row on top to go back.
     if app.requests_expanded && !request_threads.is_empty() {
-        list = list.push(switch_row(
-            format!("Message requests ({})", request_threads.len()),
-            "Back to all chats",
-            Message::ToggleRequestsSection,
-            p,
-        ));
-        for t in request_threads {
-            list = list.push(view_thread_row(app, t, now, p, name_budget, preview_budget));
-        }
-        return list;
+        items.push(Item::Switch {
+            kind: SwitchKind::Requests,
+            label: format!("Message requests ({})", request_threads.len()),
+            hint: "Back to all chats",
+            expanded: true,
+        });
+        items.extend(request_threads.into_iter().map(Item::Thread));
+        items.push(Item::Footer);
+        return items;
     }
     if app.hidden_expanded && !hidden_threads.is_empty() {
-        list = list.push(switch_row(
-            format!("Hidden chats ({})", hidden_threads.len()),
-            "Back to all chats",
-            Message::ToggleHiddenSection,
-            p,
-        ));
-        for t in hidden_threads {
-            list = list.push(view_thread_row(app, t, now, p, name_budget, preview_budget));
-        }
-        return list;
+        items.push(Item::Switch {
+            kind: SwitchKind::Hidden,
+            label: format!("Hidden chats ({})", hidden_threads.len()),
+            hint: "Back to all chats",
+            expanded: true,
+        });
+        items.extend(hidden_threads.into_iter().map(Item::Thread));
+        items.push(Item::Footer);
+        return items;
     }
 
     if !request_threads.is_empty() {
-        list = list.push(switch_row(
-            format!("Message requests ({})", request_threads.len()),
-            "People who are not your friends",
-            Message::ToggleRequestsSection,
-            p,
-        ));
+        items.push(Item::Switch {
+            kind: SwitchKind::Requests,
+            label: format!("Message requests ({})", request_threads.len()),
+            hint: "People who are not your friends",
+            expanded: false,
+        });
     }
 
     if conversations == 0 {
-        list = list.push(empty_state(
-            ICON_CHAT,
-            "No chats yet",
-            "New messages appear here. Click the pencil to write to a friend or group.",
-            None,
-            p,
-        ));
+        items.push(Item::Empty {
+            title: "No chats yet",
+            subtitle: "New messages appear here. Click the pencil to write to a friend or group.",
+            action: None,
+        });
     } else if pinned.is_empty() && main_threads.is_empty() {
         let in_label = active_label.is_some() && app.filter == ThreadFilter::All;
         let (title, subtitle) = if in_label {
@@ -516,47 +271,38 @@ fn push_chat_list<'a>(
         } else {
             None
         };
-        list = list.push(empty_state(ICON_CHAT, title, subtitle, action, p));
+        items.push(Item::Empty { title, subtitle, action });
     } else {
         if !pinned.is_empty() {
-            list = list.push(section_header("Pinned", &p));
-            for t in pinned {
-                list = list.push(view_thread_row(app, t, now, p, name_budget, preview_budget));
-            }
+            items.push(Item::Header("Pinned"));
+            items.extend(pinned.into_iter().map(Item::Thread));
             if !main_threads.is_empty() {
-                list = list.push(section_header("Chats", &p));
+                items.push(Item::Header("Chats"));
             }
         }
-        for t in main_threads {
-            list = list.push(view_thread_row(app, t, now, p, name_budget, preview_budget));
-        }
+        items.extend(main_threads.into_iter().map(Item::Thread));
     }
 
     if !hidden_threads.is_empty() {
-        list = list.push(switch_row(
-            format!("Hidden chats ({})", hidden_threads.len()),
-            "Official accounts and chats you hid",
-            Message::ToggleHiddenSection,
-            p,
-        ));
+        items.push(Item::Switch {
+            kind: SwitchKind::Hidden,
+            label: format!("Hidden chats ({})", hidden_threads.len()),
+            hint: "Official accounts and chats you hid",
+            expanded: false,
+        });
     }
-
-    list
+    // Room under the last chat so the FAB never covers it (Android adds 120dp).
+    items.push(Item::Footer);
+    items
 }
 
-fn push_search_results<'a>(
-    app: &'a ZaloApp,
-    mut list: Column<'a, Message>,
-    q_folded: &str,
-    now: i64,
-    p: M3Palette,
-    name_budget: usize,
-    preview_budget: usize,
-) -> Column<'a, Message> {
-    let chat_hits: Vec<&ThreadSummary> = app
+fn build_search_items(app: &ZaloApp, q_folded: &str) -> Vec<Item> {
+    let mut items = Vec::new();
+    let chat_hits: Vec<usize> = app
         .threads
         .iter()
-        .filter(|t| {
+        .enumerate()
+        .filter(|(_, t)| {
             fold_for_search(&t.name).contains(q_folded)
                 || app
                     .settings
@@ -564,277 +310,607 @@ fn push_search_results<'a>(
                     .get(&t.key())
                     .is_some_and(|n| fold_for_search(n).contains(q_folded))
         })
+        .map(|(i, _)| i)
         .collect();
-    let contact_hits: Vec<_> = app
+    let contact_hits: Vec<usize> = app
         .friends
         .iter()
-        .filter(|f| fold_for_search(&f.name).contains(q_folded))
+        .enumerate()
+        .filter(|(_, f)| fold_for_search(&f.name).contains(q_folded))
+        .map(|(i, _)| i)
         .take(100)
         .collect();
 
     if chat_hits.is_empty() && contact_hits.is_empty() && app.search_hits.is_empty() {
-        list = list.push(
-            container(
-                ty::body_large(format!("No results for “{}”", app.search_query.trim()))
-                    .color(p.on_surface_variant),
-            )
-            .padding(24),
-        );
-        return list;
+        items.push(Item::NoResults(app.search_query.trim().to_string()));
+        return items;
     }
-
     if !chat_hits.is_empty() {
-        list = list.push(section_header("Chats", &p));
-        for t in chat_hits {
-            list = list.push(view_thread_row(app, t, now, p, name_budget, preview_budget));
-        }
+        items.push(Item::Header("Chats"));
+        items.extend(chat_hits.into_iter().map(Item::Thread));
     }
-
     if !contact_hits.is_empty() {
-        list = list.push(section_header("Contacts", &p));
-        for f in contact_hits {
-            let avatar = app.image_cache.get(&f.avatar).map(Vec::as_slice);
-            list = list.push(
-                button(
-                    row![
-                        avatar_widget(
-                            &f.name,
-                            avatar,
-                            &format!("user:{}", f.id),
-                            false,
-                            40.0,
-                            app.settings.hide_avatars,
-                            &p,
-                        ),
-                        ty::one_line(
-                            ty::body_large(truncate_chars(&f.name, name_budget + 6)).color(p.on_surface)
-                        ),
-                    ]
-                    .spacing(16)
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .padding([8, 16])
-                .on_press(Message::OpenUserThread {
-                    user_id: f.id.clone(),
-                    name: f.name.clone(),
-                })
-                .style(chat_row_button_style(p, false)),
-            );
-        }
+        items.push(Item::Header("Contacts"));
+        items.extend(contact_hits.into_iter().map(Item::Contact));
     }
-
     if !app.search_hits.is_empty() {
-        list = list.push(section_header("Messages", &p));
-        for hit in &app.search_hits {
-            let tref = crate::models::ThreadRef::new(hit.thread_kind.clone(), hit.thread_id.clone());
-            let thread = app.threads.iter().find(|t| t.key() == tref.key());
-            let title = if !hit.thread_name.is_empty() {
-                hit.thread_name.clone()
-            } else if let Some(t) = thread {
-                t.name.clone()
-            } else {
-                hit.thread_id.clone()
-            };
-            let avatar = thread.and_then(|t| app.image_cache.get(&t.avatar).map(Vec::as_slice));
-            let snippet = if app.settings.hide_previews {
-                "Message hidden".to_string()
-            } else {
-                truncate_chars(&hit.message.text.replace('\n', " "), preview_budget)
-            };
-            list = list.push(
-                button(
-                    row![
-                        avatar_widget(
-                            &title,
-                            avatar,
-                            &tref.key(),
-                            hit.thread_kind == "group",
-                            52.0,
-                            app.settings.hide_avatars,
-                            &p,
-                        ),
-                        column![
-                            row![
-                                container(
-                                    ty::title_medium(truncate_chars(&title, name_budget))
-                                        .font(MEDIUM)
-                                        .color(p.on_surface)
-                                        .wrapping(Wrapping::None),
-                                )
-                                .width(Length::Fill)
-                                .clip(true),
-                                ty::label_medium(format_thread_time(hit.message.ts, now))
-                                    .font(ty::ROBOTO)
-                                    .color(p.on_surface_variant),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
-                            ty::one_line(ty::body_medium(snippet).color(p.on_surface_variant)),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                    ]
-                    .spacing(14)
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .padding([10, 16])
-                .on_press(Message::SelectThread(tref))
-                .style(chat_row_button_style(p, false)),
-            );
-        }
+        items.push(Item::Header("Messages"));
+        items.extend((0..app.search_hits.len()).map(Item::Hit));
     }
-
-    list
+    items.push(Item::Footer);
+    items
 }
 
-/// `StatusBanner`: an error-container card with an icon, text and a text button.
-fn status_banner<'a>(
-    label: &'a str,
-    icon: &'static str,
-    action: Option<(&'a str, Message)>,
-    bg: Color,
-    fg: Color,
-    p: M3Palette,
-) -> Element<'a, Message> {
-    let mut r = row![
-        svg_icon(icon, 20.0, fg),
-        container(ty::body_medium(label).color(fg)).width(Length::Fill),
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center);
-    if let Some((txt, msg)) = action {
-        r = r.push(
-            button(ty::label_large(txt).color(p.primary))
-                .padding([10, 12])
-                .on_press(msg)
-                .style(menu_item_button_style(p, 999.0)),
+// ============================================================================
+// The pane
+// ============================================================================
+
+/// The chat list pane. `narrow`: the list fills the window (single-pane layout).
+pub fn view_thread_list(
+    app: &ZaloApp,
+    p: &M3Palette,
+    narrow: bool,
+    window: &mut Window,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
+    let _ = narrow;
+    let p = *p;
+    let motion = app.motion();
+    let now = now_ms();
+
+    // ---- body items -------------------------------------------------------------------------
+    let q_folded = fold_for_search(app.search_query.trim());
+    let searching = app.search_open && !q_folded.is_empty();
+    let items = Rc::new(if searching {
+        build_search_items(app, &q_folded)
+    } else {
+        build_chat_items(app)
+    });
+
+    let seen_state: Entity<Seen> = window.use_keyed_state("thread-list-seen", cx, |_, _| Seen::default());
+    let seen = seen_state.read(cx).clone();
+
+    let list_state: Entity<ListState> = window.use_keyed_state("thread-list-state", cx, |_, _| {
+        ListState::new(0, ListAlignment::Top, px(480.0))
+    });
+    let list_state = list_state.read(cx).clone();
+    let sig_state: Entity<(usize, u64)> =
+        window.use_keyed_state("thread-list-sig", cx, |_, _| (0usize, u64::MAX));
+    let (old_count, old_mode) = *sig_state.read(cx);
+    let mode = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        searching.hash(&mut h);
+        std::mem::discriminant(&app.filter).hash(&mut h);
+        app.active_label_id.hash(&mut h);
+        app.requests_expanded.hash(&mut h);
+        app.hidden_expanded.hash(&mut h);
+        h.finish()
+    };
+    if mode != old_mode {
+        // A different list: start at the top.
+        list_state.reset(items.len());
+        sig_state.update(cx, |s, _| *s = (items.len(), mode));
+    } else if items.len() != old_count {
+        list_state.splice(0..old_count, items.len());
+        sig_state.update(cx, |s, _| *s = (items.len(), mode));
+    }
+
+    let env = Rc::new(Env {
+        p,
+        motion,
+        now,
+        seen,
+        items: items.clone(),
+        q_folded: Rc::new(q_folded),
+    });
+    let render_item = cx.processor(move |app: &mut ZaloApp, ix: usize, window, cx| {
+        render_item(app, &env, ix, window, cx)
+    });
+    let body = list(list_state, render_item).size_full();
+
+    // ---- header ----------------------------------------------------------------------------
+    let search = motion::presence("tl-search", app.search_open, motion::duration::MEDIUM2, window, cx);
+    let t = search.progress.clamp(0.0, 1.0);
+    let mut header = div()
+        .w_full()
+        .flex_none()
+        .h(px(112.0 - 48.0 * t))
+        .overflow_hidden()
+        .relative();
+    if t < 1.0 {
+        header = header.child(
+            div()
+                .w_full()
+                .opacity(1.0 - t)
+                .relative()
+                .top(px(-10.0 * t))
+                .child(medium_top_bar(app, &p, cx)),
         );
     }
-    container(
-        container(r)
-            .padding(Padding {
-                top: 8.0,
-                right: 8.0,
-                bottom: 8.0,
-                left: 16.0,
-            })
-            .width(Length::Fill)
-            .style(move |_| card_style(bg, 12.0)),
-    )
-    .padding([8, 16])
-    .into()
+    if search.should_render() && t > 0.0 {
+        let bar = search_top_bar(app, &p, window, cx);
+        header = header.child(
+            div()
+                .id("tl-search-layer")
+                .occlude()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px((1.0 - t) * 14.0))
+                .opacity(t)
+                .child(bar),
+        );
+    }
+
+    // ---- layers ----------------------------------------------------------------------------
+    let mut pane = div()
+        .size_full()
+        .relative()
+        .bg(p.background)
+        .child(
+            col()
+                .size_full()
+                .child(header)
+                .child(div().flex_1().min_h(px(0.0)).w_full().child(body)),
+        );
+
+    // FAB: rises and fades away while searching.
+    let fab_presence =
+        motion::presence("tl-fab", !app.search_open, motion::duration::SHORT4, window, cx);
+    if fab_presence.should_render() {
+        let ft = fab_presence.progress.clamp(0.0, 1.0);
+        let button = if p.ultra_expressive {
+            let c = hex(0xFF9EA8);
+            div()
+                .id("tl-fab")
+                .size(px(116.0))
+                .relative()
+                .cursor_pointer()
+                .on_click(ZaloApp::on_click(Message::OpenContacts(ContactsTab::Friends), cx))
+                .child(svg_shape(soft_burst_svg(c), 116.0, 116.0, c))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(svg_icon(ICON_EDIT, 54.0, hex(0x1F1114))),
+                )
+                .into_any_element()
+        } else {
+            fab("tl-fab", ICON_EDIT, &p, Message::OpenContacts(ContactsTab::Friends), cx)
+                .motion(motion)
+                .into_any_element()
+        };
+        pane = pane.child(
+            div()
+                .absolute()
+                .right(px(16.0))
+                .bottom(px(16.0 - (1.0 - ft) * 28.0))
+                .opacity(ft)
+                .child(button),
+        );
+    }
+
+    // Overflow menu (animates out).
+    let menu = motion::presence(
+        "tl-menu",
+        app.list_menu_open && !app.search_open,
+        motion::duration::SHORT4,
+        window,
+        cx,
+    );
+    if menu.should_render() {
+        let unread_chats = app.threads.iter().filter(|t| t.unread > 0).count();
+        let mut menu_items: Vec<(SharedString, bool, Message)> = vec![
+            ("Mark all read".into(), unread_chats > 0, Message::MarkAllRead),
+            (
+                "Join group by link".into(),
+                true,
+                Message::OpenContacts(ContactsTab::JoinLink),
+            ),
+        ];
+        if app.settings.saved_messages_enabled {
+            menu_items.push(("Saved messages".into(), true, Message::OpenSavedMessages));
+        }
+        menu_items.push(("History sync".into(), true, Message::OpenHistorySyncModal));
+        menu_items.push(("Settings".into(), true, Message::OpenSettings(true)));
+        pane = pane.child(dropdown_menu(
+            "tl-menu",
+            menu_items,
+            52.0,
+            &p,
+            menu.progress,
+            Message::ToggleListMenu,
+            cx,
+        ));
+    }
+
+    // Thread actions sheet; the last opened key is kept so it can slide out after the state clears.
+    let last_key: Entity<Option<String>> =
+        window.use_keyed_state("tl-sheet-key", cx, |_, _| None::<String>);
+    if let Some(k) = app.thread_menu_open.as_ref() {
+        if last_key.read(cx).as_ref() != Some(k) {
+            let k = k.clone();
+            last_key.update(cx, |s, _| *s = Some(k));
+        }
+    }
+    let sheet = motion::presence(
+        "tl-sheet",
+        app.thread_menu_open.is_some(),
+        motion::duration::MEDIUM2,
+        window,
+        cx,
+    );
+    if sheet.should_render() {
+        let key = app.thread_menu_open.clone().or_else(|| last_key.read(cx).clone());
+        if let Some(thread) = key.and_then(|k| app.threads.iter().find(|t| t.key() == k)) {
+            pane = pane.child(thread_actions_sheet(app, thread, &p, sheet.progress, cx));
+        }
+    }
+
+    pane.into_any_element()
+}
+
+// ============================================================================
+// Header
+// ============================================================================
+
+/// `MediumFlexibleTopAppBar` (expanded): a 64px action row, then the headline title.
+fn medium_top_bar(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> Div {
+    let own_name = app.status.own_name.as_deref().unwrap_or("Me");
+    let own_avatar = app.status.own_avatar.as_deref().and_then(|u| app.image(u));
+    let own_key = app.status.own_id.clone().unwrap_or_else(|| "me".to_string());
+    let motion = app.motion();
+
+    let avatar_btn = pressable("tl-own-avatar", p.on_surface_variant)
+        .radius(20.0)
+        .size(px(40.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .motion(motion)
+        .on_click_msg(Message::OpenSettings(true), cx)
+        .child(avatar(own_name, own_avatar, &own_key, false, 32.0, app.settings.hide_avatars, p));
+
+    // Contacts with a `BadgedBox` for waiting friend requests.
+    let pending = app.friend_requests.len();
+    let mut contacts = pressable("tl-contacts", p.on_surface_variant)
+        .radius(20.0)
+        .size(px(40.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .motion(motion)
+        .on_click_msg(Message::OpenContacts(ContactsTab::Friends), cx)
+        .child(svg_icon(ICON_PEOPLE, 24.0, p.on_surface_variant));
+    if pending > 0 {
+        let label = if pending > 99 { "99+".to_string() } else { pending.to_string() };
+        contacts = contacts.child(
+            div()
+                .absolute()
+                .top(px(3.0))
+                .right(px(2.0))
+                .h(px(16.0))
+                .min_w(px(16.0))
+                .px(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(p.error)
+                .child(ty::label_small(label).text_color(p.on_error)),
+        );
+    }
+
+    let more = pressable("tl-more", p.on_surface_variant)
+        .radius(20.0)
+        .size(px(40.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .selected(app.list_menu_open)
+        .motion(motion)
+        .on_click_msg(Message::ToggleListMenu, cx)
+        .child(svg_icon(ICON_MORE_VERT, 24.0, p.on_surface_variant));
+
+    let action_row = row()
+        .w_full()
+        .h(px(64.0))
+        .px(px(8.0))
+        .gap(px(4.0))
+        .child(avatar_btn)
+        .child(spacer())
+        .child(contacts)
+        .child(icon_button(
+            "tl-search",
+            ICON_SEARCH,
+            p.on_surface_variant,
+            p,
+            Message::ToggleGlobalSearch,
+            cx,
+        ))
+        .child(more);
+
+    let title = div()
+        .px(px(16.0))
+        .pb(px(12.0))
+        .child(ty::headline_medium("Zalỏ").text_color(p.on_surface));
+
+    col().w_full().child(action_row).child(title)
+}
+
+/// `SearchTopBar`: back arrow and a 44px pill field in `surfaceContainerHigh`.
+fn search_top_bar(
+    app: &ZaloApp,
+    p: &M3Palette,
+    window: &mut Window,
+    cx: &mut Context<ZaloApp>,
+) -> Div {
+    let input = app.text_input(
+        GLOBAL_SEARCH_INPUT_ID,
+        &app.search_query,
+        InputOptions::placeholder("Search"),
+        Message::GlobalSearchChanged,
+        None,
+        window,
+        cx,
+    );
+    let mut pill = row()
+        .flex_1()
+        .min_w(px(0.0))
+        .h(px(44.0))
+        .pl(px(16.0))
+        .pr(px(2.0))
+        .rounded_full()
+        .bg(p.surface_container_high)
+        .child(div().flex_1().min_w(px(0.0)).text_size(px(15.5)).child(bare_input(&input)));
+    if !app.search_query.is_empty() {
+        pill = pill.child(icon_button(
+            "tl-search-clear",
+            ICON_CLOSE,
+            p.on_surface_variant,
+            p,
+            Message::GlobalSearchChanged(String::new()),
+            cx,
+        ));
+    }
+    row()
+        .w_full()
+        .h(px(64.0))
+        .pl(px(4.0))
+        .pr(px(12.0))
+        .gap(px(4.0))
+        .child(icon_button(
+            "tl-search-back",
+            ICON_BACK,
+            p.on_surface,
+            p,
+            Message::ToggleGlobalSearch,
+            cx,
+        ))
+        .child(pill)
+}
+
+// ============================================================================
+// List items
+// ============================================================================
+
+fn render_item(
+    app: &ZaloApp,
+    env: &Env,
+    ix: usize,
+    _window: &mut Window,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
+    let p = &env.p;
+    let Some(item) = env.items.get(ix) else {
+        return div().into_any_element();
+    };
+    match item {
+        Item::Banner(kind) => match kind {
+            BannerKind::Disconnected => status_banner(
+                "Can't reach Zalo. Reconnecting…",
+                "Reconnect",
+                Message::RetryConnection,
+                p.error_container,
+                p.on_error_container,
+                p,
+                cx,
+            ),
+            BannerKind::Paused => status_banner(
+                "Listener paused. New messages won't arrive.",
+                "Resume",
+                Message::ResumeListener,
+                p.surface_container_high,
+                p.on_surface,
+                p,
+                cx,
+            ),
+        },
+        Item::Filters { unread_chats } => filters_row(app, env, *unread_chats, cx),
+        Item::Labels => labels_row(app, p, cx),
+        Item::Switch { kind, label, hint, expanded } => {
+            switch_row(env, *kind, label.clone(), hint, *expanded, cx)
+        }
+        Item::Header(title) => section_header(*title, p).into_any_element(),
+        Item::Thread(idx) => match app.threads.get(*idx) {
+            Some(t) => thread_row(app, env, t, ix, cx),
+            None => div().into_any_element(),
+        },
+        Item::Contact(idx) => match app.friends.get(*idx) {
+            Some(f) => contact_row(app, env, f.id.clone(), f.name.clone(), f.avatar.clone(), cx),
+            None => div().into_any_element(),
+        },
+        Item::Hit(idx) => match app.search_hits.get(*idx) {
+            Some(hit) => hit_row(app, env, hit, *idx, cx),
+            None => div().into_any_element(),
+        },
+        Item::Empty { title, subtitle, action } => empty_state(
+            ICON_CHAT,
+            *title,
+            *subtitle,
+            action.as_ref().map(|(l, m)| (SharedString::from(*l), m.clone())),
+            p,
+            cx,
+        )
+        .into_any_element(),
+        Item::NoResults(q) => div()
+            .p(px(24.0))
+            .child(ty::body_large(format!("No results for “{q}”")).text_color(p.on_surface_variant))
+            .into_any_element(),
+        Item::Footer => div().h(px(120.0)).w_full().into_any_element(),
+    }
+}
+
+/// `StatusBanner`: a tinted card with an icon, text and a text button.
+fn status_banner(
+    label: &'static str,
+    action: &'static str,
+    message: Message,
+    bg: crate::ui::theme::Color,
+    fg: crate::ui::theme::Color,
+    p: &M3Palette,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
+    div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(8.0))
+        .child(
+            row()
+                .w_full()
+                .gap(px(12.0))
+                .pl(px(16.0))
+                .pr(px(8.0))
+                .py(px(8.0))
+                .rounded(px(12.0))
+                .bg(bg)
+                .child(svg_icon(ICON_WIFI_OFF, 20.0, fg))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(ty::body_medium(label).text_color(fg)),
+                )
+                .child(button("tl-banner-action", action, ButtonKind::Text, p, message, cx)),
+        )
+        .into_any_element()
+}
+
+/// Connected `All / Unread · N / Groups` group.
+fn filters_row(app: &ZaloApp, env: &Env, unread_chats: usize, cx: &mut Context<ZaloApp>) -> AnyElement {
+    let unread_label = if unread_chats > 0 {
+        format!("Unread · {unread_chats}")
+    } else {
+        "Unread".to_string()
+    };
+    div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(8.0))
+        .child(connected_button_group(
+            "tl-filter",
+            vec![
+                (
+                    "All".into(),
+                    app.filter == ThreadFilter::All,
+                    Message::SetThreadFilter(ThreadFilter::All),
+                ),
+                (
+                    unread_label.into(),
+                    app.filter == ThreadFilter::Unread,
+                    Message::SetThreadFilter(ThreadFilter::Unread),
+                ),
+                (
+                    "Groups".into(),
+                    app.filter == ThreadFilter::Groups,
+                    Message::SetThreadFilter(ThreadFilter::Groups),
+                ),
+            ],
+            &env.p,
+            env.motion,
+            cx,
+        ))
+        .into_any_element()
+}
+
+/// Zalo label filter chips.
+fn labels_row(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> AnyElement {
+    let mut chips = hscroll_area("tl-labels").w_full().gap(px(8.0)).px(px(16.0)).pb(px(4.0));
+    chips = chips.child(filter_chip(
+        "tl-label-all",
+        "All",
+        app.active_label_id.is_none(),
+        p,
+        Message::SelectLabelFilter(None),
+        cx,
+    ));
+    for lbl in &app.labels {
+        let selected = app.active_label_id == Some(lbl.id);
+        let label = if lbl.emoji.trim().is_empty() {
+            lbl.text.clone()
+        } else {
+            format!("{} {}", lbl.emoji, lbl.text)
+        };
+        chips = chips.child(filter_chip(
+            SharedString::from(format!("tl-label-{}", lbl.id)),
+            label,
+            selected,
+            p,
+            Message::SelectLabelFilter(if selected { None } else { Some(lbl.id) }),
+            cx,
+        ));
+    }
+    chips.into_any_element()
 }
 
 /// `OfficialAccountsRow`: icon, a `bodyLarge` line and a `bodySmall` hint; switches the list.
-fn switch_row<'a>(
+fn switch_row(
+    env: &Env,
+    kind: SwitchKind,
     label: String,
-    hint: &'a str,
-    on_press: Message,
-    p: M3Palette,
-) -> Element<'a, Message> {
-    button(
-        row![
-            svg_icon(ICON_CAMPAIGN, 24.0, p.on_surface_variant),
-            column![
-                ty::body_large(label).color(p.on_surface),
-                ty::body_small(hint).color(p.on_surface_variant),
-            ]
-            .spacing(1),
-        ]
-        .spacing(16)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding([14, 20])
-    .on_press(on_press)
-    .style(chat_row_button_style(p, false))
-    .into()
-}
-
-/// M3 `FilterChip` for Zalo labels: 32px, 8px corners, outlined when off, `secondaryContainer` when on.
-fn filter_chip<'a>(
-    label: String,
-    selected: bool,
-    on_press: Message,
-    p: M3Palette,
-) -> Element<'a, Message> {
-    let fg = if selected {
-        p.on_secondary_container
-    } else {
-        p.on_surface_variant
+    hint: &'static str,
+    expanded: bool,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
+    let p = &env.p;
+    let (id, message) = match kind {
+        SwitchKind::Requests => ("tl-switch-requests", Message::ToggleRequestsSection),
+        SwitchKind::Hidden => ("tl-switch-hidden", Message::ToggleHiddenSection),
     };
-    button(
-        container(ty::label_large(label).color(fg).wrapping(Wrapping::None))
-            .height(Length::Fill)
-            .align_y(Alignment::Center),
-    )
-    .height(Length::Fixed(32.0))
-    .padding([0, 16])
-    .on_press(on_press)
-    .style(move |_theme, status| {
-        let base = if selected {
-            p.secondary_container
-        } else {
-            Color::TRANSPARENT
-        };
-        let bg = match status {
-            button::Status::Hovered => {
-                if selected {
-                    crate::ui::theme::lerp_color(base, fg, 0.08)
-                } else {
-                    with_alpha(p.on_surface_variant, 0.08)
-                }
-            }
-            _ => base,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: fg,
-            border: Border {
-                radius: 8.0.into(),
-                width: if selected { 0.0 } else { 1.0 },
-                color: p.outline_variant,
-            },
-            ..Default::default()
-        }
-    })
-    .into()
-}
-
-/// Pencil FAB (56px, `primaryContainer`, 20px corners), or a big SoftBurst in "4x faster" mode.
-fn fab<'a>(p: M3Palette) -> Element<'a, Message> {
-    if p.ultra_expressive {
-        let burst = stack![
-            svg_raw(soft_burst_svg(iced::Color::from_rgb8(0xFF, 0x9E, 0xA8)), 116.0, 116.0),
-            container(svg_icon(ICON_EDIT, 54.0, iced::Color::from_rgb8(0x1F, 0x11, 0x14)))
-                .width(Length::Fixed(116.0))
-                .height(Length::Fixed(116.0))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-        ]
-        .width(Length::Fixed(116.0))
-        .height(Length::Fixed(116.0));
-        return button(burst)
-            .padding(0)
-            .on_press(Message::OpenContacts(ContactsTab::Friends))
-            .style(move |_theme, _status| button::Style::default())
-            .into();
-    }
-    button(
-        container(svg_icon(ICON_EDIT, 24.0, p.on_primary_container))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
-    )
-    .width(Length::Fixed(56.0))
-    .height(Length::Fixed(56.0))
-    .padding(0)
-    .on_press(Message::OpenContacts(ContactsTab::Friends))
-    .style(fab_style(p))
-    .into()
+    let chevron = motion::spring_value(
+        svg_icon(ICON_CHEVRON_RIGHT, 24.0, p.on_surface_variant),
+        SharedString::from(format!("{id}-chevron")),
+        if expanded { 0.25 } else { 0.0 },
+        env.motion.fast_spatial(),
+        |s: Svg, v: f32| s.with_transformation(Transformation::rotate(Radians(v * std::f32::consts::TAU))),
+    );
+    pressable(id, p.on_surface)
+        .w_full()
+        .px(px(20.0))
+        .py(px(14.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(16.0))
+        .motion(env.motion)
+        .on_click_msg(message, cx)
+        .child(svg_icon(ICON_CAMPAIGN, 24.0, p.on_surface_variant))
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(1.0))
+                .child(ty::body_large(label).text_color(p.on_surface))
+                .child(ty::body_small(hint).text_color(p.on_surface_variant)),
+        )
+        .child(chevron)
+        .into_any_element()
 }
 
 fn display_name(app: &ZaloApp, thread: &ThreadSummary) -> String {
@@ -852,26 +928,20 @@ fn display_name(app: &ZaloApp, thread: &ThreadSummary) -> String {
 }
 
 /// One chat (`ConversationRow`). Right-click opens the actions sheet (long-press on Android).
-fn view_thread_row<'a>(
-    app: &'a ZaloApp,
-    thread: &'a ThreadSummary,
-    now: i64,
-    p: M3Palette,
-    name_budget: usize,
-    preview_budget: usize,
-) -> Element<'a, Message> {
+fn thread_row(
+    app: &ZaloApp,
+    env: &Env,
+    thread: &ThreadSummary,
+    ix: usize,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
+    let p = &env.p;
+    let now = env.now;
     let key = thread.key();
-    let selected = app
-        .active_thread
-        .as_ref()
-        .is_some_and(|a| a.key() == key);
+    let selected = app.active_thread.as_ref().is_some_and(|a| a.key() == key);
     let is_group = thread.kind == "group";
     let unread = thread.unread > 0;
-    let row_bg = if selected {
-        p.surface_container_highest
-    } else {
-        p.background
-    };
+    let row_bg = if selected { p.surface_container_highest } else { p.background };
 
     let typing = app
         .typing_by_thread
@@ -885,77 +955,86 @@ fn view_thread_row<'a>(
         .filter(|d| !d.is_empty());
 
     // Top line: name (+ muted bell) … delivery checks, time, VIP star, pin.
-    let mut name_row = row![ty::title_medium(truncate_chars(
-        &display_name(app, thread),
-        name_budget
-    ))
-    .font(if unread { BOLD } else { MEDIUM })
-    .color(p.on_surface)
-    .wrapping(Wrapping::None)]
-    .spacing(4)
-    .align_y(Alignment::Center);
+    let mut top_line = row().w_full().gap(px(4.0)).child(
+        ty::title_medium(display_name(app, thread))
+            .font_weight(if unread { BOLD } else { MEDIUM })
+            .text_color(p.on_surface)
+            .min_w(px(0.0))
+            .truncate(),
+    );
     if thread.is_muted() {
-        name_row = name_row.push(svg_icon(ICON_MUTE, 16.0, p.on_surface_variant));
+        top_line = top_line.child(svg_icon(ICON_MUTE, 16.0, p.on_surface_variant));
     }
-    let mut top_line = row![container(name_row).width(Length::Fill).clip(true)]
-        .spacing(4)
-        .align_y(Alignment::Center);
+    top_line = top_line.child(spacer().min_w(px(0.0)));
     if let Some(last) = &thread.last_message {
         if typing.is_none() {
             if let Some(deliv) = DeliveryState::for_message(last) {
                 let w = if deliv == DeliveryState::Sent { 12.0 } else { 18.0 };
-                top_line = top_line.push(svg_raw(
+                top_line = top_line.child(svg_raw(
                     delivery_icon_svg(deliv, p.on_surface_variant, row_bg),
                     w,
                     12.0,
                 ));
             }
         }
-        top_line = top_line.push(
+        top_line = top_line.child(
             ty::label_medium(format_thread_time(last.ts, now))
-                .font(if unread { SEMIBOLD } else { ty::ROBOTO })
-                .color(if unread {
-                    p.primary
-                } else {
-                    p.on_surface_variant
-                }),
+                .flex_none()
+                .font_weight(if unread { SEMIBOLD } else { crate::ui::typography::REGULAR })
+                .text_color(if unread { p.primary } else { p.on_surface_variant }),
         );
     }
     if app.settings.vip_chats.contains(&key) {
-        top_line = top_line.push(svg_icon(ICON_STAR, 14.0, p.tertiary));
+        top_line = top_line.child(svg_icon(ICON_STAR, 14.0, p.tertiary));
     }
     if thread.pinned {
-        top_line = top_line.push(svg_icon(
+        top_line = top_line.child(svg_icon(
             ICON_PIN_OUTLINED,
             14.0,
-            with_alpha(p.on_surface_variant, 0.7),
+            p.on_surface_variant.alpha(0.7),
         ));
     }
 
     // Bottom line: typing / draft / preview, then the @ and unread badges.
-    let preview: Element<'a, Message> = if app.settings.hide_previews {
+    let preview: AnyElement = if app.settings.hide_previews {
         ty::body_medium("Message hidden")
-            .color(p.on_surface_variant)
-            .wrapping(Wrapping::None)
-            .into()
+            .flex_1()
+            .min_w(px(0.0))
+            .truncate()
+            .text_color(p.on_surface_variant)
+            .into_any_element()
     } else if let Some((who, _)) = typing {
         let label = if is_group && !who.is_empty() {
             format!("{who} is typing…")
         } else {
             "typing…".to_string()
         };
-        ty::body_medium(truncate_chars(&label, preview_budget))
-            .color(p.primary)
-            .wrapping(Wrapping::None)
-            .into()
+        ty::body_medium(label)
+            .flex_1()
+            .min_w(px(0.0))
+            .truncate()
+            .text_color(p.primary)
+            .into_any_element()
     } else if let Some(d) = draft {
-        row![
-            ty::body_medium("Draft: ").font(SEMIBOLD).color(p.primary),
-            ty::body_medium(truncate_chars(&d, preview_budget.saturating_sub(7)))
-                .color(p.on_surface_variant)
-                .wrapping(Wrapping::None),
-        ]
-        .into()
+        row()
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .child(
+                ty::body_medium("Draft: ")
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .font_weight(SEMIBOLD)
+                    .text_color(p.primary),
+            )
+            .child(
+                ty::body_medium(d)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_color(p.on_surface_variant),
+            )
+            .into_any_element()
     } else if let Some(msg) = &thread.last_message {
         let body = if msg.recalled {
             "Message recalled".to_string()
@@ -972,10 +1051,7 @@ fn view_thread_row<'a>(
                 Some("poll") => "📊 Poll".to_string(),
                 _ => format!(
                     "📎 {}",
-                    att.title
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Attachment")
+                    att.title.as_deref().filter(|s| !s.is_empty()).unwrap_or("Attachment")
                 ),
             }
         } else {
@@ -991,103 +1067,325 @@ fn view_thread_row<'a>(
         } else {
             body
         };
-        let mut t = ty::body_medium(truncate_chars(&line, preview_budget))
-            .color(if unread {
-                p.on_surface
-            } else {
-                p.on_surface_variant
-            })
-            .wrapping(Wrapping::None);
+        let mut t = ty::body_medium(line)
+            .flex_1()
+            .min_w(px(0.0))
+            .truncate()
+            .text_color(if unread { p.on_surface } else { p.on_surface_variant });
         if msg.recalled {
-            t = t.font(ty::ITALIC);
+            t = t.italic();
         } else if unread {
-            t = t.font(SEMIBOLD);
+            t = t.font_weight(SEMIBOLD);
         }
-        t.into()
+        t.into_any_element()
     } else {
-        ty::body_medium("").into()
+        ty::body_medium("").flex_1().into_any_element()
     };
 
-    let mut bottom_line = row![container(preview).width(Length::Fill).clip(true)]
-        .align_y(Alignment::Center);
-    if thread
-        .last_message
-        .as_ref()
-        .is_some_and(|m| m.mentions_me && unread)
-    {
-        bottom_line = bottom_line
-            .push(container(horizontal_space()).width(Length::Fixed(8.0)))
-            .push(count_badge("@".to_string(), p.primary, p.on_primary));
+    let mut bottom_line = row().w_full().child(preview);
+    if thread.last_message.as_ref().is_some_and(|m| m.mentions_me && unread) {
+        bottom_line = bottom_line.child(
+            div().ml(px(8.0)).flex_none().child(count_badge("@", p.primary, p.on_primary)),
+        );
     }
     if unread {
-        let label = if thread.unread > 99 {
-            "99+".to_string()
+        let label = if thread.unread > 99 { "99+".to_string() } else { thread.unread.to_string() };
+        let (bg, fg) = if thread.is_muted() { (p.outline, p.surface) } else { (p.primary, p.on_primary) };
+        let badge = count_badge(label, bg, fg);
+        // The badge pops in on a spring when a count first appears or changes.
+        let badge_key = format!("b:{key}:{}", thread.unread);
+        let badge: AnyElement = if env.seen.fresh(&badge_key) {
+            badge
+                .with_spring(
+                    SharedString::from(format!("tl-badge-{key}-{}", thread.unread)),
+                    SpringAnimation::new(env.motion.fast_spatial()).to(1.0_f32).from(0.0_f32),
+                    |el, t: f32| {
+                        let s = t.clamp(0.0, 1.25);
+                        el.opacity(t.clamp(0.0, 1.0)).h(px(22.0 * s)).min_w(px(22.0 * s))
+                    },
+                )
+                .into_any_element()
         } else {
-            thread.unread.to_string()
+            badge.into_any_element()
         };
-        let (bg, fg) = if thread.is_muted() {
-            (p.outline, p.surface)
-        } else {
-            (p.primary, p.on_primary)
-        };
-        bottom_line = bottom_line
-            .push(container(horizontal_space()).width(Length::Fixed(6.0)))
-            .push(count_badge(label, bg, fg));
+        bottom_line = bottom_line.child(div().ml(px(6.0)).flex_none().child(badge));
     }
 
-    let avatar_bytes = app.image_cache.get(&thread.avatar).map(Vec::as_slice);
-    let content = row![
-        avatar_widget(
-            &thread.name,
-            avatar_bytes,
-            &key,
-            is_group,
-            52.0,
-            app.settings.hide_avatars,
-            &p,
-        ),
-        column![top_line, bottom_line]
-            .spacing(2)
-            .width(Length::Fill),
-    ]
-    .spacing(14)
-    .align_y(Alignment::Center);
+    let avatar_el = avatar(
+        &thread.name,
+        app.image(&thread.avatar),
+        &key,
+        is_group,
+        56.0,
+        app.settings.hide_avatars,
+        p,
+    );
 
-    let row_button = button(content)
-        .width(Length::Fill)
-        .padding(if selected { [8, 8] } else { [10, 16] })
-        .on_press(Message::SelectThread(thread.thread_ref()))
-        .style(chat_row_button_style(p, selected));
+    let button = pressable(SharedString::from(format!("tl-row-{key}")), p.on_surface)
+        .radius(16.0)
+        .w_full()
+        .px(px(8.0))
+        .py(px(8.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(14.0))
+        .motion(env.motion)
+        .on_click_msg(Message::SelectThread(thread.thread_ref()), cx)
+        .child(avatar_el)
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(top_line)
+                .child(bottom_line),
+        );
 
-    let framed: Element<'a, Message> = if selected {
-        container(row_button).padding([2, 8]).into()
-    } else {
-        row_button.into()
-    };
+    // The open chat is a 16px rounded surfaceContainerHighest card that fades in on a spring.
+    let highlight = div()
+        .absolute()
+        .inset_0()
+        .rounded(px(16.0))
+        .with_spring(
+            SharedString::from(format!("tl-hl-{key}")),
+            SpringAnimation::new(env.motion.effects()).to(selected),
+            {
+                let c = p.surface_container_highest;
+                move |el: Div, v: gpui_kit::AnimationPhase| el.bg(c.alpha(v.0.clamp(0.0, 1.0)))
+            },
+        );
 
-    mouse_area(framed)
-        .on_right_press(Message::ToggleThreadMenu(key))
-        .into()
+    let wrapper = div()
+        .w_full()
+        .px(px(8.0))
+        .py(px(1.0))
+        .on_mouse_down(
+            MouseButton::Right,
+            ZaloApp::on_event::<MouseDownEvent>(Message::ToggleThreadMenu(key.clone()), cx),
+        )
+        .child(div().relative().w_full().child(highlight).child(button));
+
+    rise_in(wrapper, env, ix, &format!("r:{key}"), &format!("tl-rise-{key}"))
 }
 
-/// `ThreadActionsSheet`: chat header, then Pin, Mute, Read/Unread, Move to main, Hide, and Delete.
-fn thread_actions_sheet<'a>(
-    app: &'a ZaloApp,
-    thread: &'a ThreadSummary,
-    p: M3Palette,
-) -> Element<'a, Message> {
+/// Rows rise in with a short stagger on first appearance (first ~10 rows only).
+fn rise_in(el: Div, env: &Env, ix: usize, seen_key: &str, id: &str) -> AnyElement {
+    if ix < 10 && env.seen.fresh(seen_key) {
+        el.with_spring(
+            SharedString::from(id.to_string()),
+            SpringAnimation::new(env.motion.spatial())
+                .to(1.0_f32)
+                .from(-0.10 * ix as f32),
+            |el, t: f32| {
+                let t = t.clamp(0.0, 1.0);
+                el.opacity(t).relative().top(px((1.0 - t) * 16.0))
+            },
+        )
+        .into_any_element()
+    } else {
+        el.into_any_element()
+    }
+}
+
+fn contact_row(
+    app: &ZaloApp,
+    env: &Env,
+    id: String,
+    name: String,
+    avatar_url: String,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
+    let p = &env.p;
+    pressable(SharedString::from(format!("tl-contact-{id}")), p.on_surface)
+        .w_full()
+        .px(px(16.0))
+        .py(px(8.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(16.0))
+        .motion(env.motion)
+        .on_click_msg(Message::OpenUserThread { user_id: id.clone(), name: name.clone() }, cx)
+        .child(avatar(
+            &name,
+            app.image(&avatar_url),
+            &format!("user:{id}"),
+            false,
+            40.0,
+            app.settings.hide_avatars,
+            p,
+        ))
+        .child(
+            ty::body_large(name)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_color(p.on_surface),
+        )
+        .into_any_element()
+}
+
+fn hit_row(
+    app: &ZaloApp,
+    env: &Env,
+    hit: &crate::models::MessageSearchHit,
+    idx: usize,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
+    let p = &env.p;
+    let tref = crate::models::ThreadRef::new(hit.thread_kind.clone(), hit.thread_id.clone());
+    let thread = app.threads.iter().find(|t| t.key() == tref.key());
+    let title = if !hit.thread_name.is_empty() {
+        hit.thread_name.clone()
+    } else if let Some(t) = thread {
+        t.name.clone()
+    } else {
+        hit.thread_id.clone()
+    };
+    let avatar_img = thread.and_then(|t| app.image(&t.avatar));
+    let snippet: AnyElement = if app.settings.hide_previews {
+        ty::body_medium("Message hidden")
+            .truncate()
+            .text_color(p.on_surface_variant)
+            .into_any_element()
+    } else {
+        let text = hit.message.text.replace('\n', " ");
+        let (shown, ranges) = highlight_snippet(&text, &env.q_folded);
+        let style = HighlightStyle {
+            color: Some(p.primary.to_hsla()),
+            font_weight: Some(BOLD),
+            ..Default::default()
+        };
+        div()
+            .font_family(ty::ROBOTO)
+            .text_size(px(14.0))
+            .font_weight(ty::REGULAR)
+            .line_height(px(20.0))
+            .truncate()
+            .text_color(p.on_surface_variant)
+            .child(StyledText::new(shown).with_highlights(ranges.into_iter().map(|r| (r, style))))
+            .into_any_element()
+    };
+    pressable(SharedString::from(format!("tl-hit-{idx}")), p.on_surface)
+        .w_full()
+        .px(px(16.0))
+        .py(px(10.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(14.0))
+        .motion(env.motion)
+        .on_click_msg(Message::SelectThread(tref.clone()), cx)
+        .child(avatar(
+            &title,
+            avatar_img,
+            &tref.key(),
+            hit.thread_kind == "group",
+            52.0,
+            app.settings.hide_avatars,
+            p,
+        ))
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(px(8.0))
+                        .child(
+                            ty::title_medium(title)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .font_weight(MEDIUM)
+                                .text_color(p.on_surface),
+                        )
+                        .child(
+                            ty::label_medium(format_thread_time(hit.message.ts, env.now))
+                                .flex_none()
+                                .text_color(p.on_surface_variant),
+                        ),
+                )
+                .child(div().w_full().min_w(px(0.0)).overflow_hidden().child(snippet)),
+        )
+        .into_any_element()
+}
+
+/// Finds `q_folded` in `text` ignoring case and diacritics (as `fold_for_search` does) and returns
+/// the text to show (starting a little before the first match, with an ellipsis) plus the byte ranges
+/// of every match in it.
+fn highlight_snippet(text: &str, q_folded: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    if q_folded.is_empty() {
+        return (text.to_string(), Vec::new());
+    }
+    // folded[i] belongs to original char orig[i].
+    let chars: Vec<char> = text.chars().collect();
+    let mut folded: Vec<char> = Vec::with_capacity(chars.len());
+    let mut orig: Vec<usize> = Vec::with_capacity(chars.len());
+    for (i, c) in chars.iter().enumerate() {
+        let mut buf = [0u8; 4];
+        for fc in fold_for_search(c.encode_utf8(&mut buf)).chars() {
+            folded.push(fc);
+            orig.push(i);
+        }
+    }
+    let q: Vec<char> = q_folded.chars().collect();
+    let mut char_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i + q.len() <= folded.len() {
+        if folded[i..i + q.len()] == q[..] {
+            let start = orig[i];
+            let end = orig[i + q.len() - 1] + 1;
+            char_ranges.push((start, end));
+            i += q.len();
+        } else {
+            i += 1;
+        }
+    }
+    let first = char_ranges.first().map(|r| r.0).unwrap_or(0);
+    let skip = first.saturating_sub(18);
+    let prefix = if skip > 0 { "…" } else { "" };
+    let mut shown = String::from(prefix);
+    let mut byte_of_char: Vec<usize> = Vec::with_capacity(chars.len() + 1);
+    for (ci, c) in chars.iter().enumerate() {
+        if ci >= skip {
+            byte_of_char.push(shown.len());
+            shown.push(*c);
+        } else {
+            byte_of_char.push(0);
+        }
+    }
+    byte_of_char.push(shown.len());
+    let ranges = char_ranges
+        .into_iter()
+        .filter(|(s, _)| *s >= skip)
+        .map(|(s, e)| byte_of_char[s]..byte_of_char[e])
+        .collect();
+    (shown, ranges)
+}
+
+// ============================================================================
+// Thread actions sheet
+// ============================================================================
+
+/// `ThreadActionsSheet`: chat header, then Pin, Mute, VIP, Read/Unread, Move to main, Hide, and Delete.
+fn thread_actions_sheet(
+    app: &ZaloApp,
+    thread: &ThreadSummary,
+    p: &M3Palette,
+    progress: f32,
+    cx: &mut Context<ZaloApp>,
+) -> AnyElement {
     let key = thread.key();
     let tref = thread.thread_ref();
     let is_group = thread.kind == "group";
     let hidden = app.settings.hidden_chats.contains(&key);
-    let friend_ids: std::collections::HashSet<&str> =
-        app.friends.iter().map(|f| f.id.as_str()).collect();
-    let is_request = app.settings.message_requests_enabled
-        && thread.kind == "user"
-        && !thread.is_official_account
-        && !friend_ids.is_empty()
-        && !friend_ids.contains(thread.id.as_str())
-        && !app.settings.moved_to_main.contains(&key);
+    let friend_ids: HashSet<&str> = app.friends.iter().map(|f| f.id.as_str()).collect();
+    let is_request = is_request_thread(app, thread, &friend_ids);
+    let vip = app.settings.vip_chats.contains(&key);
 
     let mut subtitle_parts = Vec::new();
     if is_group {
@@ -1099,133 +1397,136 @@ fn thread_actions_sheet<'a>(
     if thread.is_muted() {
         subtitle_parts.push("Muted");
     }
-    let mut title_col = column![ty::one_line(ty::title_medium(display_name(app, thread)).color(p.on_surface))];
+    let mut title_col = col()
+        .flex_1()
+        .min_w(px(0.0))
+        .child(ty::title_medium(display_name(app, thread)).truncate().text_color(p.on_surface));
     if !subtitle_parts.is_empty() {
-        title_col = title_col.push(ty::body_small(subtitle_parts.join(" · ")).color(p.on_surface_variant));
+        title_col = title_col.child(
+            ty::body_small(subtitle_parts.join(" · ")).text_color(p.on_surface_variant),
+        );
     }
-    let avatar_bytes = app.image_cache.get(&thread.avatar).map(Vec::as_slice);
-    let header = container(
-        row![
-            avatar_widget(
-                &thread.name,
-                avatar_bytes,
-                &key,
-                is_group,
-                44.0,
-                app.settings.hide_avatars,
-                &p,
-            ),
-            container(title_col).width(Length::Fill).clip(true),
-        ]
-        .spacing(14)
-        .align_y(Alignment::Center),
-    )
-    .padding([8, 20]);
+    let header = row()
+        .w_full()
+        .px(px(20.0))
+        .py(px(8.0))
+        .gap(px(14.0))
+        .child(avatar(
+            &thread.name,
+            app.image(&thread.avatar),
+            &key,
+            is_group,
+            44.0,
+            app.settings.hide_avatars,
+            p,
+        ))
+        .child(title_col);
 
-    let divider = move || -> Element<'a, Message> {
-        container(
-            container(horizontal_space())
-                .width(Length::Fill)
-                .height(Length::Fixed(1.0))
-                .style(move |_| card_style(with_alpha(p.outline_variant, 0.6), 0.0)),
-        )
-        .padding([8, 20])
-        .into()
-    };
+    let rule = || div().px(px(20.0)).py(px(8.0)).child(divider(p).bg(p.outline_variant.alpha(0.6)));
 
-    let mut col = column![header, divider()].width(Length::Fill);
-    col = col.push(sheet_action_row(
+    let mut c = col().w_full().child(header).child(rule());
+    c = c.child(sheet_action_row(
+        "sheet-pin",
         if thread.pinned { ICON_PIN } else { ICON_PIN_OUTLINED },
         if thread.pinned { "Unpin" } else { "Pin" },
         false,
-        Message::TogglePinThread {
-            tref: tref.clone(),
-            pinned: !thread.pinned,
-        },
         p,
+        Message::TogglePinThread { tref: tref.clone(), pinned: !thread.pinned },
+        cx,
     ));
-    col = col.push(if thread.is_muted() {
+    c = c.child(if thread.is_muted() {
         sheet_action_row(
+            "sheet-mute",
             ICON_UNMUTE,
             "Unmute",
             false,
-            Message::MuteThread {
-                tref: tref.clone(),
-                duration: "off".to_string(),
-            },
             p,
+            Message::MuteThread { tref: tref.clone(), duration: "off".to_string() },
+            cx,
         )
     } else {
         sheet_action_row(
+            "sheet-mute",
             ICON_MUTE,
             "Mute…",
             false,
-            Message::OpenMuteModal(tref.clone()),
             p,
+            Message::OpenMuteModal(tref.clone()),
+            cx,
         )
     });
-    col = col.push(if thread.unread > 0 {
+    c = c.child(sheet_action_row(
+        "sheet-vip",
+        ICON_STAR,
+        if vip { "Remove from VIP" } else { "Add to VIP" },
+        false,
+        p,
+        Message::ToggleVipChat(key.clone()),
+        cx,
+    ));
+    c = c.child(if thread.unread > 0 {
         sheet_action_row(
+            "sheet-read",
             ICON_DRAFTS,
             "Mark as read",
             false,
-            Message::MarkThreadRead(tref.clone()),
             p,
+            Message::MarkThreadRead(tref.clone()),
+            cx,
         )
     } else {
         sheet_action_row(
+            "sheet-read",
             ICON_MARK_UNREAD,
             "Mark as unread",
             false,
-            Message::MarkThreadUnread(tref.clone()),
             p,
+            Message::MarkThreadUnread(tref.clone()),
+            cx,
         )
     });
     if is_request {
-        col = col.push(sheet_action_row(
+        c = c.child(sheet_action_row(
+            "sheet-move",
             ICON_MARK_UNREAD,
             "Move to main list",
             false,
-            Message::MoveRequestToMain(key.clone()),
             p,
+            Message::MoveRequestToMain(key.clone()),
+            cx,
         ));
     }
-    col = col.push(if hidden {
+    c = c.child(if hidden {
         sheet_action_row(
+            "sheet-hide",
             ICON_VISIBILITY,
             "Unhide",
             false,
-            Message::ToggleHideThread(key.clone()),
             p,
+            Message::ToggleHideThread(key.clone()),
+            cx,
         )
     } else {
         sheet_action_row(
+            "sheet-hide",
             ICON_EYE_OFF,
             "Hide chat",
             false,
-            Message::ToggleHideThread(key.clone()),
             p,
+            Message::ToggleHideThread(key.clone()),
+            cx,
         )
     });
-    col = col.push(divider());
-    col = col.push(sheet_action_row(
+    c = c.child(rule());
+    c = c.child(sheet_action_row(
+        "sheet-delete",
         ICON_DELETE,
         "Delete",
         true,
-        Message::OpenDeleteModal(tref),
         p,
+        Message::OpenDeleteModal(tref),
+        cx,
     ));
 
-    bottom_sheet(col.into(), Message::ToggleThreadMenu(key), p)
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
+    bottom_sheet(c, p, progress, Message::ToggleThreadMenu(key), cx)
 }

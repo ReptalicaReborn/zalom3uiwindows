@@ -11,40 +11,8 @@ fn main() {
         res.set("CompanyName", "ReptalicaReborn");
         res.set("OriginalFilename", "zalom3ui-windows.exe");
         res.set("LegalCopyright", "Copyright © ReptalicaReborn");
-        res.set_manifest(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity
-    version="0.1.0.0"
-    processorArchitecture="*"
-    name="ReptalicaReborn.Zalom3UI.Windows"
-    type="win32"
-  />
-  <description>Zalo for Windows - Material 3 Expressive Desktop Client</description>
-  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
-    <security>
-      <requestedPrivileges>
-        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
-      </requestedPrivileges>
-    </security>
-  </trustInfo>
-  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
-    <application>
-      <!-- Windows 10 and Windows 11 -->
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
-      <!-- Windows 8.1 -->
-      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}" />
-    </application>
-  </compatibility>
-  <application xmlns="urn:schemas-microsoft-com:asm.v3">
-    <windowsSettings>
-      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
-      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
-    </windowsSettings>
-  </application>
-</assembly>
-"#,
-        );
+        // GPUI embeds the application manifest itself (asInvoker, PerMonitorV2 DPI awareness,
+        // Common Controls v6), so only the icon and version info are added here.
         if let Err(e) = res.compile() {
             println!("cargo:warning=Failed to embed Windows resource/manifest: {e}");
         }
