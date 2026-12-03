@@ -24,8 +24,8 @@ use iced::{Alignment, Element, Length, Padding};
 use crate::models::{ChatAccent, ThemeMode};
 use crate::ui::icons::{
     svg_icon, svg_raw, ICON_BACK, ICON_CHAT, ICON_CHEVRON_RIGHT, ICON_CLOUD, ICON_CODE,
-    ICON_COMPUTER, ICON_COPY, ICON_EXTRAS, ICON_LOCK, ICON_PALETTE, ICON_PEOPLE, ICON_QR_CODE,
-    ICON_SHIELD, ICON_SYNC, ICON_UNMUTE,
+    ICON_COMPUTER, ICON_COPY, ICON_DELETE, ICON_EXTRAS, ICON_LOCK, ICON_PALETTE, ICON_PEOPLE,
+    ICON_QR_CODE, ICON_SHIELD, ICON_SYNC, ICON_UNMUTE,
 };
 use crate::ui::theme::{
     accent_swatch_color, bordered_card_style, card_style, danger_pill_button_style, hex,
@@ -38,7 +38,7 @@ use crate::ui::widgets::{
     avatar_widget, connected_button_group, expressive_settings_group, four_x_badge, pill_chip,
 };
 use crate::ui::{Message, SettingsPage, ZaloApp};
-use crate::utils::format_clock;
+use crate::utils::{format_bytes, format_clock};
 
 fn page_title(page: SettingsPage) -> &'static str {
     match page {
@@ -210,9 +210,9 @@ fn view_top_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Message> {
             ICON_CHAT,
             "Chats",
             if app.settings.hide_official_accounts {
-                "Official accounts hidden"
+                "Official accounts hidden · Storage & cache"
             } else {
-                "Official accounts shown"
+                "Official accounts shown · Storage & cache"
             }
             .to_string(),
             SettingsPage::Chats,
@@ -718,6 +718,39 @@ fn view_notifications_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Me
 // ============================================================================
 // 4. Chats
 // ============================================================================
+fn storage_stat_row<'a>(
+    title: &'a str,
+    subtitle: String,
+    value: String,
+    emphasize: bool,
+    p: M3Palette,
+) -> Element<'a, Message> {
+    let val_text = if emphasize {
+        ty::title_small(value).font(ty::SEMIBOLD).color(p.primary)
+    } else {
+        ty::body_medium(value)
+            .font(ty::MEDIUM)
+            .color(p.on_surface_variant)
+    };
+    container(
+        row![
+            column![
+                ty::body_large(title).color(p.on_surface),
+                ty::body_medium(subtitle).color(p.on_surface_variant),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            val_text,
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding([12, 16])
+    .into()
+}
+
 fn view_chats_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Message> {
     let items = vec![toggle_row(
         "Hide official accounts",
@@ -727,8 +760,80 @@ fn view_chats_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Message> {
         p,
     )];
 
+    let storage = &app.storage_breakdown;
+    let media_files_sub = if storage.media_cache_files == 1 {
+        "1 file cached on disk".to_string()
+    } else {
+        format!("{} files cached on disk", storage.media_cache_files)
+    };
+    let total_bytes = storage.total_bytes();
+    let clear_action_row = container(
+        row![
+            column![
+                ty::body_large("Clear media cache").color(p.on_surface),
+                ty::body_medium(
+                    "Remove cached photos, stickers, and decoded thumbnails from disk and memory"
+                )
+                .color(p.on_surface_variant),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            button(
+                row![
+                    svg_icon(ICON_DELETE, 16.0, p.on_secondary_container),
+                    ty::label_large("Clear media cache").color(p.on_secondary_container),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 14])
+            .on_press(Message::ClearMediaCache)
+            .style(tonal_button_style(p, false)),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding([12, 16])
+    .into();
+
+    let storage_items = vec![
+        storage_stat_row(
+            "Cached messages",
+            "Local conversation history & store".to_string(),
+            format_bytes(storage.messages_bytes as i64),
+            false,
+            p,
+        ),
+        storage_stat_row(
+            "Media cache",
+            media_files_sub,
+            format_bytes(storage.media_cache_bytes as i64),
+            false,
+            p,
+        ),
+        storage_stat_row(
+            "Logs & diagnostics",
+            "Startup, socket, and call trace logs".to_string(),
+            format_bytes(storage.logs_bytes as i64),
+            false,
+            p,
+        ),
+        storage_stat_row(
+            "Total app data",
+            "All locally stored Zalỏ files".to_string(),
+            format_bytes(total_bytes as i64),
+            true,
+            p,
+        ),
+        clear_action_row,
+    ];
+
     column![
         expressive_settings_group(items, p),
+        settings_header("Storage & cache", &p),
+        expressive_settings_group(storage_items, p),
     ]
     .spacing(8)
     .into()

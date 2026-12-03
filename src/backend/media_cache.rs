@@ -194,6 +194,23 @@ impl MediaCache {
         }
     }
 
+    /// Returns `(total_bytes, file_count)` currently stored in `self.cache_dir` on disk.
+    pub fn disk_stats(&self) -> (u64, usize) {
+        dir_disk_stats(&self.cache_dir)
+    }
+
+    /// Clears both the in-memory RAM cache and all files inside `self.cache_dir`,
+    /// returning the total number of disk bytes freed.
+    pub fn clear_all(&self) -> Result<u64, String> {
+        if let Ok(mut mem) = self.memory.lock() {
+            mem.clear();
+        }
+        if !self.cache_dir.exists() {
+            return Ok(0);
+        }
+        clear_dir_contents(&self.cache_dir)
+    }
+
     /// Clears both the in-memory and on-disk media cache.
     pub fn clear(&self) -> Result<(), String> {
         if let Ok(mut mem) = self.memory.lock() {
@@ -205,6 +222,54 @@ impl MediaCache {
         }
         Ok(())
     }
+}
+
+fn dir_disk_stats(dir: &std::path::Path) -> (u64, usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut total_bytes = 0u64;
+    let mut file_count = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            let (b, c) = dir_disk_stats(&entry.path());
+            total_bytes = total_bytes.saturating_add(b);
+            file_count = file_count.saturating_add(c);
+        } else if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                total_bytes = total_bytes.saturating_add(meta.len());
+                file_count = file_count.saturating_add(1);
+            }
+        }
+    }
+    (total_bytes, file_count)
+}
+
+fn clear_dir_contents(dir: &std::path::Path) -> Result<u64, String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read media cache directory {}: {e}", dir.display()))?;
+    let mut freed = 0u64;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed to inspect media cache entry: {e}"))?;
+        let path = entry.path();
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("Failed to stat {}: {e}", path.display()))?;
+        if ft.is_dir() {
+            freed = freed.saturating_add(clear_dir_contents(&path)?);
+            fs::remove_dir(&path)
+                .map_err(|e| format!("Failed to remove directory {}: {e}", path.display()))?;
+        } else {
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            fs::remove_file(&path)
+                .map_err(|e| format!("Failed to remove {}: {e}", path.display()))?;
+            freed = freed.saturating_add(len);
+        }
+    }
+    Ok(freed)
 }
 
 #[cfg(test)]
@@ -255,6 +320,35 @@ mod tests {
         assert_eq!(got2, expected);
 
         cache.clear().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disk_stats_and_clear_all_report_accurate_bytes_and_free_files() {
+        let dir = temp_dir("zalo-media-cache-stats");
+        let cache = MediaCache::new(dir.clone());
+
+        assert_eq!(cache.disk_stats(), (0, 0));
+
+        let url1 = "https://invalid.example.invalid/a.png";
+        let key1 = cache_key_for_url(validate_media_url(url1).unwrap().as_str());
+        let payload1 = vec![0xAAu8; 150];
+        let payload2 = vec![0xBBu8; 275];
+        atomic_write_bytes(&dir.join(format!("{key1}.bin")), &payload1).unwrap();
+        atomic_write_bytes(&dir.join("second.bin"), &payload2).unwrap();
+
+        // Populate RAM cache for url1 as well.
+        assert_eq!(cache.fetch_bytes(url1).await.unwrap(), payload1);
+
+        assert_eq!(cache.disk_stats(), (425, 2));
+
+        let freed = cache.clear_all().unwrap();
+        assert_eq!(freed, 425);
+        assert_eq!(cache.disk_stats(), (0, 0));
+
+        // RAM cache was also cleared, so memory should be empty.
+        assert!(cache.memory.lock().unwrap().entries.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

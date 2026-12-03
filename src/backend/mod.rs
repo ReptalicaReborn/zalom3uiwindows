@@ -64,6 +64,22 @@ pub enum BackendEvent {
     Toast(String),
 }
 
+/// On-disk storage usage grouped into Messages, Media Cache, Logs, and Other.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StorageBreakdown {
+    pub messages_bytes: u64,
+    pub media_cache_bytes: u64,
+    pub media_cache_files: usize,
+    pub logs_bytes: u64,
+    pub other_bytes: u64,
+}
+
+impl StorageBreakdown {
+    pub fn total_bytes(&self) -> u64 {
+        self.messages_bytes + self.media_cache_bytes + self.logs_bytes + self.other_bytes
+    }
+}
+
 /// Primary backend facade shared across the native desktop UI.
 #[derive(Clone)]
 pub struct DesktopBackend {
@@ -366,17 +382,20 @@ impl DesktopBackend {
         content_type: &str,
         file_path: &Path,
     ) -> Result<Value, String> {
+        let effective_path =
+            maybe_append_image_dimensions(path_and_query, content_type, file_path);
+
         let (status, bytes) = if server.on_device {
             if self.core.current().is_none() {
                 self.core.start()?;
             }
             let res = self
                 .core
-                .request_file("POST", path_and_query, Some(content_type), file_path)
+                .request_file("POST", &effective_path, Some(content_type), file_path)
                 .await?;
             (res.status, res.body.to_vec())
         } else {
-            let url = Self::remote_url(server, path_and_query)?;
+            let url = Self::remote_url(server, &effective_path)?;
             let data = tokio::fs::read(file_path)
                 .await
                 .map_err(|e| format!("Failed to read {}: {e}", file_path.display()))?;
@@ -409,6 +428,70 @@ impl DesktopBackend {
         }
         serde_json::from_slice(&bytes)
             .map_err(|e| format!("Failed to parse upload JSON response: {e}"))
+    }
+
+    /// Computes an on-disk storage breakdown across the app root directory:
+    /// - `zalo/messages/` -> `messages_bytes`
+    /// - `media_cache/` (via `self.media_cache.disk_stats()`) -> `media_cache_bytes` & `media_cache_files`
+    /// - `*.log` / `*.jsonl` -> `logs_bytes`
+    /// - remaining files -> `other_bytes`
+    pub fn storage_breakdown(&self) -> StorageBreakdown {
+        let root_dir = self.core.root_dir();
+        let messages_dir = root_dir.join("zalo").join("messages");
+        let media_cache_dir = self.media_cache.cache_dir();
+        let (media_cache_bytes, media_cache_files) = self.media_cache.disk_stats();
+
+        let mut breakdown = StorageBreakdown {
+            media_cache_bytes,
+            media_cache_files,
+            ..StorageBreakdown::default()
+        };
+
+        fn walk(
+            dir: &Path,
+            messages_dir: &Path,
+            media_cache_dir: &Path,
+            out: &mut StorageBreakdown,
+        ) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path == media_cache_dir {
+                    continue;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    walk(&path, messages_dir, media_cache_dir, out);
+                } else if ft.is_file() {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    if path.starts_with(messages_dir) {
+                        out.messages_bytes = out.messages_bytes.saturating_add(size);
+                    } else if path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("log") || ext.eq_ignore_ascii_case("jsonl")
+                        })
+                    {
+                        out.logs_bytes = out.logs_bytes.saturating_add(size);
+                    } else {
+                        out.other_bytes = out.other_bytes.saturating_add(size);
+                    }
+                }
+            }
+        }
+
+        walk(root_dir, &messages_dir, media_cache_dir, &mut breakdown);
+        breakdown
+    }
+
+    /// Clears the in-memory and on-disk media cache, returning total disk bytes freed.
+    pub fn clear_media_cache(&self) -> Result<u64, String> {
+        self.media_cache.clear_all()
     }
 
     /// Updates local active-thread presence and notifies the backend (`PUT /api/presence`).
@@ -503,6 +586,28 @@ impl DesktopBackend {
     }
 }
 
+fn maybe_append_image_dimensions(
+    path_and_query: &str,
+    content_type: &str,
+    file_path: &Path,
+) -> String {
+    let is_image = content_type
+        .trim()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"));
+    if is_image
+        && path_and_query.contains("/attachments")
+        && !path_and_query.contains("width=")
+        && !path_and_query.contains("height=")
+    {
+        if let Some((w, h)) = crate::utils::read_image_dimensions_from_file(file_path) {
+            let sep = if path_and_query.contains('?') { '&' } else { '?' };
+            return format!("{path_and_query}{sep}width={w}&height={h}");
+        }
+    }
+    path_and_query.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,6 +656,133 @@ mod tests {
         );
 
         backend.core.stop().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maybe_append_image_dimensions_appends_only_when_appropriate() {
+        let dir = temp_dir("zalo-upload-dims");
+        let png_path = dir.join("sample.png");
+        let mut png = Vec::new();
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        std::fs::write(&png_path, &png).unwrap();
+
+        // With existing query string
+        assert_eq!(
+            maybe_append_image_dimensions(
+                "/api/threads/user/123/attachments?name=sample.png",
+                "image/png",
+                &png_path
+            ),
+            "/api/threads/user/123/attachments?name=sample.png&width=640&height=480"
+        );
+        // Without query string
+        assert_eq!(
+            maybe_append_image_dimensions(
+                "/api/threads/user/123/attachments",
+                "image/png",
+                &png_path
+            ),
+            "/api/threads/user/123/attachments?width=640&height=480"
+        );
+        // Already has width/height -> unchanged
+        assert_eq!(
+            maybe_append_image_dimensions(
+                "/api/threads/user/123/attachments?width=10&height=20",
+                "image/png",
+                &png_path
+            ),
+            "/api/threads/user/123/attachments?width=10&height=20"
+        );
+        // Non-image content-type -> unchanged
+        assert_eq!(
+            maybe_append_image_dimensions(
+                "/api/threads/user/123/attachments?name=sample.png",
+                "application/octet-stream",
+                &png_path
+            ),
+            "/api/threads/user/123/attachments?name=sample.png"
+        );
+        // Non-attachments endpoint -> unchanged
+        assert_eq!(
+            maybe_append_image_dimensions("/api/profile/avatar", "image/png", &png_path),
+            "/api/profile/avatar"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn storage_breakdown_and_clear_media_cache_classify_and_free_correctly() {
+        let dir = temp_dir("zalo-storage-breakdown");
+        let backend = DesktopBackend::with_root_dir(dir.clone());
+        backend.core.stop().unwrap();
+
+        // Reset directory contents so only our fixture files exist.
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+
+        // Messages tier: zalo/messages/
+        let threads_dir = dir.join("zalo").join("messages").join("threads");
+        std::fs::create_dir_all(&threads_dir).unwrap();
+        std::fs::write(dir.join("zalo").join("messages").join("meta.json"), vec![1u8; 100])
+            .unwrap();
+        std::fs::write(threads_dir.join("abcd.json"), vec![2u8; 250]).unwrap();
+
+        // Media cache tier: media_cache/
+        let cache_dir = dir.join("media_cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join("img1.bin"), vec![3u8; 400]).unwrap();
+        std::fs::write(cache_dir.join("img2.bin"), vec![4u8; 600]).unwrap();
+
+        // Logs tier: *.log / *.jsonl
+        std::fs::write(dir.join("desktop.log"), vec![5u8; 80]).unwrap();
+        std::fs::write(dir.join("zalo").join("events.jsonl"), vec![6u8; 120]).unwrap();
+
+        // Other tier: remaining files
+        std::fs::write(dir.join("settings.json"), vec![7u8; 55]).unwrap();
+
+        let breakdown = backend.storage_breakdown();
+        assert_eq!(
+            breakdown,
+            StorageBreakdown {
+                messages_bytes: 350,
+                media_cache_bytes: 1000,
+                media_cache_files: 2,
+                logs_bytes: 200,
+                other_bytes: 55,
+            }
+        );
+        assert_eq!(breakdown.total_bytes(), 1605);
+
+        // Clear media cache -> frees 1000 bytes, leaves messages/logs/other intact.
+        let freed = backend.clear_media_cache().unwrap();
+        assert_eq!(freed, 1000);
+
+        let after = backend.storage_breakdown();
+        assert_eq!(
+            after,
+            StorageBreakdown {
+                messages_bytes: 350,
+                media_cache_bytes: 0,
+                media_cache_files: 0,
+                logs_bytes: 200,
+                other_bytes: 55,
+            }
+        );
+        assert_eq!(after.total_bytes(), 605);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

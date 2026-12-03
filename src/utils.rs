@@ -343,6 +343,166 @@ impl JitterBuffer {
     }
 }
 
+/// Maximum number of header bytes read from disk when sniffing image dimensions.
+const MAX_IMAGE_HEADER_BYTES: u64 = 64 * 1024;
+
+/// Reads `(width, height)` from image header bytes without decoding pixels.
+///
+/// Supports PNG (`IHDR`), GIF (`GIF87a`/`GIF89a`), JPEG (`SOF0..SOF15`, skipping
+/// `APPn`/`EXIF`/`COM` segments cleanly), and WebP (`VP8 `, `VP8L`, `VP8X`).
+pub fn read_image_dimensions_from_bytes(data: &[u8]) -> Option<(u32, u32)> {
+    // 1. PNG: 8-byte signature + 4-byte chunk length + "IHDR" + 4-byte width BE + 4-byte height BE.
+    if data.len() >= 24
+        && data[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+        && &data[12..16] == b"IHDR"
+    {
+        let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+        let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+
+    // 2. GIF: "GIF87a" or "GIF89a" + 2-byte width LE + 2-byte height LE.
+    if data.len() >= 10 && (&data[0..6] == b"GIF87a" || &data[0..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([data[6], data[7]]) as u32;
+        let h = u16::from_le_bytes([data[8], data[9]]) as u32;
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+
+    // 3. JPEG: SOI (0xFF 0xD8), then scan 0xFF markers until SOF0..SOF15.
+    if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
+        let mut i = 2usize;
+        while i < data.len() {
+            if data[i] != 0xFF {
+                return None;
+            }
+            while i < data.len() && data[i] == 0xFF {
+                i += 1;
+            }
+            if i >= data.len() {
+                return None;
+            }
+            let marker = data[i];
+            i += 1;
+
+            // Standalone markers with no length field.
+            match marker {
+                0x00 | 0x01 | 0xD0..=0xD8 => continue,
+                0xD9 | 0xDA => return None, // EOI or Start-Of-Scan before any SOF
+                _ => {}
+            }
+
+            if i + 2 > data.len() {
+                return None;
+            }
+            let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+            if seg_len < 2 {
+                return None;
+            }
+
+            // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15 (excluding DHT 0xC4, JPG 0xC8, DAC 0xCC).
+            let is_sof = matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            );
+            if is_sof {
+                if seg_len < 7 || i + 7 > data.len() {
+                    return None;
+                }
+                let h = u16::from_be_bytes([data[i + 3], data[i + 4]]) as u32;
+                let w = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+
+            // Skip segment payload cleanly (seg_len includes the 2-byte length field).
+            i = i.checked_add(seg_len)?;
+        }
+        return None;
+    }
+
+    // 4. WebP: "RIFF" + 4-byte file size + "WEBP" followed by RIFF chunks (VP8 / VP8L / VP8X).
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        let mut pos = 12usize;
+        while pos + 8 <= data.len() {
+            let chunk_id = &data[pos..pos + 4];
+            let chunk_size = u32::from_le_bytes([
+                data[pos + 4],
+                data[pos + 5],
+                data[pos + 6],
+                data[pos + 7],
+            ]) as usize;
+            let payload = &data[pos + 8..];
+
+            match chunk_id {
+                b"VP8 " => {
+                    if payload.len() < 10 {
+                        return None;
+                    }
+                    // Keyframe bit (bit 0 == 0) + VP8 start code 0x9D 0x01 0x2A.
+                    if (payload[0] & 0x01) != 0
+                        || payload[3] != 0x9D
+                        || payload[4] != 0x01
+                        || payload[5] != 0x2A
+                    {
+                        return None;
+                    }
+                    let w = (u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF) as u32;
+                    let h = (u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF) as u32;
+                    return (w > 0 && h > 0).then_some((w, h));
+                }
+                b"VP8L" => {
+                    if payload.len() < 5 || payload[0] != 0x2F {
+                        return None;
+                    }
+                    let bits = u32::from_le_bytes([
+                        payload[1],
+                        payload[2],
+                        payload[3],
+                        payload[4],
+                    ]);
+                    let w = (bits & 0x3FFF) + 1;
+                    let h = ((bits >> 14) & 0x3FFF) + 1;
+                    return Some((w, h));
+                }
+                b"VP8X" => {
+                    if payload.len() < 10 {
+                        return None;
+                    }
+                    let w = (payload[4] as u32
+                        | ((payload[5] as u32) << 8)
+                        | ((payload[6] as u32) << 16))
+                        + 1;
+                    let h = (payload[7] as u32
+                        | ((payload[8] as u32) << 8)
+                        | ((payload[9] as u32) << 16))
+                        + 1;
+                    return Some((w, h));
+                }
+                _ => {
+                    // RIFF chunks are padded to an even byte boundary.
+                    let padded = chunk_size.checked_add(chunk_size & 1)?;
+                    pos = pos.checked_add(8)?.checked_add(padded)?;
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Reads `(width, height)` from an image file on disk by inspecting at most the first 64 KiB.
+pub fn read_image_dimensions_from_file(path: &std::path::Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let cap = file
+        .metadata()
+        .ok()
+        .map(|m| m.len().min(MAX_IMAGE_HEADER_BYTES) as usize)
+        .unwrap_or(4096);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(MAX_IMAGE_HEADER_BYTES).read_to_end(&mut buf).ok()?;
+    read_image_dimensions_from_bytes(&buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,5 +550,135 @@ mod tests {
         let i2 = avatar_color_index("user:1001", 12);
         assert_eq!(i1, i2);
         assert!(i1 < 12);
+    }
+
+    #[test]
+    fn reads_png_dimensions_from_header() {
+        let mut png = Vec::new();
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1920u32.to_be_bytes());
+        png.extend_from_slice(&1080u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        assert_eq!(read_image_dimensions_from_bytes(&png), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn reads_gif_dimensions_from_header() {
+        let mut gif87 = b"GIF87a".to_vec();
+        gif87.extend_from_slice(&320u16.to_le_bytes());
+        gif87.extend_from_slice(&240u16.to_le_bytes());
+        assert_eq!(read_image_dimensions_from_bytes(&gif87), Some((320, 240)));
+
+        let mut gif89 = b"GIF89a".to_vec();
+        gif89.extend_from_slice(&640u16.to_le_bytes());
+        gif89.extend_from_slice(&480u16.to_le_bytes());
+        assert_eq!(read_image_dimensions_from_bytes(&gif89), Some((640, 480)));
+    }
+
+    #[test]
+    fn reads_jpeg_dimensions_skipping_exif_and_com_segments() {
+        let mut jpg = vec![0xFF, 0xD8]; // SOI
+        // APP1 EXIF segment containing a decoy 0xFF 0xC0 sequence inside its payload.
+        let mut exif_payload = b"Exif\0\0".to_vec();
+        exif_payload.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x02]);
+        let exif_len = (exif_payload.len() + 2) as u16;
+        jpg.extend_from_slice(&[0xFF, 0xE1]);
+        jpg.extend_from_slice(&exif_len.to_be_bytes());
+        jpg.extend_from_slice(&exif_payload);
+
+        // COM segment
+        jpg.extend_from_slice(&[0xFF, 0xFE]);
+        jpg.extend_from_slice(&6u16.to_be_bytes());
+        jpg.extend_from_slice(b"note");
+
+        // Actual SOF0 segment with extra 0xFF fill byte
+        jpg.extend_from_slice(&[0xFF, 0xFF, 0xC0]);
+        jpg.extend_from_slice(&11u16.to_be_bytes());
+        jpg.push(8); // precision
+        jpg.extend_from_slice(&720u16.to_be_bytes()); // height
+        jpg.extend_from_slice(&1280u16.to_be_bytes()); // width
+        jpg.extend_from_slice(&[1, 1, 0x11, 0]);
+
+        assert_eq!(read_image_dimensions_from_bytes(&jpg), Some((1280, 720)));
+
+        // Also test progressive SOF2
+        let mut prog = vec![0xFF, 0xD8, 0xFF, 0xC2];
+        prog.extend_from_slice(&11u16.to_be_bytes());
+        prog.push(8);
+        prog.extend_from_slice(&600u16.to_be_bytes());
+        prog.extend_from_slice(&800u16.to_be_bytes());
+        prog.extend_from_slice(&[1, 1, 0x11, 0]);
+        assert_eq!(read_image_dimensions_from_bytes(&prog), Some((800, 600)));
+    }
+
+    #[test]
+    fn reads_webp_vp8_vp8l_and_vp8x_dimensions() {
+        // Lossy VP8
+        let mut vp8 = b"RIFF".to_vec();
+        vp8.extend_from_slice(&22u32.to_le_bytes());
+        vp8.extend_from_slice(b"WEBP");
+        vp8.extend_from_slice(b"VP8 ");
+        vp8.extend_from_slice(&10u32.to_le_bytes());
+        vp8.extend_from_slice(&[0x00, 0x00, 0x00]); // keyframe tag (bit 0 = 0)
+        vp8.extend_from_slice(&[0x9D, 0x01, 0x2A]); // start code
+        vp8.extend_from_slice(&1024u16.to_le_bytes());
+        vp8.extend_from_slice(&768u16.to_le_bytes());
+        assert_eq!(read_image_dimensions_from_bytes(&vp8), Some((1024, 768)));
+
+        // Lossless VP8L
+        let w_minus_1: u32 = 512 - 1;
+        let h_minus_1: u32 = 384 - 1;
+        let packed: u32 = (w_minus_1 & 0x3FFF) | ((h_minus_1 & 0x3FFF) << 14);
+        let mut vp8l = b"RIFF".to_vec();
+        vp8l.extend_from_slice(&17u32.to_le_bytes());
+        vp8l.extend_from_slice(b"WEBP");
+        vp8l.extend_from_slice(b"VP8L");
+        vp8l.extend_from_slice(&5u32.to_le_bytes());
+        vp8l.push(0x2F);
+        vp8l.extend_from_slice(&packed.to_le_bytes());
+        assert_eq!(read_image_dimensions_from_bytes(&vp8l), Some((512, 384)));
+
+        // Extended VP8X
+        let w24: u32 = 2560 - 1;
+        let h24: u32 = 1440 - 1;
+        let mut vp8x = b"RIFF".to_vec();
+        vp8x.extend_from_slice(&22u32.to_le_bytes());
+        vp8x.extend_from_slice(b"WEBP");
+        vp8x.extend_from_slice(b"VP8X");
+        vp8x.extend_from_slice(&10u32.to_le_bytes());
+        vp8x.extend_from_slice(&[0x10, 0x00, 0x00, 0x00]); // flags + reserved
+        vp8x.extend_from_slice(&[(w24 & 0xFF) as u8, ((w24 >> 8) & 0xFF) as u8, ((w24 >> 16) & 0xFF) as u8]);
+        vp8x.extend_from_slice(&[(h24 & 0xFF) as u8, ((h24 >> 8) & 0xFF) as u8, ((h24 >> 16) & 0xFF) as u8]);
+        assert_eq!(read_image_dimensions_from_bytes(&vp8x), Some((2560, 1440)));
+    }
+
+    #[test]
+    fn rejects_invalid_or_non_image_data_and_reads_from_file() {
+        assert_eq!(read_image_dimensions_from_bytes(b""), None);
+        assert_eq!(read_image_dimensions_from_bytes(b"hello world"), None);
+        assert_eq!(read_image_dimensions_from_bytes(&[0x89, b'P', b'N', b'G']), None);
+        assert_eq!(read_image_dimensions_from_bytes(&[0xFF, 0xD8, 0xFF, 0xD9]), None);
+        assert_eq!(read_image_dimensions_from_bytes(b"RIFF\x00\x00\x00\x00WAVE"), None);
+
+        // Verify read_image_dimensions_from_file reads header from a large file (>64 KiB) cleanly.
+        let path = std::env::temp_dir().join(format!(
+            "zalo-img-dim-test-{}-{}.png",
+            std::process::id(),
+            now_ms()
+        ));
+        let mut png = Vec::with_capacity(80 * 1024);
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&400u32.to_be_bytes());
+        png.extend_from_slice(&300u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.resize(80 * 1024, 0u8);
+        std::fs::write(&path, &png).unwrap();
+
+        assert_eq!(read_image_dimensions_from_file(&path), Some((400, 300)));
+        let _ = std::fs::remove_file(&path);
     }
 }

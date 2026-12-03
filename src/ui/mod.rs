@@ -27,7 +27,7 @@ use crate::backend::backup::{export_backup, restore_backup};
 use crate::backend::export::export_chat;
 use crate::backend::relay::RelayStatusDto;
 use crate::backend::tray::{spawn_exit_watchdog, spawn_system_tray, TrayCommand, TrayHandle};
-use crate::backend::{BackendEvent, DesktopBackend};
+use crate::backend::{BackendEvent, DesktopBackend, StorageBreakdown};
 use crate::models::{
     ActiveCall, BoardNoteItem, ChatAccent, ChatLabel, ChatMessage, CorePrefs, DesktopSettings,
     FoundUser, FriendRequest, GroupLinkInfo, GroupMember, HistorySyncStatus, MessageSearchHit,
@@ -42,7 +42,7 @@ use crate::ui::modals::{view_active_modal, view_app_lock};
 use crate::ui::settings::view_settings;
 use crate::ui::theme::{card_style, hex, M3Palette};
 use crate::ui::thread_list::view_thread_list;
-use crate::utils::{now_ms, sha256_hex};
+use crate::utils::{compute_bubble_grouping, format_bytes, now_ms, sha256_hex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadFilter {
@@ -177,12 +177,16 @@ pub enum Message {
     LoadOlderMessages(ThreadRef),
     ToggleInChatSearch,
     InChatSearchChanged(String),
+    InChatSearchPrev,
+    InChatSearchNext,
+    InChatSearchSubmit,
     ToggleChatInfo,
     ThreadInfoLoaded {
         key: String,
         info: ThreadInfoState,
     },
     ComposerTextChanged(String),
+    ComposerSubmit,
     SendMessage,
     StartReply(ChatMessage),
     CancelReply,
@@ -413,6 +417,9 @@ pub enum Message {
     DebugLogLoaded { title: String, content: String },
 
     // Media cache & misc
+    StorageBreakdownLoaded(StorageBreakdown),
+    ClearMediaCache,
+    MediaCacheCleared(Result<(u64, StorageBreakdown), String>),
     ImageLoaded { url: String, bytes: Result<Vec<u8>, String> },
     ActionResult(Result<String, String>),
 }
@@ -479,10 +486,13 @@ pub struct ZaloApp {
     pub poll_new_option: HashMap<i64, String>,
     pub typing_by_thread: HashMap<String, (String, i64)>,
     pub composer_text: String,
+    pub drafts_dirty: bool,
     pub reply_to: Option<ChatMessage>,
     pub composer_panel: ComposerPanel,
     pub in_chat_search_open: bool,
     pub in_chat_search_query: String,
+    pub in_chat_search_cursor: usize,
+    pub keyboard_modifiers: keyboard::Modifiers,
     pub expanded_msg_id: Option<String>,
     pub custom_react_input: String,
     pub multi_select_mode: bool,
@@ -530,6 +540,7 @@ pub struct ZaloApp {
     pub selected_input_device: Option<String>,
     pub selected_output_device: Option<String>,
 
+    pub storage_breakdown: StorageBreakdown,
     pub image_cache: HashMap<String, Vec<u8>>,
     pub image_inflight: HashSet<String>,
     pub toast: Option<(String, i64)>,
@@ -636,10 +647,13 @@ impl ZaloApp {
             poll_new_option: HashMap::new(),
             typing_by_thread: HashMap::new(),
             composer_text: String::new(),
+            drafts_dirty: false,
             reply_to: None,
             composer_panel: ComposerPanel::None,
             in_chat_search_open: false,
             in_chat_search_query: String::new(),
+            in_chat_search_cursor: 0,
+            keyboard_modifiers: keyboard::Modifiers::default(),
             expanded_msg_id: None,
             custom_react_input: String::new(),
             multi_select_mode: false,
@@ -683,6 +697,7 @@ impl ZaloApp {
             output_devices,
             selected_input_device: None,
             selected_output_device: None,
+            storage_breakdown: StorageBreakdown::default(),
             image_cache: HashMap::new(),
             image_inflight: HashSet::new(),
             toast: None,
@@ -698,13 +713,42 @@ impl ZaloApp {
         (app, init_tasks)
     }
 
+    /// Total unread messages across visible (non-hidden) conversations.
+    pub fn visible_unread_count(&self) -> usize {
+        self.threads
+            .iter()
+            .filter(|t| {
+                let key = t.key();
+                let is_hidden = self.settings.hidden_chats.contains(&key)
+                    || (self.settings.hide_official_accounts && t.is_official_account);
+                !is_hidden
+            })
+            .map(|t| t.unread.max(0) as usize)
+            .sum()
+    }
+
     pub fn title(&self) -> String {
-        let unread: i32 = self.threads.iter().map(|t| t.unread.max(0)).sum();
+        let unread = self.visible_unread_count();
         if unread > 0 {
-            format!("Zalỏ ({unread})")
+            format!("({unread}) Zalỏ")
         } else {
             "Zalỏ".to_string()
         }
+    }
+
+    /// Pushes the latest visible unread count and connection state note to the OS system tray.
+    /// `TrayHandle::update_status` deduplicates internally so unchanged updates cost nothing.
+    fn sync_tray_badge(&self) {
+        let Some(ref tray) = self._tray else {
+            return;
+        };
+        let state_note = match self.status.state.as_str() {
+            "paused" => Some("Paused"),
+            "disconnected" => Some("Disconnected"),
+            "logging_in" if self.status.retrying => Some("Reconnecting…"),
+            _ => None,
+        };
+        tray.update_status(self.visible_unread_count(), state_note);
     }
 
     pub fn current_palette(&self) -> M3Palette {
@@ -758,6 +802,60 @@ impl ZaloApp {
         }
     }
 
+    fn flush_drafts_if_dirty(&mut self) {
+        if self.drafts_dirty {
+            self.drafts_dirty = false;
+            self.save_settings();
+        }
+    }
+
+    fn active_in_chat_search_matches(&self) -> Vec<usize> {
+        let Some(tref) = &self.active_thread else {
+            return Vec::new();
+        };
+        let msgs = self
+            .messages_by_thread
+            .get(&tref.key())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        chat::compute_in_chat_search_matches(msgs, &self.in_chat_search_query)
+    }
+
+    fn snap_to_active_search_match(&self, matches: &[usize]) -> Task<Message> {
+        if matches.is_empty() {
+            return Task::none();
+        }
+        let Some(tref) = &self.active_thread else {
+            return Task::none();
+        };
+        let Some(msgs) = self.messages_by_thread.get(&tref.key()) else {
+            return Task::none();
+        };
+        let cursor = self.in_chat_search_cursor.min(matches.len() - 1);
+        let msg_idx = matches[cursor];
+        let flags = compute_bubble_grouping(msgs);
+        let allow_albums = !self.multi_select_mode && !self.settings.hide_messages;
+        let items = chat::group_messages_for_display(msgs, &flags, allow_albums);
+        let row_idx = chat::display_row_for_message(&items, msg_idx).unwrap_or(msg_idx);
+        let y = chat::compute_anchor_bottom_relative_y(row_idx, items.len());
+        iced::widget::scrollable::snap_to(
+            iced::widget::scrollable::Id::new(chat::CHAT_MESSAGES_SCROLL_ID),
+            iced::widget::scrollable::RelativeOffset { x: 0.0, y },
+        )
+    }
+
+    fn fetch_storage_breakdown_task(&self) -> Task<Message> {
+        let b = self.backend.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || b.storage_breakdown())
+                    .await
+                    .unwrap_or_default()
+            },
+            Message::StorageBreakdownLoaded,
+        )
+    }
+
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), now_ms() + 4_000));
     }
@@ -768,6 +866,7 @@ impl ZaloApp {
     /// for iced to notice it was the last one. Data is flushed by now, so a watchdog then
     /// force-ends the process if teardown stalls.
     fn quit_app(&mut self) -> Task<Message> {
+        self.flush_drafts_if_dirty();
         self.backend.call_media.stop_call_media();
         let _ = self.backend.call_media.stop_voice_recording();
         let _ = self.backend.core.stop();
@@ -885,8 +984,9 @@ impl ZaloApp {
         Some(Duration::from_secs(30))
     }
 
-    /// The timed chores besides animation: expire the toast, and lock the app after the idle timeout.
+    /// The timed chores besides animation: expire the toast, flush drafts, and lock the app after the idle timeout.
     fn housekeeping(&mut self) {
+        self.flush_drafts_if_dirty();
         let now = now_ms();
         if self.toast.as_ref().is_some_and(|(_, exp)| now >= *exp) {
             self.toast = None;
@@ -1279,6 +1379,12 @@ impl ZaloApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.update_inner(message);
+        self.sync_tray_badge();
+        task
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Noop => Task::none(),
             Message::Tick => {
@@ -1295,6 +1401,7 @@ impl ZaloApp {
             }
             Message::WindowCloseRequested(id) => {
                 self.window_id = Some(id);
+                self.flush_drafts_if_dirty();
                 if self.settings.eco_tray_mode && self._tray.is_some() {
                     self.hidden_to_tray = true;
                     Task::batch(vec![
@@ -1325,6 +1432,8 @@ impl ZaloApp {
                 }
                 Event::Window(window::Event::Unfocused) => {
                     self.window_focused = false;
+                    self.keyboard_modifiers = keyboard::Modifiers::default();
+                    self.flush_drafts_if_dirty();
                     self.backend.presence.set_window_focused(false);
                     Task::none()
                 }
@@ -1341,19 +1450,50 @@ impl ZaloApp {
                     self.last_activity_ms = now_ms();
                     Task::none()
                 }
+                Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                    self.keyboard_modifiers = modifiers;
+                    Task::none()
+                }
+                Event::Keyboard(keyboard::Event::KeyReleased { modifiers, .. }) => {
+                    self.keyboard_modifiers = modifiers;
+                    Task::none()
+                }
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    self.keyboard_modifiers = modifiers;
                     self.last_activity_ms = now_ms();
-                    if modifiers.command() {
+                    // Never hijack dead keys, IME composition keys (`VK_PROCESSKEY`), or AltGr (`Ctrl+Alt`).
+                    if matches!(key, keyboard::Key::Unidentified) {
+                        return Task::none();
+                    }
+                    if modifiers.command() && !modifiers.alt() && !modifiers.shift() {
+                        let in_chat_workspace = self.status.is_logged_in()
+                            && !self.settings_open
+                            && !self.app_locked
+                            && self.active_modal.is_none();
                         if let keyboard::Key::Character(ref c) = key {
                             match c.to_ascii_lowercase().as_str() {
-                                "k" => return Task::done(Message::ToggleGlobalSearch),
-                                "f" => return Task::done(Message::ToggleInChatSearch),
-                                "v" => return Task::done(Message::PasteClipboardImage),
+                                "k" if in_chat_workspace => {
+                                    return Task::done(Message::ToggleGlobalSearch);
+                                }
+                                "f" if in_chat_workspace && self.active_thread.is_some() => {
+                                    return Task::done(Message::ToggleInChatSearch);
+                                }
+                                "v" if in_chat_workspace
+                                    && self.active_thread.is_some()
+                                    && !self.in_chat_search_open
+                                    && !self.search_open =>
+                                {
+                                    return Task::done(Message::PasteClipboardImage);
+                                }
                                 _ => {}
                             }
                         }
                     }
-                    if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
+                    if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
+                        && !modifiers.control()
+                        && !modifiers.alt()
+                        && !modifiers.shift()
+                    {
                         // Topmost layer first: dialogs, then menus/sheets/overlays, then screens.
                         if self.active_modal.is_some() {
                             self.active_modal = None;
@@ -1372,6 +1512,8 @@ impl ZaloApp {
                             }
                         } else if self.in_chat_search_open {
                             self.in_chat_search_open = false;
+                            self.in_chat_search_query.clear();
+                            self.in_chat_search_cursor = 0;
                         } else if self.search_open {
                             self.search_open = false;
                         } else if self.multi_select_mode {
@@ -1697,6 +1839,7 @@ impl ZaloApp {
                 Task::none()
             }
             Message::SelectThread(tref) => {
+                self.flush_drafts_if_dirty();
                 let key = tref.key();
                 self.active_thread = Some(tref.clone());
                 self.thread_menu_open = None;
@@ -1704,6 +1847,9 @@ impl ZaloApp {
                 self.expanded_msg_id = None;
                 self.multi_select_mode = false;
                 self.selected_msg_ids.clear();
+                self.in_chat_search_open = false;
+                self.in_chat_search_query.clear();
+                self.in_chat_search_cursor = 0;
                 self.composer_text = self.settings.drafts.get(&key).cloned().unwrap_or_default();
                 self.group_rename_input = self
                     .threads
@@ -1734,8 +1880,12 @@ impl ZaloApp {
                 Task::batch(tasks)
             }
             Message::CloseActiveThread => {
+                self.flush_drafts_if_dirty();
                 self.active_thread = None;
                 self.chat_info_open = false;
+                self.in_chat_search_open = false;
+                self.in_chat_search_query.clear();
+                self.in_chat_search_cursor = 0;
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 Task::perform(
@@ -1929,7 +2079,7 @@ impl ZaloApp {
                         }
                     }
                     if prepend {
-                        let existing = self.messages_by_thread.entry(key).or_default();
+                        let existing = self.messages_by_thread.entry(key.clone()).or_default();
                         let seen: HashSet<String> =
                             existing.iter().map(|m| m.id.clone()).collect();
                         let older: Vec<ChatMessage> = incoming
@@ -1940,7 +2090,17 @@ impl ZaloApp {
                         merged.append(existing);
                         *existing = merged;
                     } else {
-                        self.messages_by_thread.insert(key, incoming);
+                        self.messages_by_thread.insert(key.clone(), incoming);
+                    }
+                    if self.in_chat_search_open
+                        && self.active_thread.as_ref().is_some_and(|t| t.key() == key)
+                    {
+                        let matches = self.active_in_chat_search_matches();
+                        self.in_chat_search_cursor = if matches.is_empty() {
+                            0
+                        } else {
+                            self.in_chat_search_cursor.min(matches.len() - 1)
+                        };
                     }
                     Task::batch(tasks)
                 }
@@ -1959,14 +2119,49 @@ impl ZaloApp {
             }
             Message::ToggleInChatSearch => {
                 self.in_chat_search_open = !self.in_chat_search_open;
+                self.in_chat_search_cursor = 0;
                 if !self.in_chat_search_open {
                     self.in_chat_search_query.clear();
+                    Task::none()
+                } else {
+                    iced::widget::text_input::focus(iced::widget::text_input::Id::new(
+                        chat::IN_CHAT_SEARCH_INPUT_ID,
+                    ))
                 }
-                Task::none()
             }
             Message::InChatSearchChanged(q) => {
                 self.in_chat_search_query = q;
-                Task::none()
+                let matches = self.active_in_chat_search_matches();
+                // Default to the newest match when the query changes.
+                self.in_chat_search_cursor = matches.len().saturating_sub(1);
+                self.snap_to_active_search_match(&matches)
+            }
+            Message::InChatSearchPrev => {
+                let matches = self.active_in_chat_search_matches();
+                if matches.is_empty() {
+                    self.in_chat_search_cursor = 0;
+                    return Task::none();
+                }
+                self.in_chat_search_cursor =
+                    chat::step_search_cursor(self.in_chat_search_cursor, matches.len(), false);
+                self.snap_to_active_search_match(&matches)
+            }
+            Message::InChatSearchNext => {
+                let matches = self.active_in_chat_search_matches();
+                if matches.is_empty() {
+                    self.in_chat_search_cursor = 0;
+                    return Task::none();
+                }
+                self.in_chat_search_cursor =
+                    chat::step_search_cursor(self.in_chat_search_cursor, matches.len(), true);
+                self.snap_to_active_search_match(&matches)
+            }
+            Message::InChatSearchSubmit => {
+                if self.keyboard_modifiers.shift() {
+                    Task::done(Message::InChatSearchNext)
+                } else {
+                    Task::done(Message::InChatSearchPrev)
+                }
             }
             Message::ToggleChatInfo => {
                 self.chat_info_open = !self.chat_info_open;
@@ -1990,7 +2185,8 @@ impl ZaloApp {
                     } else {
                         self.settings.drafts.insert(key, v);
                     }
-                    self.save_settings();
+                    // Defer disk flush so fast EVKey/UniKey Vietnamese keystroke bursts never stall on I/O.
+                    self.drafts_dirty = true;
                     if self.core_prefs.send_typing && self.composer_text.len() % 8 == 1 {
                         let b = self.backend.clone();
                         let s = self.settings.server.clone();
@@ -2012,6 +2208,17 @@ impl ZaloApp {
                 }
                 Task::none()
             }
+            Message::ComposerSubmit => {
+                // Only plain Enter submits; ignore Shift+Enter / Ctrl+Enter / Alt+Enter so IME
+                // and modifier key combinations never fire an unintended send.
+                if self.keyboard_modifiers.shift()
+                    || self.keyboard_modifiers.control()
+                    || self.keyboard_modifiers.alt()
+                {
+                    return Task::none();
+                }
+                Task::done(Message::SendMessage)
+            }
             Message::SendMessage => {
                 let text = self.composer_text.trim().to_string();
                 let Some(tref) = self.active_thread.clone() else {
@@ -2022,6 +2229,7 @@ impl ZaloApp {
                 }
                 self.composer_text.clear();
                 self.settings.drafts.remove(&tref.key());
+                self.drafts_dirty = false;
                 self.save_settings();
                 let quote_id = self.reply_to.take().map(|m| m.id);
                 let ttl_ms = self
@@ -2057,7 +2265,9 @@ impl ZaloApp {
             Message::StartReply(msg) => {
                 self.reply_to = Some(msg);
                 self.expanded_msg_id = None;
-                Task::none()
+                iced::widget::text_input::focus(iced::widget::text_input::Id::new(
+                    chat::COMPOSER_INPUT_ID,
+                ))
             }
             Message::CancelReply => {
                 self.reply_to = None;
@@ -3610,7 +3820,10 @@ impl ZaloApp {
                     // Like Android, Settings opens on its category list.
                     self.settings_page = SettingsPage::Top;
                     self.relay_status = self.backend.relay.get_status().ok();
-                    return self.fetch_core_prefs_task();
+                    return Task::batch(vec![
+                        self.fetch_core_prefs_task(),
+                        self.fetch_storage_breakdown_task(),
+                    ]);
                 }
                 self.read_open_chat_if_unread()
             }
@@ -3618,6 +3831,8 @@ impl ZaloApp {
                 self.settings_page = page;
                 if page == SettingsPage::Connection {
                     self.relay_status = self.backend.relay.get_status().ok();
+                } else if page == SettingsPage::Chats {
+                    return self.fetch_storage_breakdown_task();
                 }
                 Task::none()
             }
@@ -4090,6 +4305,47 @@ impl ZaloApp {
             }
 
             // ---- Media Cache & Generic Action Result ----
+            Message::StorageBreakdownLoaded(breakdown) => {
+                self.storage_breakdown = breakdown;
+                Task::none()
+            }
+            Message::ClearMediaCache => {
+                // Drop decoded textures, rounded-image caches, in-memory image bytes, and backend RAM cache.
+                widgets::clear_image_caches();
+                self.image_cache.clear();
+                self.image_cache.shrink_to_fit();
+                self.image_inflight.clear();
+                self.backend.media_cache.clear_memory();
+
+                let b = self.backend.clone();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let freed = b.clear_media_cache()?;
+                            let breakdown = b.storage_breakdown();
+                            Ok((freed, breakdown))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Cache clear task failed: {e}")))
+                    },
+                    Message::MediaCacheCleared,
+                )
+            }
+            Message::MediaCacheCleared(res) => {
+                match res {
+                    Ok((freed, breakdown)) => {
+                        self.storage_breakdown = breakdown;
+                        self.show_toast(format!(
+                            "Cleared {} of media cache",
+                            format_bytes(freed as i64)
+                        ));
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("Failed to clear media cache: {err}"));
+                    }
+                }
+                Task::none()
+            }
             Message::ImageLoaded { url, bytes } => {
                 self.image_inflight.remove(&url);
                 if let Ok(data) = bytes {

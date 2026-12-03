@@ -12,10 +12,11 @@
 //! - Composer: filled `+` circle, a rounded field with emoji and sticker buttons (reply preview inside),
 //!   and a filled send / mic circle in the outgoing bubble color.
 
+use iced::border::Radius;
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    button, column, container, horizontal_space, image, mouse_area, opaque, row, scrollable,
-    stack, text_input, Column,
+    button, column, container, horizontal_space, image, mouse_area, opaque, rich_text, row,
+    scrollable, span, stack, text_input, Column,
 };
 use crate::ui::typography::text;
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Vector};
@@ -31,7 +32,7 @@ use crate::ui::icons::{
     ICON_SEARCH, ICON_SEND, ICON_STICKER, ICON_TRANSLATE, ICON_UNDO, ICON_VIDEOCAM,
 };
 use crate::ui::theme::{
-    bare_input_style, card_style, filled_icon_button_style, grouped_bubble_radius,
+    bare_input_style, card_style, filled_icon_button_style, grouped_bubble_radius, hex,
     icon_button_style, lerp_color, m3_scrollable_style, menu_item_button_style, pill_input_style,
     sender_name_color, tonal_button_style, with_alpha, M3Palette,
 };
@@ -40,9 +41,31 @@ use crate::ui::typography::{self as ty, ITALIC, MEDIUM, SEMIBOLD};
 use crate::ui::widgets::{avatar_widget, cached_image, icon_btn, pill_chip, rounded_image};
 use crate::ui::{ComposerPanel, Message, ZaloApp};
 use crate::utils::{
-    compute_bubble_grouping, extract_otp_code, fold_for_search, format_bytes, format_clock,
-    format_day_divider, format_duration_secs, now_ms,
+    compute_bubble_grouping, extract_otp_code, find_highlight_ranges, fold_for_search,
+    format_bytes, format_clock, format_day_divider, format_duration_secs, now_ms,
+    BubbleGroupFlags,
 };
+
+/// Scrollable ID for the active chat message list (used by in-chat search `snap_to`).
+pub const CHAT_MESSAGES_SCROLL_ID: &str = "chat-messages-scroll";
+
+/// Input ID for the in-chat search field (auto-focused on `Ctrl+F`).
+pub const IN_CHAT_SEARCH_INPUT_ID: &str = "in-chat-search-input";
+
+/// Input ID for the message composer field.
+pub const COMPOSER_INPUT_ID: &str = "chat-composer-input";
+
+/// Maximum gap (10 seconds) between consecutive photo-only messages grouped into an album bubble.
+pub const ALBUM_GAP_MS: i64 = 10_000;
+
+/// Maximum number of photos grouped into a single M3E album grid bubble.
+pub const ALBUM_MAX_PHOTOS: usize = 9;
+
+/// Material Symbols Outlined `keyboard_arrow_up` (previous / older match).
+const ICON_ARROW_UP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M7.41 15.41 12 10.83l4.59 4.58L18 14l-6-6-6 6z"/></svg>"##;
+
+/// Material Symbols Outlined `keyboard_arrow_down` (next / newer match).
+const ICON_ARROW_DOWN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg>"##;
 
 const QUICK_EMOJIS: [&str; 24] = [
     "😀", "😂", "🥰", "😎", "🤔", "😭", "😡", "🙏", "👍", "👎", "❤️", "🔥", "🎉", "✨", "💯",
@@ -51,6 +74,151 @@ const QUICK_EMOJIS: [&str; 24] = [
 
 /// Width of the chat info drawer (`chat_info.rs`).
 const INFO_DRAWER_WIDTH: f32 = 320.0;
+
+/// A logical row in the chat timeline: either a single message or a multi-photo album grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageDisplayItem {
+    Single(usize),
+    Album(Vec<usize>),
+}
+
+/// Returns true when a message is eligible to be merged into a multi-photo album grid bubble:
+/// non-recalled, no caption text, no reply quote, and a `kind == "photo"` attachment with an image URL.
+pub fn is_album_photo_candidate(msg: &ChatMessage) -> bool {
+    !msg.recalled
+        && msg.text.trim().is_empty()
+        && msg.quote.is_none()
+        && msg.attachment.as_ref().is_some_and(|a| {
+            a.kind.as_deref() == Some("photo") && a.display_image_url().is_some()
+        })
+}
+
+/// Groups consecutive eligible photo-only messages (same sender & direction, no day boundary,
+/// within `ALBUM_GAP_MS`, up to `ALBUM_MAX_PHOTOS`) into `MessageDisplayItem::Album` entries.
+pub fn group_messages_for_display(
+    messages: &[ChatMessage],
+    flags: &[BubbleGroupFlags],
+    allow_albums: bool,
+) -> Vec<MessageDisplayItem> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut i = 0;
+    while i < messages.len() {
+        if allow_albums && is_album_photo_candidate(&messages[i]) {
+            let mut run = vec![i];
+            let mut j = i + 1;
+            while j < messages.len() && run.len() < ALBUM_MAX_PHOTOS {
+                let crosses_day = flags.get(j).is_some_and(|f| f.show_day_divider);
+                let prev = &messages[j - 1];
+                let cur = &messages[j];
+                if !crosses_day
+                    && is_album_photo_candidate(cur)
+                    && cur.is_self == prev.is_self
+                    && cur.from_id == prev.from_id
+                    && (cur.ts - prev.ts).abs() <= ALBUM_GAP_MS
+                {
+                    run.push(j);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if run.len() >= 2 {
+                out.push(MessageDisplayItem::Album(run));
+                i = j;
+                continue;
+            }
+        }
+        out.push(MessageDisplayItem::Single(i));
+        i += 1;
+    }
+    out
+}
+
+/// Returns the display-row index containing `msg_idx` in `items`.
+pub fn display_row_for_message(items: &[MessageDisplayItem], msg_idx: usize) -> Option<usize> {
+    items.iter().position(|item| match item {
+        MessageDisplayItem::Single(i) => *i == msg_idx,
+        MessageDisplayItem::Album(v) => v.contains(&msg_idx),
+    })
+}
+
+/// Returns the chronological indices of all messages matching `query` (case- & Vietnamese-diacritic-insensitive).
+pub fn compute_in_chat_search_matches(messages: &[ChatMessage], query: &str) -> Vec<usize> {
+    let q = fold_for_search(query.trim());
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        let matched = if msg.recalled {
+            msg.recalled_text
+                .as_deref()
+                .is_some_and(|t| fold_for_search(t).contains(&q))
+        } else {
+            fold_for_search(&msg.text).contains(&q)
+                || msg
+                    .attachment
+                    .as_ref()
+                    .and_then(|a| a.title.as_deref())
+                    .is_some_and(|t| fold_for_search(t).contains(&q))
+        };
+        if matched {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+/// Advances the 0-based search match cursor with wrap-around.
+/// `forward == true` moves to a newer match (`+1`), `forward == false` moves to an older match (`-1`).
+pub fn step_search_cursor(current: usize, total: usize, forward: bool) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let cur = current.min(total - 1);
+    if forward {
+        (cur + 1) % total
+    } else if cur == 0 {
+        total - 1
+    } else {
+        cur - 1
+    }
+}
+
+/// Computes `scrollable::RelativeOffset.y` for a bottom-anchored scrollable (`anchor_bottom()`).
+/// Under `Anchor::End`, `y = 0.0` is the newest message (bottom) and `y = 1.0` is the oldest (top).
+pub fn compute_anchor_bottom_relative_y(row_idx: usize, total_rows: usize) -> f32 {
+    if total_rows <= 1 {
+        return 0.0;
+    }
+    let denom = (total_rows - 1) as f32;
+    (1.0 - (row_idx.min(total_rows - 1) as f32 / denom)).clamp(0.0, 1.0)
+}
+
+#[derive(Clone, Copy)]
+enum SearchMatchState<'a> {
+    None,
+    Matched { query: &'a str },
+    Focused { query: &'a str, ordinal: usize, total: usize },
+}
+
+impl<'a> SearchMatchState<'a> {
+    fn query(self) -> Option<&'a str> {
+        match self {
+            Self::None => None,
+            Self::Matched { query } | Self::Focused { query, .. } => Some(query),
+        }
+    }
+
+    fn is_focused(self) -> bool {
+        matches!(self, Self::Focused { .. })
+    }
+
+    fn is_matched(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 
 /// The empty right pane (`NoChatSelected`): the chat background with a small hint chip.
 pub fn view_no_chat_selected<'a>(palette: M3Palette) -> Element<'a, Message> {
@@ -120,9 +288,34 @@ pub fn view_chat_pane<'a>(
         chat_top_bar(app, thread, info, typing.as_deref(), p, pane_w)
     };
 
+    // Message list & in-chat search matches (all messages remain visible to preserve context).
+    let messages = app
+        .messages_by_thread
+        .get(&key)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let flags = compute_bubble_grouping(messages);
+    let search_query_trimmed = app.in_chat_search_query.trim();
+    let search_matches = if app.in_chat_search_open && !search_query_trimmed.is_empty() {
+        compute_in_chat_search_matches(messages, search_query_trimmed)
+    } else {
+        Vec::new()
+    };
+    let active_cursor = if search_matches.is_empty() {
+        0
+    } else {
+        app.in_chat_search_cursor.min(search_matches.len() - 1)
+    };
+    let active_match_idx = search_matches.get(active_cursor).copied();
+
     let mut top_section = column![top_bar];
     if app.in_chat_search_open {
-        top_section = top_section.push(in_chat_search_bar(app, p));
+        top_section = top_section.push(in_chat_search_bar(
+            app,
+            search_matches.len(),
+            active_cursor,
+            p,
+        ));
     }
     if let Some(info) = info {
         if is_group && !info.board_notes.is_empty() {
@@ -130,14 +323,26 @@ pub fn view_chat_pane<'a>(
         }
     }
 
-    // Message list
-    let messages = app
-        .messages_by_thread
-        .get(&key)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let flags = compute_bubble_grouping(messages);
-    let search_q = fold_for_search(app.in_chat_search_query.trim());
+    let allow_albums = !app.multi_select_mode && !app.settings.hide_messages;
+    let display_items = group_messages_for_display(messages, &flags, allow_albums);
+
+    let match_state_for = |idx: usize| -> SearchMatchState<'a> {
+        if search_matches.is_empty() {
+            SearchMatchState::None
+        } else if active_match_idx == Some(idx) {
+            SearchMatchState::Focused {
+                query: search_query_trimmed,
+                ordinal: active_cursor + 1,
+                total: search_matches.len(),
+            }
+        } else if search_matches.binary_search(&idx).is_ok() {
+            SearchMatchState::Matched {
+                query: search_query_trimmed,
+            }
+        } else {
+            SearchMatchState::None
+        }
+    };
 
     let mut msg_col = column![].padding([12, 8]).width(Length::Fill);
 
@@ -154,18 +359,15 @@ pub fn view_chat_pane<'a>(
         );
     }
 
-    for (idx, msg) in messages.iter().enumerate() {
-        if app.in_chat_search_open
-            && !search_q.is_empty()
-            && !fold_for_search(&msg.text).contains(&search_q)
-        {
-            continue;
-        }
-        let flag = flags[idx];
-        if flag.show_day_divider {
+    for item in &display_items {
+        let first_idx = match item {
+            MessageDisplayItem::Single(i) => *i,
+            MessageDisplayItem::Album(v) => v[0],
+        };
+        if flags[first_idx].show_day_divider {
             msg_col = msg_col.push(
                 container(
-                    ty::label_medium(format_day_divider(msg.ts, now))
+                    ty::label_medium(format_day_divider(messages[first_idx].ts, now))
                         .font(SEMIBOLD)
                         .color(p.on_surface_variant),
                 )
@@ -179,15 +381,48 @@ pub fn view_chat_pane<'a>(
                 }),
             );
         }
-        msg_col = msg_col.push(view_message_item(
-            app,
-            thread,
-            msg,
-            flag.first_of_run,
-            flag.last_of_run,
-            p,
-            max_bubble,
-        ));
+        match item {
+            MessageDisplayItem::Single(idx) => {
+                let msg = &messages[*idx];
+                let flag = flags[*idx];
+                msg_col = msg_col.push(view_message_item(
+                    app,
+                    thread,
+                    msg,
+                    flag.first_of_run,
+                    flag.last_of_run,
+                    p,
+                    max_bubble,
+                    match_state_for(*idx),
+                ));
+            }
+            MessageDisplayItem::Album(indices) => {
+                let first_flag = flags[indices[0]];
+                let last_flag = flags[*indices.last().unwrap()];
+                let album_match = indices
+                    .iter()
+                    .map(|&idx| match_state_for(idx))
+                    .find(|s| s.is_focused())
+                    .or_else(|| {
+                        indices
+                            .iter()
+                            .map(|&idx| match_state_for(idx))
+                            .find(|s| s.is_matched())
+                    })
+                    .unwrap_or(SearchMatchState::None);
+                msg_col = msg_col.push(view_album_item(
+                    app,
+                    thread,
+                    messages,
+                    indices,
+                    first_flag.first_of_run,
+                    last_flag.last_of_run,
+                    p,
+                    max_bubble,
+                    album_match,
+                ));
+            }
+        }
     }
 
     if let Some(who) = typing.as_deref() {
@@ -205,6 +440,7 @@ pub fn view_chat_pane<'a>(
 
     // Anchored to the bottom so the newest message stays in view, like Android's reverse layout.
     let messages_scroll = scrollable(msg_col)
+        .id(scrollable::Id::new(CHAT_MESSAGES_SCROLL_ID))
         .anchor_bottom()
         .height(Length::Fill)
         .width(Length::Fill)
@@ -406,29 +642,90 @@ fn selection_top_bar<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Message>
     .into()
 }
 
-/// `InChatSearchBar`: a `surfaceContainer` strip with a 42px rounded field.
-fn in_chat_search_bar<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Message> {
-    let field = container(
-        row![
-            svg_icon(ICON_SEARCH, 18.0, p.on_surface_variant),
-            text_input("Search in chat", &app.in_chat_search_query)
-                .on_input(Message::InChatSearchChanged)
-                .size(14)
-                .padding(0)
-                .style(bare_input_style(p)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .height(Length::Fixed(42.0))
-    .padding([0, 12])
-    .align_y(Alignment::Center)
-    .style(move |_| card_style(p.surface_container_high, 24.0));
+/// `InChatSearchBar`: a `surfaceContainer` strip with a 42px rounded field, `n / N` counter,
+/// and Previous (`↑`) / Next (`↓`) match buttons.
+fn in_chat_search_bar<'a>(
+    app: &'a ZaloApp,
+    match_count: usize,
+    active_cursor: usize,
+    p: M3Palette,
+) -> Element<'a, Message> {
+    let has_query = !app.in_chat_search_query.trim().is_empty();
+    let has_matches = match_count > 0;
+
+    let mut field_row = row![
+        svg_icon(ICON_SEARCH, 18.0, p.on_surface_variant),
+        text_input("Search in chat", &app.in_chat_search_query)
+            .id(text_input::Id::new(IN_CHAT_SEARCH_INPUT_ID))
+            .on_input(Message::InChatSearchChanged)
+            .on_submit(Message::InChatSearchSubmit)
+            .size(14)
+            .padding(0)
+            .style(bare_input_style(p)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if has_query {
+        let counter_text = if has_matches {
+            format!("{} / {}", active_cursor + 1, match_count)
+        } else {
+            "0 / 0".to_string()
+        };
+        let counter_color = if has_matches {
+            p.primary
+        } else {
+            p.error
+        };
+        field_row = field_row.push(
+            container(
+                ty::label_medium(counter_text)
+                    .font(MEDIUM)
+                    .color(counter_color)
+                    .wrapping(Wrapping::None),
+            )
+            .padding([2, 6])
+            .style(move |_| {
+                card_style(
+                    if has_matches {
+                        with_alpha(p.primary_container, 0.7)
+                    } else {
+                        with_alpha(p.error_container, 0.7)
+                    },
+                    999.0,
+                )
+            }),
+        );
+    }
+
+    let field = container(field_row)
+        .width(Length::Fill)
+        .height(Length::Fixed(42.0))
+        .padding([0, 12])
+        .align_y(Alignment::Center)
+        .style(move |_| card_style(p.surface_container_high, 24.0));
+
+    let nav_tint = if has_matches {
+        p.on_surface_variant
+    } else {
+        with_alpha(p.on_surface_variant, 0.35)
+    };
+    let mut prev_btn = button(svg_icon(ICON_ARROW_UP, 22.0, nav_tint))
+        .padding(7)
+        .style(icon_button_style(p, None));
+    let mut next_btn = button(svg_icon(ICON_ARROW_DOWN, 22.0, nav_tint))
+        .padding(7)
+        .style(icon_button_style(p, None));
+    if has_matches {
+        prev_btn = prev_btn.on_press(Message::InChatSearchPrev);
+        next_btn = next_btn.on_press(Message::InChatSearchNext);
+    }
 
     container(
         row![
             field,
+            prev_btn,
+            next_btn,
             icon_btn(ICON_CLOSE, p.on_surface_variant, Message::ToggleInChatSearch, p),
         ]
         .spacing(2)
@@ -506,6 +803,78 @@ fn is_sticker(app: &ZaloApp, msg: &ChatMessage) -> bool {
         })
 }
 
+fn bubble_card_style(bg: Color, radius: Radius, match_state: SearchMatchState<'_>, p: M3Palette) -> container::Style {
+    let mut st = card_style(bg, radius);
+    match match_state {
+        SearchMatchState::Focused { .. } => {
+            st.border.width = 2.5;
+            st.border.color = p.tertiary;
+        }
+        SearchMatchState::Matched { .. } => {
+            st.border.width = 1.5;
+            st.border.color = with_alpha(p.tertiary, 0.65);
+        }
+        SearchMatchState::None => {}
+    }
+    st
+}
+
+/// Renders message text with `rich_text` span highlights when in-chat search matches it,
+/// or a plain `ty::body_large` with zero overhead otherwise.
+fn highlighted_body_text<'a>(
+    body: &'a str,
+    base_color: Color,
+    match_state: SearchMatchState<'a>,
+    p: M3Palette,
+) -> Element<'a, Message> {
+    let Some(query) = match_state.query() else {
+        return ty::body_large(body).color(base_color).into();
+    };
+    let ranges = find_highlight_ranges(body, query);
+    if ranges.is_empty() {
+        return ty::body_large(body).color(base_color).into();
+    }
+
+    let focused = match_state.is_focused();
+    let (hl_bg, hl_fg, hl_font) = if focused {
+        (hex(0xFFD54F), hex(0x1F1B00), SEMIBOLD)
+    } else {
+        (p.tertiary_container, p.on_tertiary_container, MEDIUM)
+    };
+
+    let mut spans: Vec<iced::widget::text::Span<'a, Message, iced::Font>> =
+        Vec::with_capacity(ranges.len() * 2 + 1);
+    let mut cursor = 0usize;
+    for (start, end) in ranges {
+        if start > cursor && start <= body.len() {
+            spans.push(span(&body[cursor..start]));
+        }
+        if start < end && end <= body.len() {
+            spans.push(
+                span(&body[start..end])
+                    .font(hl_font)
+                    .color(hl_fg)
+                    .background(hl_bg)
+                    .border(Border {
+                        radius: 4.0.into(),
+                        ..Default::default()
+                    })
+                    .padding([0, 2]),
+            );
+        }
+        cursor = end;
+    }
+    if cursor < body.len() {
+        spans.push(span(&body[cursor..]));
+    }
+
+    rich_text(spans)
+        .size(15.5)
+        .font(ty::ROBOTO)
+        .color(base_color)
+        .into()
+}
+
 /// One message (`MessageRow`): selection check, group avatar slot, the bubble and its reactions.
 fn view_message_item<'a>(
     app: &'a ZaloApp,
@@ -515,13 +884,14 @@ fn view_message_item<'a>(
     last_of_run: bool,
     p: M3Palette,
     max_bubble: f32,
+    match_state: SearchMatchState<'a>,
 ) -> Element<'a, Message> {
     let is_group = thread.kind == "group";
     let is_self = msg.is_self;
     let selection = app.multi_select_mode;
     let selected = app.selected_msg_ids.contains(&msg.id);
 
-    let the_bubble = bubble(app, thread, msg, first_of_run, last_of_run, p, max_bubble);
+    let the_bubble = bubble(app, thread, msg, first_of_run, last_of_run, p, max_bubble, match_state);
     let on_click = if selection {
         Message::ToggleSelectMessage(msg.id.clone())
     } else {
@@ -531,9 +901,21 @@ fn view_message_item<'a>(
         .on_press(on_click.clone())
         .on_right_press(on_click);
 
-    let mut bubble_col = column![clickable]
-        .spacing(0)
+    let mut bubble_col = column![]
+        .spacing(2)
         .align_x(if is_self { Alignment::End } else { Alignment::Start });
+    if let SearchMatchState::Focused { ordinal, total, .. } = match_state {
+        bubble_col = bubble_col.push(
+            container(
+                ty::label_small(format!("Match {ordinal} / {total}"))
+                    .font(SEMIBOLD)
+                    .color(p.on_tertiary_container),
+            )
+            .padding([2, 8])
+            .style(move |_| card_style(p.tertiary_container, 999.0)),
+        );
+    }
+    bubble_col = bubble_col.push(clickable);
     if !msg.reactions.is_empty() {
         bubble_col = bubble_col.push(
             container(reactions_row(thread, msg, p)).padding(Padding {
@@ -588,11 +970,16 @@ fn view_message_item<'a>(
 
     let highlight = if selected {
         with_alpha(p.primary_container, 0.45)
+    } else if match_state.is_focused() {
+        with_alpha(p.tertiary_container, 0.42)
+    } else if match_state.is_matched() {
+        with_alpha(p.tertiary_container, 0.16)
     } else {
         Color::TRANSPARENT
     };
     let framed = container(outer)
         .width(Length::Fill)
+        .padding(if match_state.is_matched() { [3, 4] } else { [0, 0] })
         .style(move |_| card_style(highlight, 20.0));
     let framed: Element<'a, Message> = if selection {
         mouse_area(framed)
@@ -603,6 +990,333 @@ fn view_message_item<'a>(
     };
 
     container(framed)
+        .width(Length::Fill)
+        .padding(Padding {
+            top: if first_of_run { 8.0 } else { 2.0 },
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .into()
+}
+
+/// Computes the flush row layout `(msg_idx, width, height)` for an album of 2..=9 photos.
+fn album_grid_rows(indices: &[usize], max_bubble: f32) -> (f32, Vec<Vec<(usize, f32, f32)>>) {
+    const GAP: f32 = 3.0;
+    let n = indices.len();
+    let (base_w, raw_rows): (f32, Vec<Vec<(usize, f32, f32)>>) = match n {
+        2 => (
+            136.0 * 2.0 + GAP,
+            vec![vec![(indices[0], 136.0, 136.0), (indices[1], 136.0, 136.0)]],
+        ),
+        3 => {
+            let w = 136.0 * 2.0 + GAP;
+            (
+                w,
+                vec![
+                    vec![(indices[0], w, 148.0)],
+                    vec![(indices[1], 136.0, 136.0), (indices[2], 136.0, 136.0)],
+                ],
+            )
+        }
+        4 => (
+            136.0 * 2.0 + GAP,
+            vec![
+                vec![(indices[0], 136.0, 136.0), (indices[1], 136.0, 136.0)],
+                vec![(indices[2], 136.0, 136.0), (indices[3], 136.0, 136.0)],
+            ],
+        ),
+        5 => {
+            let w = 92.0 * 3.0 + GAP * 2.0;
+            let half = (w - GAP) / 2.0;
+            (
+                w,
+                vec![
+                    vec![(indices[0], half, 112.0), (indices[1], half, 112.0)],
+                    vec![
+                        (indices[2], 92.0, 92.0),
+                        (indices[3], 92.0, 92.0),
+                        (indices[4], 92.0, 92.0),
+                    ],
+                ],
+            )
+        }
+        6 => (
+            92.0 * 3.0 + GAP * 2.0,
+            vec![
+                vec![
+                    (indices[0], 92.0, 92.0),
+                    (indices[1], 92.0, 92.0),
+                    (indices[2], 92.0, 92.0),
+                ],
+                vec![
+                    (indices[3], 92.0, 92.0),
+                    (indices[4], 92.0, 92.0),
+                    (indices[5], 92.0, 92.0),
+                ],
+            ],
+        ),
+        7 => {
+            let w = 92.0 * 3.0 + GAP * 2.0;
+            (
+                w,
+                vec![
+                    vec![(indices[0], w, 116.0)],
+                    vec![
+                        (indices[1], 92.0, 92.0),
+                        (indices[2], 92.0, 92.0),
+                        (indices[3], 92.0, 92.0),
+                    ],
+                    vec![
+                        (indices[4], 92.0, 92.0),
+                        (indices[5], 92.0, 92.0),
+                        (indices[6], 92.0, 92.0),
+                    ],
+                ],
+            )
+        }
+        8 => {
+            let w = 92.0 * 3.0 + GAP * 2.0;
+            let half = (w - GAP) / 2.0;
+            (
+                w,
+                vec![
+                    vec![(indices[0], half, 108.0), (indices[1], half, 108.0)],
+                    vec![
+                        (indices[2], 92.0, 92.0),
+                        (indices[3], 92.0, 92.0),
+                        (indices[4], 92.0, 92.0),
+                    ],
+                    vec![
+                        (indices[5], 92.0, 92.0),
+                        (indices[6], 92.0, 92.0),
+                        (indices[7], 92.0, 92.0),
+                    ],
+                ],
+            )
+        }
+        _ => {
+            let w = 92.0 * 3.0 + GAP * 2.0;
+            let rows = indices
+                .chunks(3)
+                .map(|chunk| chunk.iter().map(|&idx| (idx, 92.0, 92.0)).collect())
+                .collect();
+            (w, rows)
+        }
+    };
+
+    let scale = (max_bubble / base_w).min(1.0);
+    if scale >= 0.999 {
+        (base_w, raw_rows)
+    } else {
+        let scaled = raw_rows
+            .into_iter()
+            .map(|r| {
+                r.into_iter()
+                    .map(|(idx, w, h)| (idx, (w * scale).floor(), (h * scale).floor()))
+                    .collect()
+            })
+            .collect();
+        ((base_w * scale).floor(), scaled)
+    }
+}
+
+/// Multi-photo M3E Album Grid bubble for 2..=9 consecutive photo-only messages.
+#[allow(clippy::too_many_arguments)]
+fn view_album_item<'a>(
+    app: &'a ZaloApp,
+    thread: &'a ThreadSummary,
+    messages: &'a [ChatMessage],
+    indices: &[usize],
+    first_of_run: bool,
+    last_of_run: bool,
+    p: M3Palette,
+    max_bubble: f32,
+    match_state: SearchMatchState<'a>,
+) -> Element<'a, Message> {
+    let is_group = thread.kind == "group";
+    let first_msg = &messages[indices[0]];
+    let last_msg = &messages[*indices.last().unwrap()];
+    let is_self = first_msg.is_self;
+
+    let container_bg = if is_self {
+        p.chat.outgoing
+    } else {
+        p.chat.incoming
+    };
+    let radius = grouped_bubble_radius(is_self, first_of_run, last_of_run);
+    let show_sender = is_group
+        && !is_self
+        && first_of_run
+        && !first_msg.from_name.is_empty()
+        && !app.settings.hide_names;
+
+    let (grid_w, layout_rows) = album_grid_rows(indices, max_bubble);
+    let row_count = layout_rows.len();
+
+    let mut grid_col = column![].spacing(3).width(Length::Fixed(grid_w));
+    for (r_idx, layout_row) in layout_rows.into_iter().enumerate() {
+        let col_count = layout_row.len();
+        let mut tile_row = row![].spacing(3);
+        for (c_idx, (msg_idx, tile_w, tile_h)) in layout_row.into_iter().enumerate() {
+            let msg = &messages[msg_idx];
+            let att = msg.attachment.as_ref();
+            let url = att.and_then(|a| a.display_image_url()).unwrap_or_default();
+            let full_url = att
+                .and_then(|a| a.remote_href())
+                .unwrap_or(url)
+                .to_string();
+            let title = att
+                .and_then(|a| a.title.clone())
+                .unwrap_or_else(|| "Photo".to_string());
+
+            let inner_r = 4.0_f32;
+            let tl = if r_idx == 0 && c_idx == 0 && !show_sender {
+                radius.top_left
+            } else {
+                inner_r
+            };
+            let tr = if r_idx == 0 && c_idx + 1 == col_count && !show_sender {
+                radius.top_right
+            } else {
+                inner_r
+            };
+            let br = if r_idx + 1 == row_count && c_idx + 1 == col_count {
+                radius.bottom_right
+            } else {
+                inner_r
+            };
+            let bl = if r_idx + 1 == row_count && c_idx == 0 {
+                radius.bottom_left
+            } else {
+                inner_r
+            };
+            let tile_radii = [tl, tr, br, bl];
+
+            let tile_visual: Element<'a, Message> = match app
+                .image_cache
+                .get(url)
+                .and_then(|b| rounded_image(b, tile_w, Some(tile_h), tile_h, tile_radii))
+            {
+                Some((handle, _)) => image::Image::new(handle)
+                    .width(Length::Fixed(tile_w))
+                    .height(Length::Fixed(tile_h))
+                    .content_fit(iced::ContentFit::Fill)
+                    .into(),
+                None => {
+                    let placeholder_r = Radius {
+                        top_left: tl,
+                        top_right: tr,
+                        bottom_right: br,
+                        bottom_left: bl,
+                    };
+                    container(svg_icon(ICON_PHOTO, 24.0, p.on_surface_variant))
+                        .width(Length::Fixed(tile_w))
+                        .height(Length::Fixed(tile_h))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(move |_| card_style(p.surface_container_high, placeholder_r))
+                        .into()
+                }
+            };
+
+            let clickable_tile = mouse_area(
+                button(tile_visual)
+                    .padding(0)
+                    .on_press(Message::OpenLightbox {
+                        url: full_url,
+                        title,
+                    })
+                    .style(|_theme, _status| button::Style::default()),
+            )
+            .on_right_press(Message::ToggleMessageActions(msg.id.clone()));
+
+            tile_row = tile_row.push(clickable_tile);
+        }
+        grid_col = grid_col.push(tile_row);
+    }
+
+    // One shared timestamp + DeliveryIcon pill at the bottom-right of the album grid.
+    let pill_bg = Color::from_rgba(0.0, 0.0, 0.0, 0.55);
+    let pill = container(bubble_footer(app, last_msg, Color::WHITE, pill_bg))
+        .padding([3, 8])
+        .style(move |_| card_style(pill_bg, 999.0));
+    let grid_with_pill: Element<'a, Message> = stack![
+        grid_col,
+        container(pill)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::End)
+            .padding(8),
+    ]
+    .into();
+
+    let mut album_inner = column![].width(Length::Fixed(grid_w));
+    if show_sender {
+        album_inner = album_inner.push(
+            container(ty::one_line(
+                ty::label_large(first_msg.from_name.as_str())
+                    .font(SEMIBOLD)
+                    .color(sender_name_color(&first_msg.from_id, p.chat.dark)),
+            ))
+            .padding(Padding {
+                top: 8.0,
+                right: 12.0,
+                bottom: 4.0,
+                left: 12.0,
+            }),
+        );
+    }
+    album_inner = album_inner.push(grid_with_pill);
+
+    let album_bubble = container(album_inner)
+        .clip(true)
+        .style(move |_| bubble_card_style(container_bg, radius, match_state, p));
+
+    let mut bubble_col = column![album_bubble]
+        .spacing(0)
+        .align_x(if is_self { Alignment::End } else { Alignment::Start });
+
+    // Surface any reactions attached to photos inside the album.
+    for &msg_idx in indices {
+        let m = &messages[msg_idx];
+        if !m.reactions.is_empty() {
+            bubble_col = bubble_col.push(
+                container(reactions_row(thread, m, p)).padding(Padding {
+                    top: 2.0,
+                    right: 10.0,
+                    bottom: 0.0,
+                    left: 10.0,
+                }),
+            );
+        }
+    }
+
+    let mut line = row![].align_y(Alignment::End).width(Length::Fill);
+    if is_self {
+        line = line.push(horizontal_space()).push(bubble_col);
+    } else {
+        if is_group {
+            let slot: Element<'a, Message> = if last_of_run {
+                avatar_widget(
+                    &first_msg.from_name,
+                    None,
+                    &first_msg.from_id,
+                    false,
+                    28.0,
+                    app.settings.hide_avatars,
+                    &p,
+                )
+            } else {
+                horizontal_space().into()
+            };
+            line = line.push(container(slot).width(Length::Fixed(36.0)));
+        }
+        line = line.push(bubble_col).push(horizontal_space());
+    }
+
+    container(line)
         .width(Length::Fill)
         .padding(Padding {
             top: if first_of_run { 8.0 } else { 2.0 },
@@ -714,6 +1428,7 @@ fn quote_block<'a>(
 }
 
 /// The bubble itself (`Bubble` / `StickerBubble`), also drawn in the focused-message overlay.
+#[allow(clippy::too_many_arguments)]
 fn bubble<'a>(
     app: &'a ZaloApp,
     thread: &'a ThreadSummary,
@@ -722,6 +1437,7 @@ fn bubble<'a>(
     last_of_run: bool,
     p: M3Palette,
     max_bubble: f32,
+    match_state: SearchMatchState<'a>,
 ) -> Element<'a, Message> {
     let is_group = thread.kind == "group";
     let is_self = msg.is_self;
@@ -762,7 +1478,7 @@ fn bubble<'a>(
                 .align_y(Alignment::End),
             )
             .padding([8, 12])
-            .style(move |_| card_style(container_bg, radius)),
+            .style(move |_| bubble_card_style(container_bg, radius, match_state, p)),
         )
         .on_press(Message::PeekMessage(msg.id.clone()))
         .into();
@@ -881,7 +1597,7 @@ fn bubble<'a>(
         if !caption.is_empty() {
             col = col.push(
                 container(text_with_footer(
-                    ty::body_large(caption).color(content).into(),
+                    highlighted_body_text(caption, content, match_state, p),
                     caption.chars().count(),
                     caption.contains('\n'),
                     bubble_footer(app, msg, meta, container_bg),
@@ -892,7 +1608,7 @@ fn bubble<'a>(
         }
         return container(col)
             .clip(true)
-            .style(move |_| card_style(container_bg, radius))
+            .style(move |_| bubble_card_style(container_bg, radius, match_state, p))
             .into();
     }
 
@@ -931,7 +1647,7 @@ fn bubble<'a>(
                     .align_y(Alignment::Center),
                 )
                 .push(container(horizontal_space()).height(Length::Fixed(4.0)))
-                .push(ty::body_large(orig).color(with_alpha(content, 0.6)))
+                .push(highlighted_body_text(orig, with_alpha(content, 0.6), match_state, p))
                 .push(container(footer).width(Length::Fill).align_x(Alignment::End));
         } else {
             inner = inner.push(text_with_footer(
@@ -945,14 +1661,14 @@ fn bubble<'a>(
     } else {
         if let Some(att) = &msg.attachment {
             inner = inner
-                .push(view_attachment(app, att, msg, content, p))
+                .push(view_attachment(app, thread, att, msg, content, p))
                 .push(container(horizontal_space()).height(Length::Fixed(4.0)));
         }
         let body_text = msg.text.trim_end();
         let body: Element<'a, Message> = if body_text.is_empty() {
             horizontal_space().width(Length::Fixed(0.0)).into()
         } else {
-            ty::body_large(body_text).color(content).into()
+            highlighted_body_text(body_text, content, match_state, p)
         };
         inner = inner.push(text_with_footer(
             body,
@@ -1005,7 +1721,7 @@ fn bubble<'a>(
     container(inner)
         .padding([8, 12])
         .max_width(max_bubble)
-        .style(move |_| card_style(container_bg, radius))
+        .style(move |_| bubble_card_style(container_bg, radius, match_state, p))
         .into()
 }
 
@@ -1192,7 +1908,17 @@ fn focused_message_overlay<'a>(
     }
 
     col = col.push(opaque(
-        container(bubble(app, thread, msg, true, true, p, max_bubble.min(310.0))).style(
+        container(bubble(
+            app,
+            thread,
+            msg,
+            true,
+            true,
+            p,
+            max_bubble.min(310.0),
+            SearchMatchState::None,
+        ))
+        .style(
             move |_| container::Style {
                 shadow: Shadow {
                     color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
@@ -1378,12 +2104,17 @@ fn attachment_card<'a>(
 
 fn view_attachment<'a>(
     app: &'a ZaloApp,
+    thread: &'a ThreadSummary,
     att: &'a Attachment,
     msg: &'a ChatMessage,
     fg: Color,
     p: M3Palette,
 ) -> Element<'a, Message> {
-    let kind = att.kind.as_deref().unwrap_or("");
+    let kind = if att.kind.as_deref() == Some("call") || att.call.is_some() {
+        "call"
+    } else {
+        att.kind.as_deref().unwrap_or("")
+    };
     let sub = with_alpha(fg, 0.72);
     match kind {
         "photo" | "gif" | "sticker" | "video" => {
@@ -1554,7 +2285,8 @@ fn view_attachment<'a>(
             let call = att.call.as_ref();
             let video = call.is_some_and(|c| c.video);
             let missed = call.is_some_and(|c| c.missed);
-            let label = match (video, missed, msg.is_self) {
+            let outgoing = call.map_or(msg.is_self, |c| c.outgoing || msg.is_self);
+            let label = match (video, missed, outgoing) {
                 (true, true, _) => "Missed video call",
                 (false, true, _) => "Missed voice call",
                 (true, false, true) => "Outgoing video call",
@@ -1563,18 +2295,56 @@ fn view_attachment<'a>(
                 (false, false, false) => "Incoming voice call",
             };
             let tint = if missed { p.error } else { fg };
-            row![
-                container(svg_icon(if video { ICON_VIDEOCAM } else { ICON_CALL }, 20.0, tint))
+            let call_icon = if video { ICON_VIDEOCAM } else { ICON_CALL };
+
+            let mut info_col = column![ty::body_medium(label).font(MEDIUM).color(tint)].spacing(1);
+            if let Some(dur_ms) = att.duration.filter(|&d| d > 0) {
+                let secs = if dur_ms > 3_600 * 10 {
+                    (dur_ms / 1000) as u64
+                } else {
+                    dur_ms as u64
+                };
+                info_col = info_col.push(ty::label_small(format_duration_secs(secs)).color(sub));
+            }
+
+            let header = row![
+                container(svg_icon(call_icon, 20.0, tint))
                     .width(Length::Fixed(36.0))
                     .height(Length::Fixed(36.0))
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center)
                     .style(move |_| card_style(with_alpha(fg, 0.12), 999.0)),
-                ty::body_medium(label).font(MEDIUM).color(tint),
+                info_col,
             ]
             .spacing(10)
-            .align_y(Alignment::Center)
-            .into()
+            .align_y(Alignment::Center);
+
+            if thread.kind == "user" {
+                let call_back_btn = button(
+                    row![
+                        svg_icon(call_icon, 16.0, p.on_secondary_container),
+                        ty::label_medium("Call back")
+                            .font(MEDIUM)
+                            .color(p.on_secondary_container)
+                            .wrapping(Wrapping::None),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 12])
+                .on_press(Message::StartCall {
+                    user_id: thread.id.clone(),
+                    video,
+                })
+                .style(tonal_button_style(p, false));
+
+                attachment_card(
+                    column![header, call_back_btn].spacing(8),
+                    fg,
+                )
+            } else {
+                header.into()
+            }
         }
         "poll" => {
             if let Some(pref) = &att.poll {
@@ -2108,8 +2878,9 @@ fn view_composer<'a>(
                         panel_tint(matches!(app.composer_panel, ComposerPanel::Emoji)),
                     )),
                 text_input("Message", &app.composer_text)
+                    .id(text_input::Id::new(COMPOSER_INPUT_ID))
                     .on_input(Message::ComposerTextChanged)
-                    .on_submit(Message::SendMessage)
+                    .on_submit(Message::ComposerSubmit)
                     .size(15.5)
                     .padding([13, 0])
                     .style(bare_input_style(p)),
@@ -2230,3 +3001,156 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{Attachment, Quote};
+
+    fn photo_msg(id: &str, from_id: &str, is_self: bool, ts: i64) -> ChatMessage {
+        ChatMessage {
+            id: id.to_string(),
+            from_id: from_id.to_string(),
+            is_self,
+            ts,
+            attachment: Some(Attachment {
+                kind: Some("photo".to_string()),
+                thumb: Some(format!("https://cdn.example/{id}.jpg")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn text_msg(id: &str, text: &str, ts: i64) -> ChatMessage {
+        ChatMessage {
+            id: id.to_string(),
+            from_id: "u1".to_string(),
+            ts,
+            text: text.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn album_grouping_merges_consecutive_photos_and_splits_at_9() {
+        let base = 1_700_000_000_000i64;
+        // 11 consecutive photo-only messages within 1s each -> Album(0..9) + Album(9..11)
+        let msgs: Vec<ChatMessage> = (0..11)
+            .map(|i| photo_msg(&format!("p{i}"), "u1", false, base + i as i64 * 1_000))
+            .collect();
+        let flags = compute_bubble_grouping(&msgs);
+        let items = group_messages_for_display(&msgs, &flags, true);
+
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], MessageDisplayItem::Album((0..9).collect()));
+        assert_eq!(items[1], MessageDisplayItem::Album(vec![9, 10]));
+        assert_eq!(display_row_for_message(&items, 4), Some(0));
+        assert_eq!(display_row_for_message(&items, 10), Some(1));
+    }
+
+    #[test]
+    fn album_grouping_respects_10s_gap_sender_caption_quote_and_recall() {
+        let base = 1_700_000_000_000i64;
+        let mut captioned = photo_msg("p2", "u1", false, base + 2_000);
+        captioned.text = "Look at this!".to_string();
+
+        let mut recalled = photo_msg("p5", "u1", false, base + 5_000);
+        recalled.recalled = true;
+
+        let mut quoted = photo_msg("p6", "u1", false, base + 6_000);
+        quoted.quote = Some(Quote {
+            msg_id: "p0".to_string(),
+            ..Default::default()
+        });
+
+        let msgs = vec![
+            photo_msg("p0", "u1", false, base),
+            photo_msg("p1", "u1", false, base + 1_000),        // pairs with p0 -> Album([0, 1])
+            captioned,                                         // caption breaks album -> Single(2)
+            photo_msg("p3", "u1", false, base + 3_000),        // alone before >10s gap -> Single(3)
+            photo_msg("p4", "u1", false, base + 15_000),       // >10s after p3 -> Single(4)
+            recalled,                                          // recalled -> Single(5)
+            quoted,                                            // quoted -> Single(6)
+            photo_msg("p7", "u2", false, base + 16_000),       // different sender -> Single(7)
+            photo_msg("p8", "me", true, base + 17_000),        // self photo 1
+            photo_msg("p9", "me", true, base + 22_000),        // self photo 2 (within 10s) -> Album([8, 9])
+        ];
+        let flags = compute_bubble_grouping(&msgs);
+        let items = group_messages_for_display(&msgs, &flags, true);
+
+        assert_eq!(
+            items,
+            vec![
+                MessageDisplayItem::Album(vec![0, 1]),
+                MessageDisplayItem::Single(2),
+                MessageDisplayItem::Single(3),
+                MessageDisplayItem::Single(4),
+                MessageDisplayItem::Single(5),
+                MessageDisplayItem::Single(6),
+                MessageDisplayItem::Single(7),
+                MessageDisplayItem::Album(vec![8, 9]),
+            ]
+        );
+
+        // When allow_albums is false (e.g., multi-select), every message stays individual.
+        let flat = group_messages_for_display(&msgs, &flags, false);
+        assert_eq!(flat.len(), msgs.len());
+        assert!(flat.iter().all(|it| matches!(it, MessageDisplayItem::Single(_))));
+    }
+
+    #[test]
+    fn album_grid_rows_cover_all_counts_2_through_9() {
+        for count in 2..=9usize {
+            let indices: Vec<usize> = (0..count).collect();
+            let (grid_w, rows) = album_grid_rows(&indices, 560.0);
+            let total_tiles: usize = rows.iter().map(Vec::len).sum();
+            assert_eq!(total_tiles, count);
+            assert!(grid_w > 200.0 && grid_w <= 290.0);
+        }
+    }
+
+    #[test]
+    fn in_chat_search_matches_vietnamese_diacritics_and_attachments() {
+        let base = 1_700_000_000_000i64;
+        let mut file_msg = text_msg("m3", "", base + 3_000);
+        file_msg.attachment = Some(Attachment {
+            kind: Some("file".to_string()),
+            title: Some("Báo cáo Tiếng Việt.pdf".to_string()),
+            ..Default::default()
+        });
+        let mut recalled_msg = text_msg("m4", "", base + 4_000);
+        recalled_msg.recalled = true;
+        recalled_msg.recalled_text = Some("Hẹn gặp Đức nhé".to_string());
+
+        let msgs = vec![
+            text_msg("m0", "Chào Nguyễn Đức", base),
+            text_msg("m1", "Hello world", base + 1_000),
+            text_msg("m2", "Đức ăn cơm chưa?", base + 2_000),
+            file_msg,
+            recalled_msg,
+        ];
+
+        assert!(compute_in_chat_search_matches(&msgs, "   ").is_empty());
+        assert_eq!(compute_in_chat_search_matches(&msgs, "duc"), vec![0, 2, 4]);
+        assert_eq!(compute_in_chat_search_matches(&msgs, "tieng viet"), vec![3]);
+        assert!(compute_in_chat_search_matches(&msgs, "nonexistent").is_empty());
+    }
+
+    #[test]
+    fn search_cursor_stepping_and_anchor_bottom_scroll_offset() {
+        // Wrap-around stepping on 4 matches
+        assert_eq!(step_search_cursor(3, 4, false), 2);
+        assert_eq!(step_search_cursor(0, 4, false), 3);
+        assert_eq!(step_search_cursor(3, 4, true), 0);
+        assert_eq!(step_search_cursor(1, 4, true), 2);
+        assert_eq!(step_search_cursor(0, 0, true), 0);
+
+        // Anchor-bottom relative scroll offset: newest (bottom) = 0.0, oldest (top) = 1.0
+        assert!((compute_anchor_bottom_relative_y(9, 10) - 0.0).abs() < 1e-5);
+        assert!((compute_anchor_bottom_relative_y(0, 10) - 1.0).abs() < 1e-5);
+        assert!((compute_anchor_bottom_relative_y(5, 11) - 0.5).abs() < 1e-5);
+        assert!((compute_anchor_bottom_relative_y(0, 1) - 0.0).abs() < 1e-5);
+    }
+}
+
