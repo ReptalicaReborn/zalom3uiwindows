@@ -35,6 +35,13 @@ fn main() {
         },
     };
 
+    let start_minimized = std::env::args()
+        .skip(1)
+        .any(|arg| matches!(arg.as_str(), "--minimized" | "-m" | "--tray"));
+    if start_minimized {
+        tracing::info!("Starting Zalỏ minimized in Eco Tray (--minimized).");
+    }
+
     // The backend (EmbeddedCore, relay server, HTTP, call media) runs on tokio. Entering the
     // runtime on the main thread lets code there call `tokio::spawn` directly, as it did under iced.
     let _tokio = ui::runtime::tokio_runtime().enter();
@@ -43,8 +50,8 @@ fn main() {
         .with_assets(ui::icons::AppAssets)
         // Closing the window can hide the app to the tray (eco tray mode); the app quits itself.
         .with_quit_mode(gpui_kit::QuitMode::Explicit)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
-            ui::launch(cx);
+            ui::launch_with_options(cx, start_minimized);
         });
 }

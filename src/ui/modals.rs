@@ -15,13 +15,15 @@ use gpui_kit::{
 };
 
 use crate::ui::icons::{
-    svg_icon, svg_icon_rotated, ICON_CHECK, ICON_CLOSE, ICON_FINGERPRINT, ICON_LOCK, ICON_SYNC,
+    svg_icon, svg_icon_rotated, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_COPY,
+    ICON_FINGERPRINT, ICON_LOCK, ICON_SYNC,
 };
 use crate::ui::motion::{self, Enter};
 use crate::ui::theme::{Color, M3Palette};
 use crate::ui::typography as ty;
 use crate::ui::widgets::{
-    self, avatar, button, col, dialog, divider, icon_button, pressable, row, scroll_area, ButtonKind,
+    self, avatar, button, button_with_icon, col, dialog, divider, icon_button, pressable, row,
+    scroll_area, ButtonKind,
 };
 use crate::ui::{ActiveModal, ContactsTab, HelloPurpose, InputOptions, Message, ZaloApp};
 use crate::utils::format_clock;
@@ -953,12 +955,51 @@ fn lightbox(
 ) -> AnyElement {
     let t = progress.clamp(0.0, 1.0);
     let white = Color::from_rgba(1.0, 1.0, 1.0, 1.0);
+    let zoom = app.lightbox_zoom.clamp(1.0, 3.0);
+    let zoom_pct = (zoom * 100.0).round() as i32;
+    let can_zoom_out = zoom > 1.01;
+    let can_zoom_in = zoom < 2.99;
+
+    let gallery_len = app.lightbox_gallery.len();
+    let has_gallery = gallery_len > 1;
+    let current_index = if has_gallery {
+        app.lightbox_index.min(gallery_len - 1)
+    } else {
+        0
+    };
+    let has_prev = has_gallery && current_index > 0;
+    let has_next = has_gallery && current_index + 1 < gallery_len;
 
     let picture: AnyElement = match app.image(url) {
-        Some(image) => img(ImageSource::Render(image))
-            .size_full()
-            .object_fit(ObjectFit::Contain)
-            .into_any_element(),
+        Some(image) => {
+            if zoom > 1.01 {
+                let base_w = (app.window_width - 32.0).max(320.0);
+                let base_h = (app.window_height - 168.0).max(240.0);
+                div()
+                    .id("lightbox-zoom-scroll")
+                    .size_full()
+                    .overflow_scroll()
+                    .child(
+                        div()
+                            .w(px(base_w * zoom))
+                            .h(px(base_h * zoom))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(ImageSource::Render(image))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                img(ImageSource::Render(image))
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            }
+        }
         None => col()
             .size_full()
             .items_center()
@@ -969,20 +1010,169 @@ fn lightbox(
             .into_any_element(),
     };
 
-    let top = row()
+    let zoom_controls = row()
+        .flex_none()
+        .h(px(36.0))
+        .px(px(4.0))
+        .rounded_full()
+        .bg(white.alpha(0.14))
+        .gap(px(2.0))
+        .child(
+            pressable("lightbox-zoom-out", white)
+                .radius(16.0)
+                .motion(app.motion())
+                .size(px(32.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .disabled(!can_zoom_out)
+                .on_click_msg(Message::LightboxZoom(-0.25), cx)
+                .child(ty::title_medium("\u{2212}").text_color(white)),
+        )
+        .child(
+            pressable("lightbox-zoom-reset", white)
+                .radius(14.0)
+                .motion(app.motion())
+                .h(px(32.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click_msg(Message::LightboxZoom(0.0), cx)
+                .child(
+                    ty::label_medium(format!("{zoom_pct}%"))
+                        .text_color(white)
+                        .font_weight(ty::MEDIUM)
+                        .whitespace_nowrap(),
+                ),
+        )
+        .child(
+            pressable("lightbox-zoom-in", white)
+                .radius(16.0)
+                .motion(app.motion())
+                .size(px(32.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .disabled(!can_zoom_in)
+                .on_click_msg(Message::LightboxZoom(0.25), cx)
+                .child(ty::title_medium("+").text_color(white)),
+        );
+
+    let mut top = row()
         .w_full()
         .flex_none()
         .h(px(64.0))
-        .px(px(8.0))
+        .px(px(12.0))
         .gap(px(8.0))
         .child(icon_button("lightbox-close", ICON_CLOSE, white, p, Message::CloseModal, cx))
-        .child(ty::title_medium(title.to_string()).text_color(white).flex_1().min_w(px(0.0)).truncate());
+        .child(
+            ty::title_medium(title.to_string())
+                .text_color(white)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate(),
+        );
+    if has_gallery {
+        top = top.child(
+            div()
+                .h(px(30.0))
+                .px(px(12.0))
+                .rounded_full()
+                .bg(white.alpha(0.14))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .child(
+                    ty::label_medium(format!("{} / {}", current_index + 1, gallery_len))
+                        .text_color(white)
+                        .font_weight(ty::MEDIUM)
+                        .whitespace_nowrap(),
+                ),
+        );
+    }
+    top = top.child(zoom_controls);
+
+    let mut stage = div()
+        .relative()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .child(
+            div()
+                .size_full()
+                .p(px(16.0 + (1.0 - t) * 56.0))
+                .child(picture),
+        );
+    if has_prev {
+        stage = stage.child(
+            div()
+                .absolute()
+                .left(px(16.0))
+                .top_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .child(
+                    pressable("lightbox-prev", white)
+                        .surface(Color::from_rgba(0.0, 0.0, 0.0, 0.52))
+                        .border_1()
+                        .border_color(white.alpha(0.24))
+                        .radius(24.0)
+                        .pressed_radius(16.0)
+                        .motion(app.motion())
+                        .size(px(48.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click_msg(Message::LightboxStep(-1), cx)
+                        .child(svg_icon_rotated(ICON_CHEVRON_RIGHT, 28.0, white, 0.5)),
+                ),
+        );
+    }
+    if has_next {
+        stage = stage.child(
+            div()
+                .absolute()
+                .right(px(16.0))
+                .top_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .child(
+                    pressable("lightbox-next", white)
+                        .surface(Color::from_rgba(0.0, 0.0, 0.0, 0.52))
+                        .border_1()
+                        .border_color(white.alpha(0.24))
+                        .radius(24.0)
+                        .pressed_radius(16.0)
+                        .motion(app.motion())
+                        .size(px(48.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click_msg(Message::LightboxStep(1), cx)
+                        .child(svg_icon(ICON_CHEVRON_RIGHT, 28.0, white)),
+                ),
+        );
+    }
+
     let bottom = row()
         .w_full()
         .flex_none()
         .h(px(72.0))
         .justify_center()
         .gap(px(12.0))
+        .child(button_with_icon(
+            "lightbox-copy",
+            Some(ICON_COPY),
+            "Copy image",
+            ButtonKind::Tonal,
+            p,
+            Message::CopyImageToClipboard(url.to_string()),
+            cx,
+        ))
         .child(button(
             "lightbox-save",
             "Save to disk",
@@ -1022,14 +1212,7 @@ fn lightbox(
                 .opacity(t)
                 .child(top)
                 // The picture fades in and grows into place: the padding shrinks as it enters.
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .w_full()
-                        .p(px(16.0 + (1.0 - t) * 56.0))
-                        .child(picture),
-                )
+                .child(stage)
                 .child(bottom),
         )
         .into_any_element()

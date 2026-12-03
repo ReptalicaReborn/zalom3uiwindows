@@ -6,7 +6,7 @@
 //! snapshots for smooth UI rendering.
 
 use std::io::Cursor;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,13 +32,28 @@ pub struct DecodedAudio {
 }
 
 /// UI-facing snapshot of inline voice playback state.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoicePlaybackSnapshot {
     pub msg_id: Option<String>,
     pub playing: bool,
     pub loading: bool,
     pub position_ms: u64,
     pub duration_ms: u64,
+    /// Playback speed percentage (`100` = 1.0×, `150` = 1.5×, `200` = 2.0×).
+    pub speed_x100: u32,
+}
+
+impl Default for VoicePlaybackSnapshot {
+    fn default() -> Self {
+        Self {
+            msg_id: None,
+            playing: false,
+            loading: false,
+            position_ms: 0,
+            duration_ms: 0,
+            speed_x100: 100,
+        }
+    }
 }
 
 /// Decodes raw audio bytes (M4A/AAC, MP3, WAV, OGG/Vorbis) into mono `f32` PCM.
@@ -193,10 +208,27 @@ pub fn resample_linear_f32(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f
     out
 }
 
+/// Samples `pcm` at fractional frame position `pos` using linear interpolation.
+/// Returns `None` once `pos` reaches or passes the end of `pcm`.
+pub fn sample_linear_at(pcm: &[f32], pos: f64) -> Option<f32> {
+    if pcm.is_empty() || !pos.is_finite() || pos < 0.0 {
+        return None;
+    }
+    let idx = pos as usize;
+    if idx >= pcm.len() {
+        return None;
+    }
+    let frac = (pos - idx as f64) as f32;
+    let s0 = pcm[idx];
+    let s1 = pcm.get(idx + 1).copied().unwrap_or(s0);
+    Some(s0 + (s1 - s0) * frac)
+}
+
 struct ActiveMeta {
     msg_id: Option<String>,
     loading: bool,
     duration_ms: u64,
+    total_frames: usize,
 }
 
 /// Thread-safe inline voice message playback controller.
@@ -206,6 +238,12 @@ pub struct VoicePlayer {
     playing: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     position_ms: Arc<AtomicU64>,
+    /// Playback speed percentage (`100` = 1.0×, `150` = 1.5×, `200` = 2.0×).
+    speed_x100: Arc<AtomicU32>,
+    /// Lock-free fractional sample cursor stored as `f64::to_bits()`.
+    cursor_bits: Arc<AtomicU64>,
+    /// Set only when playback reaches end-of-stream naturally (never on manual `stop()` or preemption).
+    finished_msg_id: Mutex<Option<String>>,
 }
 
 impl Default for VoicePlayer {
@@ -221,11 +259,15 @@ impl VoicePlayer {
                 msg_id: None,
                 loading: false,
                 duration_ms: 0,
+                total_frames: 0,
             }),
             generation: Arc::new(AtomicU64::new(0)),
             playing: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
             position_ms: Arc::new(AtomicU64::new(0)),
+            speed_x100: Arc::new(AtomicU32::new(100)),
+            cursor_bits: Arc::new(AtomicU64::new(0.0_f64.to_bits())),
+            finished_msg_id: Mutex::new(None),
         }
     }
 
@@ -238,13 +280,75 @@ impl VoicePlayer {
             .unwrap_or((None, false, 0));
         let playing = self.playing.load(Ordering::Relaxed) && !self.paused.load(Ordering::Relaxed);
         let position_ms = self.position_ms.load(Ordering::Relaxed).min(duration_ms.max(1));
+        let speed_x100 = self.speed_x100.load(Ordering::Relaxed);
         VoicePlaybackSnapshot {
             msg_id,
             playing,
             loading,
             position_ms: if duration_ms == 0 { 0 } else { position_ms },
             duration_ms,
+            speed_x100,
         }
+    }
+
+    /// Returns the current playback speed percentage (`100`, `150`, or `200`).
+    pub fn speed_x100(&self) -> u32 {
+        self.speed_x100.load(Ordering::Relaxed)
+    }
+
+    /// Cycles playback speed through `100` (1×) → `150` (1.5×) → `200` (2×) → `100`
+    /// and returns the new speed percentage. Takes effect live without restarting the stream.
+    pub fn cycle_speed(&self) -> u32 {
+        let mut cur = self.speed_x100.load(Ordering::SeqCst);
+        loop {
+            let next = match cur {
+                100 => 150,
+                150 => 200,
+                _ => 100,
+            };
+            match self
+                .speed_x100
+                .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Seeks the active voice note to `fraction` (`0.0..=1.0`) if `msg_id` matches and is loaded.
+    /// Returns `true` if the seek was applied.
+    pub fn seek_fraction(&self, msg_id: &str, fraction: f32) -> bool {
+        if !self.playing.load(Ordering::SeqCst) {
+            return false;
+        }
+        let (total_frames, duration_ms) = match self.meta.lock() {
+            Ok(m) if m.msg_id.as_deref() == Some(msg_id) && !m.loading => {
+                (m.total_frames, m.duration_ms)
+            }
+            _ => return false,
+        };
+        let frac = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let target_pos = ((total_frames as f64) * (frac as f64)).clamp(0.0, total_frames as f64);
+        let target_ms = ((duration_ms as f64) * (frac as f64))
+            .round()
+            .clamp(0.0, duration_ms as f64) as u64;
+        self.cursor_bits.store(target_pos.to_bits(), Ordering::SeqCst);
+        self.position_ms.store(target_ms, Ordering::SeqCst);
+        true
+    }
+
+    /// Consumes the `msg_id` of the voice message that most recently finished playing naturally.
+    /// Returns `None` if nothing ended naturally (manual `stop()` or preemption never sets this).
+    pub fn take_finished_msg_id(&self) -> Option<String> {
+        self.finished_msg_id
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 
     /// Marks `msg_id` as loading (stopping any previous audio). Returns its generation token.
@@ -253,10 +357,15 @@ impl VoicePlayer {
         self.playing.store(false, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
         self.position_ms.store(0, Ordering::SeqCst);
+        self.cursor_bits.store(0.0_f64.to_bits(), Ordering::SeqCst);
+        if let Ok(mut fin) = self.finished_msg_id.lock() {
+            *fin = None;
+        }
         if let Ok(mut m) = self.meta.lock() {
             m.msg_id = Some(msg_id);
             m.loading = true;
             m.duration_ms = fallback_duration_ms;
+            m.total_frames = 0;
         }
         gen
     }
@@ -269,10 +378,12 @@ impl VoicePlayer {
         self.playing.store(false, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
         self.position_ms.store(0, Ordering::SeqCst);
+        self.cursor_bits.store(0.0_f64.to_bits(), Ordering::SeqCst);
         if let Ok(mut m) = self.meta.lock() {
             m.msg_id = None;
             m.loading = false;
             m.duration_ms = 0;
+            m.total_frames = 0;
         }
     }
 
@@ -297,10 +408,15 @@ impl VoicePlayer {
         self.playing.store(false, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
         self.position_ms.store(0, Ordering::SeqCst);
+        self.cursor_bits.store(0.0_f64.to_bits(), Ordering::SeqCst);
+        if let Ok(mut fin) = self.finished_msg_id.lock() {
+            *fin = None;
+        }
         if let Ok(mut m) = self.meta.lock() {
             m.msg_id = None;
             m.loading = false;
             m.duration_ms = 0;
+            m.total_frames = 0;
         }
     }
 
@@ -341,12 +457,15 @@ impl VoicePlayer {
         ));
         let total_frames = pcm.len();
         let duration_ms = audio.duration_ms;
+        let finished_id = msg_id.clone();
 
         if let Ok(mut m) = self.meta.lock() {
             m.msg_id = Some(msg_id);
             m.loading = false;
             m.duration_ms = duration_ms;
+            m.total_frames = total_frames;
         }
+        self.cursor_bits.store(0.0_f64.to_bits(), Ordering::SeqCst);
         self.position_ms.store(0, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
         self.playing.store(true, Ordering::SeqCst);
@@ -355,19 +474,21 @@ impl VoicePlayer {
         let playing = Arc::clone(&self.playing);
         let paused = Arc::clone(&self.paused);
         let position_ms = Arc::clone(&self.position_ms);
+        let speed_x100 = Arc::clone(&self.speed_x100);
+        let cursor_bits = Arc::clone(&self.cursor_bits);
         let this = Arc::clone(self);
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         std::thread::Builder::new()
             .name("zalo-voice-player".to_string())
             .spawn(move || {
-                let cursor = Arc::new(AtomicU64::new(0));
                 let finished = Arc::new(AtomicBool::new(false));
 
                 let build_res = match sample_format {
                     SampleFormat::F32 => {
                         let pcm = Arc::clone(&pcm);
-                        let cursor = Arc::clone(&cursor);
+                        let cursor_bits = Arc::clone(&cursor_bits);
+                        let speed_x100 = Arc::clone(&speed_x100);
                         let paused = Arc::clone(&paused);
                         let generation = Arc::clone(&generation);
                         let position_ms = Arc::clone(&position_ms);
@@ -383,7 +504,8 @@ impl VoicePlayer {
                                     gen,
                                     &generation,
                                     &paused,
-                                    &cursor,
+                                    &speed_x100,
+                                    &cursor_bits,
                                     &position_ms,
                                     &finished,
                                     |s| s.clamp(-1.0, 1.0),
@@ -396,7 +518,8 @@ impl VoicePlayer {
                     }
                     SampleFormat::I16 => {
                         let pcm = Arc::clone(&pcm);
-                        let cursor = Arc::clone(&cursor);
+                        let cursor_bits = Arc::clone(&cursor_bits);
+                        let speed_x100 = Arc::clone(&speed_x100);
                         let paused = Arc::clone(&paused);
                         let generation = Arc::clone(&generation);
                         let position_ms = Arc::clone(&position_ms);
@@ -412,7 +535,8 @@ impl VoicePlayer {
                                     gen,
                                     &generation,
                                     &paused,
-                                    &cursor,
+                                    &speed_x100,
+                                    &cursor_bits,
                                     &position_ms,
                                     &finished,
                                     |s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16,
@@ -425,7 +549,8 @@ impl VoicePlayer {
                     }
                     SampleFormat::U16 => {
                         let pcm = Arc::clone(&pcm);
-                        let cursor = Arc::clone(&cursor);
+                        let cursor_bits = Arc::clone(&cursor_bits);
+                        let speed_x100 = Arc::clone(&speed_x100);
                         let paused = Arc::clone(&paused);
                         let generation = Arc::clone(&generation);
                         let position_ms = Arc::clone(&position_ms);
@@ -441,7 +566,8 @@ impl VoicePlayer {
                                     gen,
                                     &generation,
                                     &paused,
-                                    &cursor,
+                                    &speed_x100,
+                                    &cursor_bits,
                                     &position_ms,
                                     &finished,
                                     |s| ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16,
@@ -476,12 +602,16 @@ impl VoicePlayer {
                 // Wait until playback reaches end-of-buffer or is preempted by a new generation.
                 while generation.load(Ordering::SeqCst) == gen
                     && !finished.load(Ordering::SeqCst)
-                    && (cursor.load(Ordering::Relaxed) as usize) < total_frames
+                    && f64::from_bits(cursor_bits.load(Ordering::Relaxed)) < total_frames as f64
                 {
                     std::thread::sleep(Duration::from_millis(40));
                 }
+                let ended_naturally = generation.load(Ordering::SeqCst) == gen
+                    && (finished.load(Ordering::SeqCst)
+                        || f64::from_bits(cursor_bits.load(Ordering::Relaxed))
+                            >= total_frames as f64);
                 // Let the final audio buffer drain briefly when ending naturally.
-                if generation.load(Ordering::SeqCst) == gen && finished.load(Ordering::SeqCst) {
+                if ended_naturally {
                     std::thread::sleep(Duration::from_millis(80));
                 }
                 drop(stream);
@@ -490,10 +620,17 @@ impl VoicePlayer {
                     playing.store(false, Ordering::SeqCst);
                     paused.store(false, Ordering::SeqCst);
                     position_ms.store(0, Ordering::SeqCst);
+                    cursor_bits.store(0.0_f64.to_bits(), Ordering::SeqCst);
                     if let Ok(mut m) = this.meta.lock() {
                         m.msg_id = None;
                         m.loading = false;
                         m.duration_ms = 0;
+                        m.total_frames = 0;
+                    }
+                    if ended_naturally {
+                        if let Ok(mut fin) = this.finished_msg_id.lock() {
+                            *fin = Some(finished_id);
+                        }
                     }
                 }
             })
@@ -514,7 +651,8 @@ fn fill_output<T: Copy>(
     gen: u64,
     generation: &AtomicU64,
     paused: &AtomicBool,
-    cursor: &AtomicU64,
+    speed_x100: &AtomicU32,
+    cursor_bits: &AtomicU64,
     position_ms: &AtomicU64,
     finished: &AtomicBool,
     convert: impl Fn(f32) -> T,
@@ -526,20 +664,34 @@ fn fill_output<T: Copy>(
         return;
     }
 
-    let mut pos = cursor.load(Ordering::Relaxed) as usize;
+    let start_bits = cursor_bits.load(Ordering::Acquire);
+    let mut pos = f64::from_bits(start_bits);
+    if !pos.is_finite() || pos < 0.0 {
+        pos = 0.0;
+    }
+    let step = (speed_x100.load(Ordering::Relaxed).clamp(50, 400) as f64) / 100.0;
+
     for frame in out.chunks_mut(ch) {
-        if pos < pcm.len() {
-            let v = convert(pcm[pos]);
+        if let Some(sample) = sample_linear_at(pcm, pos) {
+            let v = convert(sample);
             frame.fill(v);
-            pos += 1;
+            pos += step;
         } else {
             frame.fill(silence);
             finished.store(true, Ordering::Relaxed);
         }
     }
-    cursor.store(pos as u64, Ordering::Relaxed);
-    if dst_rate > 0 {
-        position_ms.store((pos as u64 * 1000) / dst_rate as u64, Ordering::Relaxed);
+
+    let clamped_pos = pos.min(pcm.len() as f64);
+    let end_bits = clamped_pos.to_bits();
+    if generation.load(Ordering::Acquire) == gen
+        && cursor_bits
+            .compare_exchange(start_bits, end_bits, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        && dst_rate > 0
+    {
+        let ms = ((clamped_pos * 1000.0) / dst_rate as f64) as u64;
+        position_ms.store(ms, Ordering::Relaxed);
     }
 }
 
@@ -571,6 +723,20 @@ mod tests {
             out.extend_from_slice(&sample.to_le_bytes());
         }
         out
+    }
+
+    /// Primes a `VoicePlayer` as actively playing in-memory without opening an OS audio device.
+    fn prime_active(player: &VoicePlayer, msg_id: &str, duration_ms: u64, total_frames: usize) {
+        if let Ok(mut m) = player.meta.lock() {
+            m.msg_id = Some(msg_id.to_string());
+            m.loading = false;
+            m.duration_ms = duration_ms;
+            m.total_frames = total_frames;
+        }
+        player.cursor_bits.store(0.0_f64.to_bits(), Ordering::SeqCst);
+        player.position_ms.store(0, Ordering::SeqCst);
+        player.paused.store(false, Ordering::SeqCst);
+        player.playing.store(true, Ordering::SeqCst);
     }
 
     #[test]
@@ -615,5 +781,153 @@ mod tests {
 
         assert_eq!(infer_audio_extension("https://cdn.zalo.me/v/voice.m4a?sig=1"), Some("m4a"));
         assert_eq!(infer_audio_extension("https://cdn.zalo.me/v/audio.mp3"), Some("mp3"));
+    }
+
+    #[test]
+    fn snapshot_default_speed_is_100() {
+        let snap = VoicePlaybackSnapshot::default();
+        assert_eq!(snap.speed_x100, 100);
+        assert_eq!(snap.msg_id, None);
+        assert!(!snap.playing);
+        assert!(!snap.loading);
+    }
+
+    #[test]
+    fn cycle_speed_rotates_100_150_200_100() {
+        let player = VoicePlayer::new();
+        assert_eq!(player.snapshot().speed_x100, 100);
+        assert_eq!(player.cycle_speed(), 150);
+        assert_eq!(player.snapshot().speed_x100, 150);
+        assert_eq!(player.cycle_speed(), 200);
+        assert_eq!(player.snapshot().speed_x100, 200);
+        assert_eq!(player.cycle_speed(), 100);
+        assert_eq!(player.snapshot().speed_x100, 100);
+    }
+
+    #[test]
+    fn seek_fraction_updates_cursor_and_clamps_bounds() {
+        let player = VoicePlayer::new();
+        // Inactive player ignores seek.
+        assert!(!player.seek_fraction("m1", 0.5));
+
+        // Loading player ignores seek.
+        let _gen = player.begin_loading("m1".to_string(), 10_000);
+        assert!(!player.seek_fraction("m1", 0.5));
+
+        // Active player accepts seek for matching msg_id and rejects mismatched msg_id.
+        prime_active(&player, "m1", 10_000, 480_000);
+        assert!(!player.seek_fraction("other", 0.5));
+
+        assert!(player.seek_fraction("m1", 0.5));
+        assert_eq!(player.snapshot().position_ms, 5_000);
+        assert!((f64::from_bits(player.cursor_bits.load(Ordering::SeqCst)) - 240_000.0).abs() < 1e-6);
+
+        // Out-of-bounds fractions clamp cleanly to 0.0..=1.0.
+        assert!(player.seek_fraction("m1", -0.4));
+        assert_eq!(player.snapshot().position_ms, 0);
+        assert_eq!(f64::from_bits(player.cursor_bits.load(Ordering::SeqCst)), 0.0);
+
+        assert!(player.seek_fraction("m1", 2.5));
+        assert_eq!(player.snapshot().position_ms, 10_000);
+        assert!((f64::from_bits(player.cursor_bits.load(Ordering::SeqCst)) - 480_000.0).abs() < 1e-6);
+
+        // Non-finite input safely clamps to 0.
+        assert!(player.seek_fraction("m1", f32::NAN));
+        assert_eq!(player.snapshot().position_ms, 0);
+        assert_eq!(f64::from_bits(player.cursor_bits.load(Ordering::SeqCst)), 0.0);
+    }
+
+    #[test]
+    fn sample_linear_at_interpolates_and_bounds() {
+        let pcm = [0.0_f32, 0.4, 1.0, 0.2];
+        assert_eq!(sample_linear_at(&[], 0.0), None);
+        assert_eq!(sample_linear_at(&pcm, -0.5), None);
+        assert_eq!(sample_linear_at(&pcm, f64::NAN), None);
+        assert_eq!(sample_linear_at(&pcm, 4.0), None);
+
+        assert!((sample_linear_at(&pcm, 0.0).unwrap() - 0.0).abs() < 1e-6);
+        assert!((sample_linear_at(&pcm, 0.5).unwrap() - 0.2).abs() < 1e-6);
+        assert!((sample_linear_at(&pcm, 1.5).unwrap() - 0.7).abs() < 1e-6);
+        // Past final sample index interpolates cleanly against the final sample.
+        assert!((sample_linear_at(&pcm, 3.5).unwrap() - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fill_output_advances_at_playback_speed_and_tracks_position_ms() {
+        // Linear ramp 0..1000 at 1000 Hz (1000 ms total).
+        let pcm: Vec<f32> = (0..1000).map(|i| i as f32 / 1000.0).collect();
+        let gen = 1_u64;
+        let generation = AtomicU64::new(gen);
+        let paused = AtomicBool::new(false);
+        let speed_x100 = AtomicU32::new(150); // 1.5×
+        let cursor_bits = AtomicU64::new(0.0_f64.to_bits());
+        let position_ms = AtomicU64::new(0);
+        let finished = AtomicBool::new(false);
+
+        // 200 output frames at 1.5× consumes 300 source samples -> 300 ms audio timeline.
+        let mut out = vec![0.0_f32; 200 * 2]; // stereo
+        fill_output(
+            &mut out,
+            2,
+            &pcm,
+            1_000,
+            gen,
+            &generation,
+            &paused,
+            &speed_x100,
+            &cursor_bits,
+            &position_ms,
+            &finished,
+            |s| s,
+            0.0,
+        );
+        assert!(!finished.load(Ordering::Relaxed));
+        assert!((out[0] - 0.0).abs() < 1e-6); // pos = 0.0
+        assert!((out[1] - 0.0).abs() < 1e-6);
+        assert!((out[2] - 0.0015).abs() < 1e-5); // pos = 1.5 -> interpolated 1.5/1000
+        assert!((f64::from_bits(cursor_bits.load(Ordering::Relaxed)) - 300.0).abs() < 1e-6);
+        assert_eq!(position_ms.load(Ordering::Relaxed), 300);
+
+        // Switch live to 2.0×: 400 output frames advances by 800 samples, hitting end (1000).
+        speed_x100.store(200, Ordering::Relaxed);
+        let mut out2 = vec![0.0_f32; 400]; // mono
+        fill_output(
+            &mut out2,
+            1,
+            &pcm,
+            1_000,
+            gen,
+            &generation,
+            &paused,
+            &speed_x100,
+            &cursor_bits,
+            &position_ms,
+            &finished,
+            |s| s,
+            0.0,
+        );
+        assert!(finished.load(Ordering::Relaxed));
+        assert!((out2[0] - 0.3).abs() < 1e-5); // starts right where 1.5× left off
+        assert_eq!(out2[399], 0.0); // silence after end-of-buffer
+        assert_eq!(position_ms.load(Ordering::Relaxed), 1_000);
+    }
+
+    #[test]
+    fn take_finished_msg_id_consumes_once_and_stop_clears_it() {
+        let player = VoicePlayer::new();
+        assert_eq!(player.take_finished_msg_id(), None);
+
+        if let Ok(mut fin) = player.finished_msg_id.lock() {
+            *fin = Some("m42".to_string());
+        }
+        assert_eq!(player.take_finished_msg_id().as_deref(), Some("m42"));
+        assert_eq!(player.take_finished_msg_id(), None);
+
+        // Manual stop clears any pending finished notification.
+        if let Ok(mut fin) = player.finished_msg_id.lock() {
+            *fin = Some("m99".to_string());
+        }
+        player.stop();
+        assert_eq!(player.take_finished_msg_id(), None);
     }
 }

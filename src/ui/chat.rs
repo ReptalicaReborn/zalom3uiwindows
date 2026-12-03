@@ -2592,19 +2592,62 @@ fn view_attachment(
             .disabled(href.is_empty())
             .motion(motion);
 
-            let track = div()
-                .w(px(164.0))
-                .h(px(4.0))
-                .rounded_full()
-                .bg(with_alpha(fg, 0.22))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .w(relative(if is_loading { 0.35 } else { progress }))
-                        .rounded_full()
-                        .bg(fg),
-                );
+            const SEEK_SEGMENTS: usize = 16;
+            let track_interactive = !href.is_empty() || is_this;
+            let mut hit_row = row().absolute().inset_0().w_full().h_full();
+            for i in 0..SEEK_SEGMENTS {
+                let fraction = (i as f32 + 0.5) / SEEK_SEGMENTS as f32;
+                let seg_msg = if is_this && !is_loading {
+                    Message::SeekVoicePlayback {
+                        msg_id: msg.id.clone(),
+                        fraction,
+                    }
+                } else if !href.is_empty() {
+                    Message::ToggleVoicePlayback {
+                        msg_id: msg.id.clone(),
+                        url: href.clone(),
+                        duration_ms: att_dur_ms,
+                    }
+                } else {
+                    Message::Noop
+                };
+                let mut seg = div()
+                    .id(SharedString::from(format!("voice-seek-{}-{i}", msg.id)))
+                    .flex_1()
+                    .h_full();
+                if track_interactive {
+                    seg = seg
+                        .cursor_pointer()
+                        .on_click(ZaloApp::on_click(seg_msg, cx));
+                }
+                hit_row = hit_row.child(seg);
+            }
+
+            let track = stop_bubble_click(
+                div()
+                    .relative()
+                    .w(px(164.0))
+                    .h(px(16.0))
+                    .flex()
+                    .items_center()
+                    .when(track_interactive, |d| d.cursor_pointer())
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(with_alpha(fg, 0.22))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(if is_loading { 0.35 } else { progress }))
+                                    .rounded_full()
+                                    .bg(fg),
+                            ),
+                    )
+                    .child(hit_row),
+            );
 
             let time_label = if is_loading {
                 "Loading voice…".to_string()
@@ -2618,14 +2661,48 @@ fn view_attachment(
                 format!("Voice message · {}", format_duration_secs(total_ms / 1000))
             };
 
+            let mut meta_row = row()
+                .w(px(164.0))
+                .justify_between()
+                .gap(px(6.0))
+                .child(ty::label_small(time_label).text_color(sub));
+            if is_this {
+                let speed_label = match snap.speed_x100 {
+                    150 => "1.5\u{00d7}",
+                    200 => "2\u{00d7}",
+                    _ => "1\u{00d7}",
+                };
+                let speed_bg = with_alpha(fg, if snap.speed_x100 != 100 { 0.22 } else { 0.14 });
+                let speed_pill = stop_bubble_click(
+                    pressable(SharedString::from(format!("voice-speed-{}", msg.id)), fg)
+                        .surface(speed_bg)
+                        .radius(10.0)
+                        .pressed_radius(6.0)
+                        .motion(motion)
+                        .h(px(20.0))
+                        .px(px(7.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click_msg(Message::CycleVoiceSpeed, cx)
+                        .child(
+                            ty::label_small(speed_label)
+                                .font_weight(SEMIBOLD)
+                                .text_color(fg)
+                                .whitespace_nowrap(),
+                        ),
+                );
+                meta_row = meta_row.child(speed_pill);
+            }
+
             let mut card = row()
                 .gap(px(10.0))
                 .child(stop_bubble_click(play_btn))
                 .child(
                     col()
-                        .gap(px(5.0))
+                        .gap(px(2.0))
                         .child(track)
-                        .child(ty::label_small(time_label).text_color(sub)),
+                        .child(meta_row),
                 );
 
             if is_playing || is_loading {
