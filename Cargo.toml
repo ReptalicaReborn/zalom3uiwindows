@@ -2,7 +2,7 @@
 name = "zalom3ui-windows"
 version = "0.1.0"
 edition = "2021"
-description = "Zalỏ for Windows — Zero-WebView2 native Rust Material 3 Expressive desktop client powered by the zalom3ui Rust core"
+description = "Zalỏ for Windows — Zero-WebView2 native Rust (GPUI) Material 3 Expressive desktop client powered by the zalom3ui Rust core"
 
 [lib]
 name = "zalom3ui_windows_lib"
@@ -17,18 +17,9 @@ path = "src/main.rs"
 zalo-server = { git = "https://github.com/ReptalicaReborn/zalom3ui.git", rev = "54a220eb4595d3fbeab6d08a6e56f3ef540d6661", default-features = false }
 zalo-proto = { git = "https://github.com/ReptalicaReborn/zalom3ui.git", rev = "54a220eb4595d3fbeab6d08a6e56f3ef540d6661" }
 
-# Native Rust GUI (Zero WebView2 — wgpu hardware rendering + tiny-skia fallback)
-iced = { version = "0.13.1", features = [
-    "wgpu",
-    "tiny-skia",
-    "tokio",
-    "image",
-    "svg",
-    "canvas",
-    "advanced",
-    "qr_code",
-    "auto-detect-theme",
-] }
+# Native Rust GUI (Zero WebView2): GPUI, Zed's GPU UI framework (Direct3D 11 + DirectWrite on
+# Windows, Vulkan via wgpu on Linux), with gpui-component for text inputs and its motion toolkit.
+gpui-kit = "0.12"
 
 # Async runtime, HTTP/WS (Remote Server + Built-in Android Relay Server)
 tokio = { version = "1", features = ["full"] }
@@ -74,12 +65,6 @@ winreg = "0.52"
 
 [target.'cfg(windows)'.build-dependencies]
 tauri-winres = "0.3"
-
-# iced_graphics 0.13.0 with a two-line fix: it ignored `Wrapping::None`, so text meant to stay on
-# one line (chat names, previews) wrapped. See the "zalom3ui-windows patch" comments in
-# vendor/iced_graphics/src/text/paragraph.rs. Remove this (and vendor/) once iced is upgraded.
-[patch.crates-io]
-iced_graphics = { path = "vendor/iced_graphics" }
 
 [profile.release]
 opt-level = 3

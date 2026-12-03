@@ -1,933 +1,1672 @@
-//! Reusable Material 3 Expressive widgets for `iced 0.13.1`:
-//! `avatar_widget`, `count_badge`, `section_header`, `expressive_settings_group`,
-//! `connected_button_group`, `m3_loading_spinner`, `wavy_progress_bar`, `four_x_badge`,
-//! and `m3_modal_backdrop`.
+//! Reusable Material 3 Expressive widgets on GPUI, with Android-style interaction and motion.
+//!
+//! Every clickable surface is a [`Pressable`]: a hover state layer that fades in on a spring, a
+//! touch ripple that grows from the pointer (or a pressed state layer on pill shapes, where a
+//! rectangular clip would show), and optionally an M3 Expressive *shape morph*: corners that
+//! tighten while pressed and spring back on release.
+//!
+//! Conventions:
+//! - Colors are [`Color`] (`theme.rs`); pass the palette by reference.
+//! - Widgets that send a message on click take `(message, cx)` and wire it with
+//!   [`ZaloApp::on_click`]. Ids must be unique among siblings and stable across renders (use the
+//!   thread key / message id), since GPUI keys hover/ripple/spring state by element id.
+//! - Overlays (dialogs, sheets, menus, snackbars) take a presence `progress` (0 → 1 entering,
+//!   1 → 0 exiting) from [`crate::ui::motion::presence`] so they can animate out.
 
-use iced::border::Radius;
-use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineCap, Path, Stroke};
-use iced::widget::text::LineHeight;
-use iced::widget::{
-    button, column, container, horizontal_space, image, mouse_area, opaque, row, stack,
-};
-use crate::ui::typography::text;
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Point, Rectangle};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use crate::ui::icons::{
-    soft_burst_svg, svg_icon, svg_raw, ICON_PEOPLE, ICON_PERSON,
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::{
+    canvas, div, img, point, px, AnimationExt as _, AnyElement, App, Bounds, ClickEvent, Context,
+    Div, ElementId, Entity, Image, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseUpEvent, ObjectFit, ParentElement, PathBuilder, Pixels, Point, RenderOnce,
+    SharedString, SpringAnimation, Stateful, StatefulInteractiveElement as _, Styled, StyleRefinement,
+    StyledImage as _, Window, Focusable as _,
 };
+
+use crate::ui::icons::{soft_burst_svg, svg_icon, svg_shape, ICON_PEOPLE, ICON_PERSON};
+use crate::ui::motion::Motion;
 use crate::ui::theme::{
-    avatar_colors, card_style, connected_pill_button_style, expressive_settings_item_style, hex,
-    icon_button_style, menu_item_button_style, with_alpha, M3Palette,
+    avatar_colors, elevation_shadow, expressive_group_radius, hex, inverse_on_surface,
+    inverse_surface, Color, M3Palette, Radius, SCRIM,
 };
-use crate::ui::typography;
+use crate::ui::typography as ty;
+use crate::ui::{Message, ZaloApp};
 use crate::utils::initial;
 
+/// A click handler as GPUI takes it.
+pub type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// Wraps a message as a click handler.
+pub fn click(message: Message, cx: &Context<ZaloApp>) -> ClickHandler {
+    Rc::new(ZaloApp::on_click(message, cx))
+}
+
 // ============================================================================
-// Rounded images: iced 0.13's `Image` can't round its corners and `container::clip` clips to a
-// rectangle, so pictures are decoded once, cropped, scaled to 2x and given an anti-aliased rounded
-// alpha mask. The resulting handle is cached, which also keeps iced from decoding the same bytes
-// again on every redraw (a fresh `Handle::from_bytes` gets a new id each time).
+// Layout helpers
 // ============================================================================
 
-thread_local! {
-    static ROUNDED_CACHE: std::cell::RefCell<RoundedCache> = std::cell::RefCell::new(RoundedCache::default());
+/// Horizontal flex row with children centered vertically.
+pub fn row() -> Div {
+    div().flex().flex_row().items_center()
+}
+
+/// Vertical flex column.
+pub fn col() -> Div {
+    div().flex().flex_col()
+}
+
+/// Flexible empty space.
+pub fn spacer() -> Div {
+    div().flex_1()
+}
+
+/// Applies per-corner radii.
+pub fn with_radius<E: Styled>(el: E, r: Radius) -> E {
+    el.rounded_tl(px(r.top_left))
+        .rounded_tr(px(r.top_right))
+        .rounded_br(px(r.bottom_right))
+        .rounded_bl(px(r.bottom_left))
+}
+
+/// A vertically scrolling area (no visible rail, like Android). Needs a unique id.
+pub fn scroll_area(id: impl Into<ElementId>) -> Stateful<Div> {
+    div().id(id).overflow_y_scroll().flex().flex_col()
+}
+
+/// A horizontally scrolling row (chips, sticker strips). Needs a unique id.
+pub fn hscroll_area(id: impl Into<ElementId>) -> Stateful<Div> {
+    div().id(id).overflow_x_scroll().flex().flex_row().items_center()
+}
+
+/// A flat surface with rounded corners.
+pub fn card(bg: Color, radius: f32) -> Div {
+    div().bg(bg).rounded(px(radius))
+}
+
+/// M3 dialog / menu surface: `surfaceContainerHigh` with a level-3 shadow.
+pub fn elevated_card(p: &M3Palette, radius: f32) -> Div {
+    div()
+        .bg(p.surface_container_high)
+        .text_color(p.on_surface)
+        .rounded(px(radius))
+        .shadow(elevation_shadow(p, 3))
+}
+
+/// 1px divider in `outlineVariant`.
+pub fn divider(p: &M3Palette) -> Div {
+    div().h(px(1.0)).w_full().flex_none().bg(p.outline_variant)
+}
+
+// ============================================================================
+// Pressable: state layer + ripple + shape morph
+// ============================================================================
+
+const RIPPLE_GROW: Duration = Duration::from_millis(320);
+const RIPPLE_FADE: Duration = Duration::from_millis(220);
+/// A ripple stays at least this long before fading, so quick taps still show it.
+const RIPPLE_MIN_HOLD: Duration = Duration::from_millis(90);
+
+#[derive(Clone, Copy)]
+struct Ripple {
+    origin: Point<Pixels>,
+    started: Instant,
+    released: Option<Instant>,
 }
 
 #[derive(Default)]
-struct RoundedCache {
-    entries: std::collections::HashMap<RoundedKey, (image::Handle, f32)>,
-    bytes: usize,
+struct PressState {
+    hovered: bool,
+    pressed: bool,
+    ripples: Vec<Ripple>,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct RoundedKey {
-    hash: u64,
-    width: u32,
-    height: u32,
-    radii: [u32; 4],
+/// A clickable M3 surface. Build it like a `div` (it is `Styled` and a `ParentElement`).
+#[derive(IntoElement)]
+pub struct Pressable {
+    id: ElementId,
+    base: Div,
+    /// Color of the state layer / ripple (the content color, e.g. `onSurface`).
+    on: Color,
+    bg: Option<Color>,
+    radius: Radius,
+    pressed_radius: Option<f32>,
+    ripple: bool,
+    disabled: bool,
+    selected: bool,
+    on_click: Option<ClickHandler>,
+    motion: Motion,
 }
 
-/// Rendered rounded pictures kept in memory before the cache starts over.
-const ROUNDED_CACHE_BUDGET: usize = 192 * 1024 * 1024;
-
-/// A picture cropped to cover `width` x `height` (or `width` x its natural height, capped at
-/// `max_height`, when `height` is `None`), with `radii` (`[top_left, top_right, bottom_right,
-/// bottom_left]`) rounded off. Returns the handle and the height to draw it at.
-pub fn rounded_image(
-    bytes: &[u8],
-    width: f32,
-    height: Option<f32>,
-    max_height: f32,
-    radii: [f32; 4],
-) -> Option<(image::Handle, f32)> {
-    let key = RoundedKey {
-        hash: fingerprint(bytes),
-        width: width.round() as u32,
-        height: height.map_or(u32::MAX, |h| h.round() as u32),
-        radii: radii.map(|r| r.round() as u32),
-    };
-    if let Some(hit) = ROUNDED_CACHE.with(|c| c.borrow().entries.get(&key).cloned()) {
-        return Some(hit);
+/// A clickable surface keyed by `id`, whose state layer and ripple use `on`.
+pub fn pressable(id: impl Into<ElementId>, on: Color) -> Pressable {
+    Pressable {
+        id: id.into(),
+        base: div(),
+        on,
+        bg: None,
+        radius: Radius::all(0.0),
+        pressed_radius: None,
+        ripple: true,
+        disabled: false,
+        selected: false,
+        on_click: None,
+        motion: Motion::default(),
     }
+}
 
-    let decoded = ::image::load_from_memory(bytes).ok()?.to_rgba8();
-    let (iw, ih) = decoded.dimensions();
-    if iw == 0 || ih == 0 {
-        return None;
+impl Pressable {
+    /// Container color (drawn under the state layer).
+    pub fn surface(mut self, bg: Color) -> Self {
+        self.bg = Some(bg);
+        self
     }
-    let draw_h = height
-        .unwrap_or(width * ih as f32 / iw as f32)
-        .clamp(1.0, max_height.max(1.0));
-    // Crop to the target aspect ratio (like `ContentScale.Crop`), centered.
-    let target_aspect = width / draw_h;
-    let (cw, ch) = if iw as f32 / ih as f32 > target_aspect {
-        (((ih as f32) * target_aspect).round().max(1.0) as u32, ih)
-    } else {
-        (iw, ((iw as f32) / target_aspect).round().max(1.0) as u32)
-    };
-    let cropped =
-        ::image::imageops::crop_imm(&decoded, (iw - cw.min(iw)) / 2, (ih - ch.min(ih)) / 2, cw.min(iw), ch.min(ih))
-            .to_image();
-    let pw = ((width * 2.0).round() as u32).clamp(2, 1440);
-    let ph = ((draw_h * 2.0).round() as u32).clamp(2, 1440);
-    let mut out = ::image::imageops::resize(&cropped, pw, ph, ::image::imageops::FilterType::CatmullRom);
-    let sx = pw as f32 / width;
-    apply_rounded_mask(&mut out, radii.map(|r| r * sx));
-
-    let size = (pw * ph * 4) as usize;
-    let handle = image::Handle::from_rgba(pw, ph, out.into_raw());
-    ROUNDED_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.bytes + size > ROUNDED_CACHE_BUDGET {
-            c.entries.clear();
-            c.bytes = 0;
-        }
-        c.bytes += size;
-        c.entries.insert(key, (handle.clone(), draw_h));
-    });
-    Some((handle, draw_h))
-}
-
-/// Cache key for an encoded picture: its length, first and last 4 KiB, and 32 evenly spaced 64-byte
-/// windows. Compressed images that agree on all of that are the same picture in practice, and it
-/// keeps a cache lookup in `view` from hashing multi-megabyte photos on every redraw.
-fn fingerprint(bytes: &[u8]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    const EDGE: usize = 4096;
-    const WINDOW: usize = 64;
-    const SAMPLES: usize = 32;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytes.len().hash(&mut h);
-    if bytes.len() <= EDGE * 2 + WINDOW * SAMPLES {
-        bytes.hash(&mut h);
-    } else {
-        bytes[..EDGE].hash(&mut h);
-        bytes[bytes.len() - EDGE..].hash(&mut h);
-        let step = bytes.len() / (SAMPLES + 1);
-        for i in 1..=SAMPLES {
-            let start = i * step;
-            bytes[start..start + WINDOW].hash(&mut h);
-        }
+    /// Corner radius at rest.
+    pub fn radius(mut self, r: impl Into<Radius>) -> Self {
+        self.radius = r.into();
+        self
     }
-    h.finish()
-}
-
-thread_local! {
-    static HANDLE_CACHE: std::cell::RefCell<HandleCache> = std::cell::RefCell::new(HandleCache::default());
-    static FRAME_HANDLE: std::cell::RefCell<Option<(FrameKey, image::Handle)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[derive(Default)]
-struct HandleCache {
-    entries: std::collections::HashMap<u64, image::Handle>,
-    bytes: usize,
-}
-
-/// Encoded pictures kept as handles before the cache starts over.
-const HANDLE_CACHE_BUDGET: usize = 128 * 1024 * 1024;
-
-/// A stable `image::Handle` for encoded picture bytes (PNG, JPEG, WebP, GIF…).
-///
-/// `Handle::from_bytes` mints a new id on every call, and iced keys its decoded-texture cache by that
-/// id, so building one in `view` decodes and uploads the picture again on every redraw. Reusing the
-/// handle lets iced keep the texture while the picture stays on screen.
-pub fn cached_image(bytes: &[u8]) -> image::Handle {
-    let key = fingerprint(bytes);
-    if let Some(hit) = HANDLE_CACHE.with(|c| c.borrow().entries.get(&key).cloned()) {
-        return hit;
+    /// M3 Expressive shape morph: corners spring to `r` while pressed.
+    pub fn pressed_radius(mut self, r: f32) -> Self {
+        self.pressed_radius = Some(r);
+        self
     }
-    let handle = image::Handle::from_bytes(bytes.to_vec());
-    HANDLE_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.bytes + bytes.len() > HANDLE_CACHE_BUDGET {
-            c.entries.clear();
-            c.bytes = 0;
-        }
-        c.bytes += bytes.len();
-        c.entries.insert(key, handle.clone());
-    });
-    handle
+    /// Show a ripple from the pointer (default). Turned off automatically for pill shapes.
+    pub fn ripple(mut self, ripple: bool) -> Self {
+        self.ripple = ripple;
+        self
+    }
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+    /// Keeps a persistent selected state layer (e.g. the open chat in the list).
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = motion;
+        self
+    }
+    pub fn on_click(mut self, handler: ClickHandler) -> Self {
+        self.on_click = Some(handler);
+        self
+    }
+    /// Dispatches `message` on click.
+    pub fn on_click_msg(self, message: Message, cx: &Context<ZaloApp>) -> Self {
+        self.on_click(click(message, cx))
+    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FrameKey {
-    ptr: usize,
-    len: usize,
-    width: u32,
-    height: u32,
-    sample: u64,
+impl Styled for Pressable {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.base.style()
+    }
 }
 
-/// A handle for the current raw RGBA video frame, rebuilt only when the frame changes.
-///
-/// One slot: a new frame replaces the old one. The key is the buffer's address and size plus a
-/// sample of its pixels, so redraws between frames reuse the uploaded texture instead of copying
-/// and re-uploading the whole frame each time.
-pub fn video_frame_image(width: u32, height: u32, rgba: &[u8]) -> image::Handle {
-    let key = FrameKey {
-        ptr: rgba.as_ptr() as usize,
-        len: rgba.len(),
-        width,
-        height,
-        sample: fingerprint(rgba),
-    };
-    FRAME_HANDLE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        match slot.as_ref() {
-            Some((k, handle)) if *k == key => handle.clone(),
-            _ => {
-                let handle = image::Handle::from_rgba(width, height, rgba.to_vec());
-                *slot = Some((key, handle.clone()));
-                handle
-            }
-        }
-    })
+impl ParentElement for Pressable {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.base.extend(elements)
+    }
 }
 
-/// Empties the decoded-picture caches (rounded pictures, picture handles, the last video frame).
-/// Used when the window hides to the tray; pictures are rebuilt from their bytes when next drawn.
-pub fn clear_image_caches() {
-    ROUNDED_CACHE.with(|c| *c.borrow_mut() = RoundedCache::default());
-    HANDLE_CACHE.with(|c| *c.borrow_mut() = HandleCache::default());
-    FRAME_HANDLE.with(|f| *f.borrow_mut() = None);
-}
+impl RenderOnce for Pressable {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Pressable {
+            id,
+            base,
+            on,
+            bg,
+            radius,
+            pressed_radius,
+            ripple,
+            disabled,
+            selected,
+            on_click,
+            motion,
+        } = self;
 
-/// Fades out the pixels outside a rounded rectangle with per-corner radii, anti-aliased over 1px.
-fn apply_rounded_mask(img: &mut ::image::RgbaImage, radii: [f32; 4]) {
-    let (w, h) = img.dimensions();
-    let (wf, hf) = (w as f32, h as f32);
-    let max_r = wf.min(hf) / 2.0;
-    for y in 0..h {
-        for x in 0..w {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let left = px < wf / 2.0;
-            let top = py < hf / 2.0;
-            let r = match (top, left) {
-                (true, true) => radii[0],
-                (true, false) => radii[1],
-                (false, false) => radii[2],
-                (false, true) => radii[3],
-            }
-            .min(max_r);
-            if r <= 0.0 {
+        let state = window.use_keyed_state(id.clone(), cx, |_, _| PressState::default());
+        let now = Instant::now();
+        let (hovered, pressed, bounds_cell, ripples) = {
+            let s = state.read(cx);
+            (s.hovered, s.pressed, s.bounds.clone(), s.ripples.clone())
+        };
+        let bounds = bounds_cell.get();
+        let w = f32::from(bounds.size.width);
+        let h = f32::from(bounds.size.height);
+        // Pill shapes would show the ripple's rectangular clip at their ends: use a pressed layer.
+        let max_corner = radius
+            .top_left
+            .max(radius.top_right)
+            .max(radius.bottom_left)
+            .max(radius.bottom_right);
+        let circle_ripple = ripple && max_corner <= 12.0;
+
+        // Ripple circles (time-based, eased out), fading after release.
+        let mut animating = false;
+        let mut ripple_layers: Vec<AnyElement> = Vec::new();
+        let mut pressed_layer_alpha = 0.0_f32;
+        for r in &ripples {
+            let grow = (now.saturating_duration_since(r.started).as_secs_f32()
+                / RIPPLE_GROW.as_secs_f32())
+            .clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - grow).powi(3);
+            let fade = match r.released {
+                Some(rel) => {
+                    let fade_from = rel.max(r.started + RIPPLE_MIN_HOLD);
+                    1.0 - (now.saturating_duration_since(fade_from).as_secs_f32()
+                        / RIPPLE_FADE.as_secs_f32())
+                    .clamp(0.0, 1.0)
+                }
+                None => 1.0,
+            };
+            if fade <= 0.0 {
                 continue;
             }
-            // Distance past the corner's circle (signed-distance of a rounded box).
-            let cx = if left { r } else { wf - r };
-            let cy = if top { r } else { hf - r };
-            let in_corner = (left && px < cx || !left && px > cx) && (top && py < cy || !top && py > cy);
-            if !in_corner {
-                continue;
-            }
-            let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r;
-            let coverage = (0.5 - d).clamp(0.0, 1.0);
-            if coverage < 1.0 {
-                let p = img.get_pixel_mut(x, y);
-                p[3] = (p[3] as f32 * coverage).round() as u8;
+            animating |= grow < 1.0 || r.released.is_some();
+            if circle_ripple && w > 0.0 {
+                let ox = f32::from(r.origin.x);
+                let oy = f32::from(r.origin.y);
+                let far_x = ox.max(w - ox);
+                let far_y = oy.max(h - oy);
+                let max_r = (far_x * far_x + far_y * far_y).sqrt();
+                let rr = (max_r * (0.2 + 0.8 * eased)).max(1.0);
+                ripple_layers.push(
+                    div()
+                        .absolute()
+                        .left(px(ox - rr))
+                        .top(px(oy - rr))
+                        .size(px(rr * 2.0))
+                        .rounded_full()
+                        .bg(on.alpha(0.12 * fade))
+                        .into_any_element(),
+                );
+            } else {
+                pressed_layer_alpha = pressed_layer_alpha.max(0.10 * fade * (0.4 + 0.6 * eased));
             }
         }
+        if animating {
+            window.request_animation_frame();
+        }
+        // Drop finished ripples lazily on the next interaction.
+
+        let hover_target = if disabled {
+            0.0
+        } else {
+            (if hovered { 0.08 } else { 0.0 }) + if selected { 0.10 } else { 0.0 }
+        };
+
+        let corner_target = match (pressed_radius, pressed && !disabled) {
+            (Some(pr), true) => pr,
+            _ => radius.top_left,
+        };
+        let morph = pressed_radius.is_some();
+
+        let state_for_down = state.clone();
+        let state_for_up = state.clone();
+        let state_for_up_out = state.clone();
+        let state_for_hover = state.clone();
+        let bounds_for_canvas = bounds_cell.clone();
+
+        let mut el = base
+            .id(id.clone())
+            .relative()
+            .overflow_hidden()
+            .when_some(bg, |el, bg| el.bg(bg))
+            .child(
+                // Tracks this surface's bounds for ripple origins (no repaint needed).
+                canvas(
+                    move |b, _, _| bounds_for_canvas.set(b),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .with_spring(
+                        SharedString::from(format!("{id}-hover")),
+                        SpringAnimation::new(motion.fast_effects()).to(hover_target),
+                        move |el, a: f32| el.bg(on.alpha(a.max(0.0) + pressed_layer_alpha)),
+                    ),
+            )
+            .children(ripple_layers);
+
+        if !disabled {
+            el = el
+                .cursor_pointer()
+                .on_hover(move |hovered: &bool, _, cx| {
+                    state_for_hover.update(cx, |s, cx| {
+                        s.hovered = *hovered;
+                        cx.notify();
+                    });
+                })
+                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                    state_for_down.update(cx, |s, cx| {
+                        let b = s.bounds.get();
+                        let local = point(ev.position.x - b.origin.x, ev.position.y - b.origin.y);
+                        let now = Instant::now();
+                        s.ripples.retain(|r| {
+                            r.released.is_none_or(|rel| {
+                                now.saturating_duration_since(rel) < RIPPLE_FADE + RIPPLE_MIN_HOLD
+                            })
+                        });
+                        s.ripples.push(Ripple {
+                            origin: local,
+                            started: now,
+                            released: None,
+                        });
+                        s.pressed = true;
+                        cx.notify();
+                    });
+                })
+                .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
+                    release(&state_for_up, cx);
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
+                    release(&state_for_up_out, cx);
+                });
+            if let Some(handler) = on_click {
+                el = el.on_click(move |ev, window, cx| handler(ev, window, cx));
+            }
+        } else {
+            el = el.opacity(0.38);
+        }
+
+        let spring = motion.fast_spatial();
+        let rest = radius;
+        el.with_spring(
+            SharedString::from(format!("{id}-shape")),
+            SpringAnimation::new(spring).to(corner_target),
+            move |el, r: f32| {
+                if morph {
+                    el.rounded(px(r.max(0.0)))
+                } else {
+                    with_radius(el, rest)
+                }
+            },
+        )
     }
 }
 
-/// Person or group avatar: photo when cached, else deterministic 12-color initial badge.
-/// Circle for people, 30% rounded squircle for groups. Respects `hide_avatars` privacy mode.
-pub fn avatar_widget<'a, Message: 'a>(
+fn release(state: &Entity<PressState>, cx: &mut App) {
+    state.update(cx, |s, cx| {
+        if s.pressed {
+            s.pressed = false;
+            let now = Instant::now();
+            for r in s.ripples.iter_mut().filter(|r| r.released.is_none()) {
+                r.released = Some(now);
+            }
+            cx.notify();
+        }
+    });
+}
+
+use gpui_kit::prelude::FluentBuilder as _;
+
+// ============================================================================
+// Buttons
+// ============================================================================
+
+/// Which M3 button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonKind {
+    Filled,
+    Tonal,
+    Outlined,
+    Text,
+    Danger,
+}
+
+/// An M3 Expressive pill button (40px tall): corners morph from round to 12px while pressed.
+pub fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    kind: ButtonKind,
+    p: &M3Palette,
+    message: Message,
+    cx: &Context<ZaloApp>,
+) -> Pressable {
+    button_with_icon(id, None, label, kind, p, message, cx)
+}
+
+/// [`button`] with a leading 18px icon.
+pub fn button_with_icon(
+    id: impl Into<ElementId>,
+    icon: Option<&'static str>,
+    label: impl Into<SharedString>,
+    kind: ButtonKind,
+    p: &M3Palette,
+    message: Message,
+    cx: &Context<ZaloApp>,
+) -> Pressable {
+    let (bg, fg, border) = match kind {
+        ButtonKind::Filled => (Some(p.primary), p.on_primary, None),
+        ButtonKind::Tonal => (Some(p.secondary_container), p.on_secondary_container, None),
+        ButtonKind::Outlined => (None, p.primary, Some(p.outline)),
+        ButtonKind::Text => (None, p.primary, None),
+        ButtonKind::Danger => (Some(p.error), p.on_error, None),
+    };
+    let mut b = pressable(id, fg)
+        .radius(20.0)
+        .pressed_radius(12.0)
+        .h(px(40.0))
+        .px(px(if kind == ButtonKind::Text { 12.0 } else { 24.0 }))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(8.0))
+        .flex_none()
+        .text_color(fg)
+        .on_click_msg(message, cx);
+    if let Some(bg) = bg {
+        b = b.surface(bg);
+    }
+    if let Some(border) = border {
+        b = b.border_1().border_color(border);
+    }
+    if let Some(icon) = icon {
+        b = b.child(svg_icon(icon, 18.0, fg));
+    }
+    b.child(ty::label_large(label).whitespace_nowrap())
+}
+
+/// Standard M3 `IconButton`: a 40x40 circle holding a 24px icon.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    tint: Color,
+    p: &M3Palette,
+    message: Message,
+    cx: &Context<ZaloApp>,
+) -> Pressable {
+    let _ = p;
+    pressable(id, tint)
+        .radius(20.0)
+        .size(px(40.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click_msg(message, cx)
+        .child(svg_icon(icon, 24.0, tint))
+}
+
+/// A filled circular icon button (composer send / mic / attach): squircles while pressed.
+pub fn filled_icon_button(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    size: f32,
+    bg: Color,
+    fg: Color,
+    message: Message,
+    cx: &Context<ZaloApp>,
+) -> Pressable {
+    pressable(id, fg)
+        .surface(bg)
+        .radius(size / 2.0)
+        .pressed_radius(size * 0.3)
+        .size(px(size))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click_msg(message, cx)
+        .child(svg_icon(icon, (size * 0.5).round(), fg))
+}
+
+/// M3 FAB (56px, `primaryContainer`, 16px corners → 12px while pressed), level-3 shadow.
+pub fn fab(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    p: &M3Palette,
+    message: Message,
+    cx: &Context<ZaloApp>,
+) -> Pressable {
+    pressable(id, p.on_primary_container)
+        .surface(p.primary_container)
+        .radius(16.0)
+        .pressed_radius(10.0)
+        .size(px(56.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .shadow(elevation_shadow(p, 3))
+        .on_click_msg(message, cx)
+        .child(svg_icon(icon, 24.0, p.on_primary_container))
+}
+
+// ============================================================================
+// Rows, chips, groups
+// ============================================================================
+
+/// One row of a bottom sheet / menu (`SheetActionRow`): 24px icon, 16px gap, `bodyLarge` Medium,
+/// 52px tall, 16px rounded state layer.
+pub fn sheet_action_row(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    label: impl Into<SharedString>,
+    destructive: bool,
+    p: &M3Palette,
+    message: Message,
+    cx: &Context<ZaloApp>,
+) -> AnyElement {
+    let tint = if destructive { p.error } else { p.on_surface };
+    div()
+        .px(px(12.0))
+        .py(px(2.0))
+        .child(
+            pressable(id, tint)
+                .radius(16.0)
+                .h(px(52.0))
+                .px(px(12.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(16.0))
+                .text_color(tint)
+                .on_click_msg(message, cx)
+                .child(svg_icon(icon, 24.0, tint))
+                .child(ty::body_large(label).font_weight(ty::MEDIUM)),
+        )
+        .into_any_element()
+}
+
+/// M3E section header (`SectionHeader`): `titleSmall` SemiBold, padded 16/16/16/8.
+pub fn section_header(title: impl Into<SharedString>, p: &M3Palette) -> Div {
+    div()
+        .pt(px(16.0))
+        .px(px(16.0))
+        .pb(px(8.0))
+        .child(
+            ty::title_small(title)
+                .font_weight(ty::SEMIBOLD)
+                .text_color(p.on_surface),
+        )
+}
+
+/// Pill badge with a number or `"@"` (`CountBadge`): at least 22x22, `labelMedium` Bold.
+pub fn count_badge(label: impl Into<SharedString>, bg: Color, fg: Color) -> Div {
+    div()
+        .h(px(22.0))
+        .min_w(px(22.0))
+        .px(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(bg)
+        .text_color(fg)
+        .child(ty::label_medium(label).font_weight(ty::BOLD))
+}
+
+/// Material 3 Expressive stacked settings group: 24px outer corners, 6px inner corners, 4px gaps,
+/// `surfaceContainerLow`. Items are laid out edge to edge inside their segment.
+pub fn settings_group(items: Vec<AnyElement>, p: &M3Palette) -> Div {
+    let count = items.len();
+    let mut c = col().gap(px(4.0)).w_full();
+    for (idx, item) in items.into_iter().enumerate() {
+        c = c.child(
+            with_radius(div(), expressive_group_radius(idx, count))
+                .w_full()
+                .overflow_hidden()
+                .bg(p.surface_container_low)
+                .child(item),
+        );
+    }
+    c
+}
+
+/// A clickable settings / info row inside a [`settings_group`] segment (no own background).
+pub fn group_row(
+    id: impl Into<ElementId>,
+    index: usize,
+    count: usize,
+    p: &M3Palette,
+    message: Message,
+    cx: &Context<ZaloApp>,
+) -> Pressable {
+    let r = expressive_group_radius(index, count);
+    pressable(id, p.on_surface)
+        .radius(r)
+        .w_full()
+        .min_h(px(56.0))
+        .px(px(16.0))
+        .py(px(12.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(16.0))
+        .on_click_msg(message, cx)
+}
+
+/// Material 3 Expressive connected button group (`All / Unread / Groups`): 40px segments 2px apart,
+/// the selected one `primaryContainer` with fully round ends; the others get 8px inner corners.
+/// The selection's corners morph on the fast spatial spring as it moves.
+pub fn connected_button_group(
+    id: &str,
+    items: Vec<(SharedString, bool, Message)>,
+    p: &M3Palette,
+    motion: Motion,
+    cx: &Context<ZaloApp>,
+) -> Div {
+    let count = items.len();
+    let mut r = row().gap(px(2.0)).w_full();
+    for (idx, (label, selected, message)) in items.into_iter().enumerate() {
+        let (bg, fg) = if selected {
+            (p.primary_container, p.on_primary_container)
+        } else {
+            (p.surface_container_high, p.on_surface_variant)
+        };
+        let outer = 20.0;
+        let inner = if selected { 20.0 } else { 8.0 };
+        let radius = Radius {
+            top_left: if idx == 0 { outer } else { inner },
+            bottom_left: if idx == 0 { outer } else { inner },
+            top_right: if idx + 1 == count { outer } else { inner },
+            bottom_right: if idx + 1 == count { outer } else { inner },
+        };
+        r = r.child(
+            pressable(SharedString::from(format!("{id}-{idx}")), fg)
+                .surface(bg)
+                .radius(radius)
+                .motion(motion)
+                .flex_1()
+                .h(px(40.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(fg)
+                .on_click_msg(message, cx)
+                .child(
+                    ty::label_large(label)
+                        .font_weight(if selected { ty::BOLD } else { ty::MEDIUM })
+                        .whitespace_nowrap(),
+                ),
+        );
+    }
+    r
+}
+
+/// M3 filter chip (32px, 8px corners): selected chips fill with `secondaryContainer` and show a check.
+pub fn filter_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    p: &M3Palette,
+    message: Message,
+    cx: &Context<ZaloApp>,
+) -> Pressable {
+    let (bg, fg) = if selected {
+        (Some(p.secondary_container), p.on_secondary_container)
+    } else {
+        (None, p.on_surface_variant)
+    };
+    let mut chip = pressable(id, fg)
+        .radius(8.0)
+        .pressed_radius(16.0)
+        .h(px(32.0))
+        .px(px(12.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .flex_none()
+        .text_color(fg)
+        .on_click_msg(message, cx);
+    match bg {
+        Some(bg) => chip = chip.surface(bg),
+        None => chip = chip.border_1().border_color(p.outline_variant),
+    }
+    if selected {
+        chip = chip.child(svg_icon(crate::ui::icons::ICON_CHECK, 18.0, fg));
+    }
+    chip.child(ty::label_large(label).whitespace_nowrap())
+}
+
+/// Compact pill chip (label chip, status pill).
+pub fn pill_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    p: &M3Palette,
+    message: Message,
+    cx: &Context<ZaloApp>,
+) -> Pressable {
+    let (bg, fg) = if active {
+        (p.primary_container, p.on_primary_container)
+    } else {
+        (p.surface_container_high, p.on_surface_variant)
+    };
+    let mut chip = pressable(id, fg)
+        .surface(bg)
+        .radius(14.0)
+        .h(px(28.0))
+        .px(px(11.0))
+        .flex()
+        .items_center()
+        .flex_none()
+        .text_color(fg)
+        .on_click_msg(message, cx)
+        .child(ty::label_medium(label).whitespace_nowrap());
+    if active {
+        chip = chip.border_1().border_color(p.primary);
+    }
+    chip
+}
+
+// ============================================================================
+// Switch, slider, select
+// ============================================================================
+
+/// M3 switch (52x32): the thumb slides and grows (16px off → 24px on → 28px pressed) on the fast
+/// spatial spring, and the track color crossfades.
+#[derive(IntoElement)]
+pub struct M3Switch {
+    id: ElementId,
+    on: bool,
+    p: M3Palette,
+    motion: Motion,
+    on_click: Option<ClickHandler>,
+    disabled: bool,
+}
+
+pub fn m3_switch(
+    id: impl Into<ElementId>,
+    on: bool,
+    p: &M3Palette,
+    motion: Motion,
+    message: Message,
+    cx: &Context<ZaloApp>,
+) -> M3Switch {
+    M3Switch {
+        id: id.into(),
+        on,
+        p: *p,
+        motion,
+        on_click: Some(click(message, cx)),
+        disabled: false,
+    }
+}
+
+impl M3Switch {
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+}
+
+impl RenderOnce for M3Switch {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let M3Switch {
+            id,
+            on,
+            p,
+            motion,
+            on_click,
+            disabled,
+        } = self;
+        let pressed = window.use_keyed_state(
+            SharedString::from(format!("{id}-pressed")),
+            cx,
+            |_, _| false,
+        );
+        let is_pressed = *pressed.read(cx);
+        let target = if on { 1.0_f32 } else { 0.0 };
+        let pressed_down = pressed.clone();
+        let pressed_up = pressed.clone();
+        let pressed_out = pressed;
+
+        let mut el = div()
+            .id(id.clone())
+            .w(px(52.0))
+            .h(px(32.0))
+            .flex_none()
+            .relative()
+            .rounded_full();
+        if disabled {
+            el = el.opacity(0.38);
+        } else {
+            el = el
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    pressed_down.update(cx, |v, cx| {
+                        *v = true;
+                        cx.notify();
+                    })
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                    pressed_up.update(cx, |v, cx| {
+                        *v = false;
+                        cx.notify();
+                    })
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                    pressed_out.update(cx, |v, cx| {
+                        *v = false;
+                        cx.notify();
+                    })
+                });
+            if let Some(handler) = on_click {
+                el = el.on_click(move |ev, window, cx| handler(ev, window, cx));
+            }
+        }
+
+        el.with_spring(
+            SharedString::from(format!("{id}-thumb")),
+            SpringAnimation::new(motion.fast_spatial()).to(target),
+            move |el, t: f32| {
+                let tc = t.clamp(0.0, 1.0);
+                let track = crate::ui::theme::lerp_color(p.surface_container_highest, p.primary, tc);
+                let border = crate::ui::theme::lerp_color(p.outline, p.primary, tc);
+                let thumb_color = crate::ui::theme::lerp_color(p.outline, p.on_primary, tc);
+                let size = if is_pressed { 28.0 } else { 16.0 + 8.0 * tc };
+                let center_x = 16.0 + 20.0 * t;
+                el.bg(track).border_2().border_color(border).child(
+                    div()
+                        .absolute()
+                        .left(px(center_x - size / 2.0 - 2.0))
+                        .top(px(16.0 - size / 2.0 - 2.0))
+                        .size(px(size))
+                        .rounded_full()
+                        .bg(thumb_color),
+                )
+            },
+        )
+    }
+}
+
+/// M3 slider over `range`: a 16px track with a 4px-wide handle. Dragging or clicking sends
+/// `on_change(value)`.
+#[derive(IntoElement)]
+pub struct M3Slider {
+    id: ElementId,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    p: M3Palette,
+    on_change: Rc<dyn Fn(f32) -> Message>,
+    app: gpui_kit::WeakEntity<ZaloApp>,
+}
+
+pub fn m3_slider(
+    id: impl Into<ElementId>,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    p: &M3Palette,
+    on_change: impl Fn(f32) -> Message + 'static,
+    cx: &Context<ZaloApp>,
+) -> M3Slider {
+    M3Slider {
+        id: id.into(),
+        value,
+        range,
+        p: *p,
+        on_change: Rc::new(on_change),
+        app: cx.weak_entity(),
+    }
+}
+
+impl RenderOnce for M3Slider {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let M3Slider {
+            id,
+            value,
+            range,
+            p,
+            on_change,
+            app,
+        } = self;
+        let bounds = window.use_keyed_state(
+            SharedString::from(format!("{id}-bounds")),
+            cx,
+            |_, _| Rc::new(Cell::new(Bounds::<Pixels>::default())),
+        );
+        let dragging = window.use_keyed_state(
+            SharedString::from(format!("{id}-drag")),
+            cx,
+            |_, _| false,
+        );
+        let cell = bounds.read(cx).clone();
+        let (lo, hi) = (*range.start(), *range.end());
+        let frac = ((value - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let is_dragging = *dragging.read(cx);
+
+        let set_from = {
+            let cell = cell.clone();
+            let on_change = on_change.clone();
+            let app = app.clone();
+            Rc::new(move |x: Pixels, cx: &mut App| {
+                let b = cell.get();
+                let w = f32::from(b.size.width).max(1.0);
+                let f = (f32::from(x - b.origin.x) / w).clamp(0.0, 1.0);
+                let v = lo + (hi - lo) * f;
+                let msg = on_change(v);
+                let _ = app.update(cx, |app, cx| app.dispatch(msg, cx));
+            })
+        };
+        let set_down = set_from.clone();
+        let set_move = set_from;
+        let drag_down = dragging.clone();
+        let drag_move = dragging.clone();
+        let drag_up = dragging;
+        let cell_canvas = cell;
+
+        let track_h = 16.0;
+        div()
+            .id(id)
+            .h(px(44.0))
+            .w_full()
+            .relative()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                drag_down.update(cx, |d, _| *d = true);
+                set_down(ev.position.x, cx);
+            })
+            .on_mouse_move(move |ev: &gpui_kit::MouseMoveEvent, _, cx| {
+                if *drag_move.read(cx) && ev.pressed_button == Some(MouseButton::Left) {
+                    set_move(ev.position.x, cx);
+                }
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                drag_up.update(cx, |d, _| *d = false);
+            })
+            .child(
+                canvas(move |b, _, _| cell_canvas.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+            .child(
+                row()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px((44.0 - track_h) / 2.0))
+                    .h(px(track_h))
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .h_full()
+                            .flex_basis(gpui_kit::relative(frac))
+                            .rounded_l(px(track_h / 2.0))
+                            .rounded_r(px(2.0))
+                            .bg(p.primary),
+                    )
+                    .child(
+                        div()
+                            .w(px(if is_dragging { 2.0 } else { 4.0 }))
+                            .h(px(44.0))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(p.primary),
+                    )
+                    .child(
+                        div()
+                            .h_full()
+                            .flex_1()
+                            .rounded_r(px(track_h / 2.0))
+                            .rounded_l(px(2.0))
+                            .bg(p.secondary_container),
+                    ),
+            )
+    }
+}
+
+/// An exposed dropdown (`ExposedDropdownMenu`): shows `selected` and opens a menu of `options`
+/// that fades and grows in below the field.
+#[derive(IntoElement)]
+pub struct M3Select {
+    id: ElementId,
+    placeholder: SharedString,
+    selected: Option<SharedString>,
+    options: Vec<(SharedString, Message)>,
+    p: M3Palette,
+    app: gpui_kit::WeakEntity<ZaloApp>,
+}
+
+pub fn m3_select(
+    id: impl Into<ElementId>,
+    placeholder: impl Into<SharedString>,
+    selected: Option<SharedString>,
+    options: Vec<(SharedString, Message)>,
+    p: &M3Palette,
+    cx: &Context<ZaloApp>,
+) -> M3Select {
+    M3Select {
+        id: id.into(),
+        placeholder: placeholder.into(),
+        selected,
+        options,
+        p: *p,
+        app: cx.weak_entity(),
+    }
+}
+
+impl RenderOnce for M3Select {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let M3Select {
+            id,
+            placeholder,
+            selected,
+            options,
+            p,
+            app,
+        } = self;
+        let open = window.use_keyed_state(SharedString::from(format!("{id}-open")), cx, |_, _| false);
+        let is_open = *open.read(cx);
+        let menu = crate::ui::motion::presence(
+            SharedString::from(format!("{id}-menu")),
+            is_open,
+            Duration::from_millis(220),
+            window,
+            cx,
+        );
+        let toggle = open.clone();
+        let label = selected.clone().unwrap_or(placeholder);
+        let label_color = if selected.is_some() { p.on_surface } else { p.on_surface_variant };
+
+        let field = pressable(SharedString::from(format!("{id}-field")), p.on_surface)
+            .surface(p.surface_container_highest)
+            .radius(12.0)
+            .h(px(52.0))
+            .w_full()
+            .px(px(16.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .border_1()
+            .border_color(if is_open { p.primary } else { p.outline_variant })
+            .on_click(Rc::new(move |_, _, cx| {
+                toggle.update(cx, |o, cx| {
+                    *o = !*o;
+                    cx.notify();
+                })
+            }))
+            .child(ty::body_large(label).text_color(label_color).flex_1().truncate())
+            .child(crate::ui::icons::svg_icon_rotated(
+                crate::ui::icons::ICON_EXPAND_MORE,
+                24.0,
+                p.on_surface_variant,
+                if is_open { 0.5 } else { 0.0 },
+            ));
+
+        let mut root = div().relative().w_full().child(field);
+        if menu.should_render() {
+            let t = menu.progress;
+            let mut list = col()
+                .py(px(8.0))
+                .w_full()
+                .bg(p.surface_container)
+                .rounded(px(12.0))
+                .shadow(elevation_shadow(&p, 2))
+                .opacity(t)
+                .max_h(px(280.0 * t.max(0.05)))
+                .overflow_hidden();
+            for (idx, (option, message)) in options.into_iter().enumerate() {
+                let close = open.clone();
+                let app = app.clone();
+                let is_sel = selected.as_ref() == Some(&option);
+                list = list.child(
+                    pressable(SharedString::from(format!("{id}-opt-{idx}")), p.on_surface)
+                        .h(px(48.0))
+                        .px(px(16.0))
+                        .flex()
+                        .items_center()
+                        .when(is_sel, |el| el.bg(p.secondary_container))
+                        .on_click(Rc::new(move |_, _, cx| {
+                            close.update(cx, |o, cx| {
+                                *o = false;
+                                cx.notify();
+                            });
+                            let msg = message.clone();
+                            let _ = app.update(cx, |app, cx| app.dispatch(msg, cx));
+                        }))
+                        .child(ty::body_large(option).truncate()),
+                );
+            }
+            root = root.child(
+                gpui_kit::deferred(
+                    gpui_kit::anchored()
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(div().w(px(320.0)).pt(px(4.0)).top(px((1.0 - t) * -8.0)).child(list)),
+                )
+                .with_priority(1),
+            );
+        }
+        root
+    }
+}
+
+// ============================================================================
+// Text fields
+// ============================================================================
+
+/// Pill-shaped search field (`SearchTopBar`, sticker search): `surfaceContainerHigh`, 48px tall,
+/// leading icon, the bound single-line input.
+pub fn search_field(input: &Entity<InputState>, icon: &'static str, p: &M3Palette) -> Div {
+    row()
+        .h(px(48.0))
+        .w_full()
+        .px(px(16.0))
+        .gap(px(12.0))
+        .rounded_full()
+        .bg(p.surface_container_high)
+        .child(svg_icon(icon, 22.0, p.on_surface_variant))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(15.5))
+                .child(Input::new(input).appearance(false).bordered(false)),
+        )
+}
+
+/// M3 filled text field: `surfaceContainerHighest`, 12px top corners, an `outline` underline
+/// (2px `primary` when focused), optional floating label above the text.
+#[derive(IntoElement)]
+pub struct TextField {
+    input: Entity<InputState>,
+    label: Option<SharedString>,
+    p: M3Palette,
+    trailing: Option<AnyElement>,
+}
+
+pub fn text_field(input: &Entity<InputState>, label: Option<&str>, p: &M3Palette) -> TextField {
+    TextField {
+        input: input.clone(),
+        label: label.map(|l| SharedString::from(l.to_string())),
+        p: *p,
+        trailing: None,
+    }
+}
+
+impl TextField {
+    pub fn trailing(mut self, el: impl IntoElement) -> Self {
+        self.trailing = Some(el.into_any_element());
+        self
+    }
+}
+
+impl RenderOnce for TextField {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let TextField {
+            input,
+            label,
+            p,
+            trailing,
+        } = self;
+        let focused = input.read(cx).focus_handle(cx).is_focused(window);
+        let line = if focused { p.primary } else { p.outline };
+        let mut inner = col().flex_1().min_w(px(0.0)).gap(px(2.0));
+        if let Some(label) = label {
+            inner = inner.child(
+                ty::body_small(label).text_color(if focused { p.primary } else { p.on_surface_variant }),
+            );
+        }
+        inner = inner.child(
+            div()
+                .text_size(px(15.5))
+                .child(Input::new(&input).appearance(false).bordered(false)),
+        );
+        row()
+            .w_full()
+            .min_h(px(56.0))
+            .px(px(16.0))
+            .py(px(6.0))
+            .gap(px(8.0))
+            .rounded_tl(px(12.0))
+            .rounded_tr(px(12.0))
+            .bg(p.surface_container_highest)
+            .border_b(px(if focused { 2.0 } else { 1.0 }))
+            .border_color(line)
+            .child(inner)
+            .children(trailing)
+    }
+}
+
+/// A borderless multi-line field (the composer, notes) inside the caller's container.
+pub fn bare_text_area(input: &Entity<TextareaState>) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .text_size(px(15.5))
+        .child(Textarea::new(input).appearance(false).bordered(false))
+}
+
+/// A borderless single-line field inside the caller's container.
+pub fn bare_input(input: &Entity<InputState>) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .text_size(px(15.5))
+        .child(Input::new(input).appearance(false).bordered(false))
+}
+
+// ============================================================================
+// Avatars and images
+// ============================================================================
+
+/// Person or group avatar: photo when downloaded, else the deterministic 12-color initial badge.
+/// Circle for people, 30% rounded squircle for groups. Respects the `hide_avatars` privacy mode.
+pub fn avatar(
     name: &str,
-    avatar_bytes: Option<&[u8]>,
+    image: Option<Arc<Image>>,
     key: &str,
     is_group: bool,
     size: f32,
     hide_avatars: bool,
-    palette: &M3Palette,
-) -> Element<'a, Message> {
+    p: &M3Palette,
+) -> AnyElement {
     let radius = if is_group { size * 0.30 } else { size / 2.0 };
+    let frame = || div().size(px(size)).flex_none().rounded(px(radius)).overflow_hidden();
     if hide_avatars {
         let icon = if is_group { ICON_PEOPLE } else { ICON_PERSON };
-        let bg = palette.surface_container_high;
-        return container(svg_icon(icon, size * 0.50, palette.on_surface_variant))
-            .width(Length::Fixed(size))
-            .height(Length::Fixed(size))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(move |_| card_style(bg, radius))
-            .into();
+        return frame()
+            .bg(p.surface_container_high)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(svg_icon(icon, size * 0.5, p.on_surface_variant))
+            .into_any_element();
     }
-
-    if let Some(bytes) = avatar_bytes.filter(|b| !b.is_empty()) {
-        if let Some((handle, _)) = rounded_image(bytes, size, Some(size), size, [radius; 4]) {
-            return image::Image::new(handle)
-                .width(Length::Fixed(size))
-                .height(Length::Fixed(size))
-                .content_fit(iced::ContentFit::Fill)
-                .into();
-        }
+    if let Some(image) = image {
+        return img(image)
+            .size(px(size))
+            .flex_none()
+            .rounded(px(radius))
+            .object_fit(ObjectFit::Cover)
+            .into_any_element();
     }
-
     let colors = avatar_colors(key);
-    let inner: Element<'a, Message> = if is_group && name.trim().is_empty() {
-        svg_icon(ICON_PEOPLE, size * 0.50, colors.content).into()
+    let inner: AnyElement = if is_group && name.trim().is_empty() {
+        svg_icon(ICON_PEOPLE, size * 0.5, colors.content).into_any_element()
     } else {
-        text(initial(name))
-            .size((size * 0.40).max(11.0))
-            .font(typography::SEMIBOLD)
-            .shaping(iced::widget::text::Shaping::Advanced)
-            .color(colors.content)
-            .into()
+        ty::styled(initial(name), (size * 0.40).max(11.0), ty::SEMIBOLD, (size * 0.5).max(14.0))
+            .text_color(colors.content)
+            .into_any_element()
     };
-
-    container(inner)
-        .width(Length::Fixed(size))
-        .height(Length::Fixed(size))
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .style(move |_| card_style(colors.container, radius))
-        .into()
+    frame()
+        .bg(colors.container)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(inner)
+        .into_any_element()
 }
 
-/// Pill badge with a number or `"@"`, matching `Components.kt`'s `CountBadge`
-/// (at least `22x22`, `labelMedium` Bold, `6px` side padding).
-pub fn count_badge<'a, Message: 'a>(label: String, bg: Color, fg: Color) -> Element<'a, Message> {
-    container(
-        typography::label_medium(label)
-            .font(typography::BOLD)
-            .color(fg)
-            .line_height(LineHeight::Absolute(16.0.into())),
-    )
-    .padding([3, 6])
-    .height(Length::Fixed(22.0))
-    .width(Length::Shrink)
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .style(move |_| card_style(bg, 999.0))
-    .into()
+/// A picture cropped to fill `width x height` with rounded corners.
+pub fn rounded_image(image: Arc<Image>, width: f32, height: f32, radius: Radius) -> AnyElement {
+    with_radius(img(image), radius)
+        .w(px(width))
+        .h(px(height))
+        .flex_none()
+        .object_fit(ObjectFit::Cover)
+        .into_any_element()
 }
 
-/// M3E section header (`SectionHeader` in `Components.kt`): `titleSmall`, SemiBold, `onSurface`,
-/// padded `16 / 16 / 16 / 8`.
-pub fn section_header<'a, Message: 'a>(title: &'a str, palette: &M3Palette) -> Element<'a, Message> {
-    container(
-        typography::title_small(title)
-            .font(typography::SEMIBOLD)
-            .color(palette.on_surface),
-    )
-    .padding(Padding {
-        top: 16.0,
-        right: 16.0,
-        bottom: 8.0,
-        left: 16.0,
-    })
-    .into()
+/// Width and height of encoded picture bytes (header only; cheap).
+pub fn image_dimensions(image: &Image) -> Option<(u32, u32)> {
+    ::image::ImageReader::new(std::io::Cursor::new(image.bytes()))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
 }
 
-/// Standard M3 `IconButton`: a `40x40` circle holding a `24px` icon.
-pub fn icon_btn<'a, Message: Clone + 'a>(
-    icon: &'static str,
-    tint: Color,
-    on_press: Message,
-    palette: M3Palette,
-) -> Element<'a, Message> {
-    button(
-        container(svg_icon(icon, 24.0, tint))
-            .width(Length::Fixed(24.0))
-            .height(Length::Fixed(24.0)),
-    )
-    .padding(8)
-    .on_press(on_press)
-    .style(icon_button_style(palette, None))
-    .into()
-}
+// ============================================================================
+// Progress & loading
+// ============================================================================
 
-/// One row of a bottom sheet (`SheetActionRow` in `ThreadListScreen.kt`):
-/// `24px` icon, `16px` gap, `bodyLarge` Medium label, `52px` tall, `16px` rounded hover.
-pub fn sheet_action_row<'a, Message: Clone + 'a>(
-    icon: &'static str,
-    label: &'a str,
-    destructive: bool,
-    on_press: Message,
-    palette: M3Palette,
-) -> Element<'a, Message> {
-    let tint = if destructive {
-        palette.error
-    } else {
-        palette.on_surface
-    };
-    container(
-        button(
-            row![
-                svg_icon(icon, 24.0, tint),
-                typography::body_large(label)
-                    .font(typography::MEDIUM)
-                    .color(tint),
-            ]
-            .spacing(16)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fixed(52.0))
-        .padding([12, 12])
-        .on_press(on_press)
-        .style(menu_item_button_style(palette, 16.0)),
-    )
-    .padding([2, 12])
-    .into()
-}
-
-/// `ModalBottomSheet`: scrim plus a sheet anchored to the bottom edge with `28px` top corners,
-/// a drag handle, and `surfaceContainerLow`. Clicking the scrim sends `on_dismiss`.
-pub fn bottom_sheet<'a, Message: Clone + 'a>(
-    content: Element<'a, Message>,
-    on_dismiss: Message,
-    palette: M3Palette,
-) -> Element<'a, Message> {
-    let p = palette;
-    let scrim = mouse_area(
-        container(horizontal_space())
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.32))),
-                ..Default::default()
-            }),
-    )
-    .on_press(on_dismiss);
-
-    let handle = container(horizontal_space())
-        .width(Length::Fixed(32.0))
-        .height(Length::Fixed(4.0))
-        .style(move |_| card_style(with_alpha(p.on_surface_variant, 0.4), 999.0));
-
-    let sheet = container(
-        column![
-            container(handle)
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .padding([22, 0]),
-            content,
-        ]
-        .width(Length::Fill),
-    )
-    .width(Length::Fill)
-    .max_width(640)
-    .padding(Padding {
-        top: 0.0,
-        right: 0.0,
-        bottom: 20.0,
-        left: 0.0,
-    })
-    .style(move |_| container::Style {
-        background: Some(Background::Color(p.surface_container_low)),
-        text_color: Some(p.on_surface),
-        border: Border {
-            radius: Radius {
-                top_left: 28.0,
-                top_right: 28.0,
-                bottom_right: 0.0,
-                bottom_left: 0.0,
-            },
-            width: 0.0,
-            color: Color::TRANSPARENT,
-        },
-        shadow: iced::Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.18),
-            offset: iced::Vector::new(0.0, -2.0),
-            blur_radius: 12.0,
-        },
-    });
-
-    let anchored = container(opaque(sheet))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::End);
-
-    stack![scrim, anchored]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-}
-
-/// `DropdownMenu` anchored to the top-end corner below a top app bar: a transparent click-away layer
-/// plus a `surfaceContainer` menu card. Each item is `(label, enabled, message)`.
-pub fn dropdown_menu<'a, Message: Clone + 'a>(
-    items: Vec<(&'a str, bool, Message)>,
-    top: f32,
-    on_dismiss: Message,
-    palette: M3Palette,
-) -> Element<'a, Message> {
-    let p = palette;
-    let click_away = mouse_area(
-        container(horizontal_space())
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .on_press(on_dismiss);
-
-    let mut col = column![].width(Length::Fixed(220.0));
-    for (label, enabled, msg) in items {
-        let fg = if enabled {
-            p.on_surface
-        } else {
-            with_alpha(p.on_surface, 0.38)
-        };
-        let mut b = button(
-            container(typography::label_large(label).font(typography::ROBOTO).color(fg))
-                .height(Length::Fill)
-                .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fixed(48.0))
-        .padding([0, 12])
-        .style(menu_item_button_style(p, 0.0));
-        if enabled {
-            b = b.on_press(msg);
-        }
-        col = col.push(b);
-    }
-
-    let card = container(col)
-        .padding([8, 0])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.surface_container)),
-            text_color: Some(p.on_surface),
-            border: Border {
-                radius: 4.0.into(),
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
-            shadow: iced::Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, if p.dark { 0.5 } else { 0.22 }),
-                offset: iced::Vector::new(0.0, 3.0),
-                blur_radius: 10.0,
-            },
-        });
-
-    let placed = container(opaque(card))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::End)
-        .align_y(Alignment::Start)
-        .padding(Padding {
-            top,
-            right: 8.0,
-            bottom: 0.0,
-            left: 0.0,
-        });
-
-    stack![click_away, placed]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-}
-
-/// Empty-list placeholder (`EmptyChats`): a `72px` SoftBurst in `primaryContainer` with an icon,
-/// a `titleMedium` SemiBold title and a `bodyMedium` subtitle.
-pub fn empty_state<'a, Message: Clone + 'a>(
-    icon: &'static str,
-    title: &'a str,
-    subtitle: &'a str,
-    action: Option<(&'a str, Message)>,
-    palette: M3Palette,
-) -> Element<'a, Message> {
-    let p = palette;
-    let burst = stack![
-        svg_raw(soft_burst_svg(p.primary_container), 72.0, 72.0),
-        container(svg_icon(icon, 32.0, p.on_primary_container))
-            .width(Length::Fixed(72.0))
-            .height(Length::Fixed(72.0))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
-    ]
-    .width(Length::Fixed(72.0))
-    .height(Length::Fixed(72.0));
-
-    let mut col = column![
-        burst,
-        container(horizontal_space()).height(Length::Fixed(4.0)),
-        typography::title_medium(title).color(p.on_surface),
-        container(
-            typography::body_medium(subtitle)
-                .color(p.on_surface_variant)
-                .align_x(iced::alignment::Horizontal::Center),
-        )
-        .padding([0, 32]),
-    ]
-    .spacing(8)
-    .align_x(Alignment::Center);
-
-    if let Some((label, msg)) = action {
-        col = col.push(
-            button(typography::label_large(label).color(p.primary))
-                .padding([10, 12])
-                .on_press(msg)
-                .style(menu_item_button_style(p, 999.0)),
-        );
-    }
-
-    container(col)
-        .width(Length::Fill)
-        .align_x(Alignment::Center)
-        .padding(Padding {
-            top: 88.0,
-            right: 0.0,
-            bottom: 0.0,
-            left: 0.0,
-        })
-        .into()
-}
-
-/// Material 3 Expressive stacked settings group:
-/// `24px` outer corners, `6px` inner corners, `4px` gaps, `surfaceContainerLow`.
-pub fn expressive_settings_group<'a, Message: 'a>(
-    items: Vec<Element<'a, Message>>,
-    palette: M3Palette,
-) -> Element<'a, Message> {
-    let count = items.len();
-    let mut col = column![].spacing(4).width(Length::Fill);
-    for (idx, item) in items.into_iter().enumerate() {
-        let p = palette;
-        col = col.push(
-            container(item)
-                .width(Length::Fill)
-                .style(move |_| expressive_settings_item_style(&p, idx, count)),
-        );
-    }
-    col.into()
-}
-
-/// Material 3 Expressive connected pill toggle bar (e.g. `All / Unread / Groups`, `This PC / Remote`).
-pub fn connected_button_group<'a, Message: Clone + 'a>(
-    items: Vec<(String, bool, Message)>,
-    palette: M3Palette,
-) -> Element<'a, Message> {
-    let count = items.len();
-    // `ButtonGroupDefaults.ConnectedSpaceBetween` is 2dp; toggle buttons are 40dp tall.
-    let mut r = row![].spacing(2).width(Length::Fill);
-    for (idx, (label, selected, msg)) in items.into_iter().enumerate() {
-        let p = palette;
-        let fg = if selected {
-            p.on_primary_container
-        } else {
-            p.on_surface_variant
-        };
-        r = r.push(
-            button(
-                container(
-                    typography::label_large(label)
-                        .font(if selected {
-                            typography::BOLD
-                        } else {
-                            typography::MEDIUM
-                        })
-                        .color(fg)
-                        .wrapping(iced::widget::text::Wrapping::None),
-                )
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .height(Length::Fixed(40.0))
-            .padding([0, 12])
-            .on_press(msg)
-            .style(connected_pill_button_style(p, selected, idx, count)),
-        );
-    }
-    r.into()
-}
-
-/// Animated M3E contained loading spinner drawn with `iced::widget::Canvas`.
-pub fn m3_loading_spinner<'a, Message: 'a>(phase: f32, palette: M3Palette) -> Element<'a, Message> {
-    Canvas::new(SpinnerProgram { phase, palette })
-        .width(Length::Fixed(48.0))
-        .height(Length::Fixed(48.0))
-        .into()
-}
-
-struct SpinnerProgram {
-    phase: f32,
-    palette: M3Palette,
-}
-
-impl<Message> canvas::Program<Message> for SpinnerProgram {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &iced::Renderer,
-        _theme: &iced::Theme,
-        bounds: Rectangle,
-        _cursor: iced::mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
-        let bg_r = bounds.width.min(bounds.height) * 0.46;
-        frame.fill(&Path::circle(center, bg_r), self.palette.primary_container);
-
-        let arc_r = bg_r * 0.54;
-        let start = self.phase * std::f32::consts::TAU;
-        let sweep = std::f32::consts::PI * 1.25;
-        let steps = 28;
-        let path = Path::new(|b| {
-            for i in 0..=steps {
-                let t = start + sweep * (i as f32 / steps as f32);
-                let pt = Point::new(center.x + arc_r * t.cos(), center.y + arc_r * t.sin());
-                if i == 0 {
-                    b.move_to(pt);
+/// M3 Expressive `LoadingIndicator`: a morphing, rotating shape (alternating the 9-sided cookie
+/// and the soft burst) in a `primaryContainer` circle. Driven per frame by GPUI.
+pub fn loading_indicator(id: impl Into<ElementId>, size: f32, p: &M3Palette) -> AnyElement {
+    let p = *p;
+    let inner = size * 0.62;
+    div()
+        .size(px(size))
+        .flex_none()
+        .rounded_full()
+        .bg(p.primary_container)
+        .flex()
+        .items_center()
+        .justify_center()
+        .with_animation(
+            id,
+            gpui_kit::Animation::new(Duration::from_millis(1600)).repeat(),
+            move |el, t| {
+                // Two shapes per cycle; each spins 3/8 turn and breathes slightly.
+                let half = if t < 0.5 { t * 2.0 } else { (t - 0.5) * 2.0 };
+                let eased = crate::ui::motion::cubic_bezier(0.4, 0.0, 0.2, 1.0)(half);
+                let turns = t * 1.0 + eased * 0.125;
+                let breathe = 0.86 + 0.14 * (std::f32::consts::PI * half).sin();
+                let source = if t < 0.5 {
+                    crate::ui::icons::cookie_9_sided_svg(hex(0x000000))
                 } else {
-                    b.line_to(pt);
-                }
-            }
-        });
-        frame.stroke(
-            &path,
-            Stroke {
-                width: 3.5,
-                line_cap: LineCap::Round,
-                ..Stroke::default()
-            }
-            .with_color(self.palette.on_primary_container),
-        );
-        vec![frame.into_geometry()]
-    }
+                    soft_burst_svg(hex(0x000000))
+                };
+                el.child(
+                    svg_shape(source, inner, inner, p.on_primary_container).with_transformation(
+                        gpui_kit::Transformation::rotate(gpui_kit::Radians(
+                            turns * std::f32::consts::TAU,
+                        ))
+                        .with_scaling(gpui_kit::size(breathe, breathe)),
+                    ),
+                )
+            },
+        )
+        .into_any_element()
 }
 
-/// Material 3 Expressive wavy progress indicator drawn with `iced::widget::Canvas`.
-pub fn wavy_progress_bar<'a, Message: 'a>(
+/// M3 Expressive wavy linear progress: the active part is a travelling sine wave, the rest a flat
+/// track. `progress` is 0..=1; the wave moves continuously while shown.
+pub fn wavy_progress(id: impl Into<ElementId>, progress: f32, p: &M3Palette) -> AnyElement {
+    let p = *p;
+    let progress = progress.clamp(0.0, 1.0);
+    div()
+        .w_full()
+        .h(px(14.0))
+        .with_animation(
+            id,
+            gpui_kit::Animation::new(Duration::from_millis(1400)).repeat(),
+            move |el, phase| {
+                el.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let w = f32::from(bounds.size.width);
+                            let h = f32::from(bounds.size.height);
+                            let ox = bounds.origin.x;
+                            let oy = bounds.origin.y;
+                            let cy = h / 2.0;
+                            let active_w = w * progress;
+                            // Track
+                            let mut track = PathBuilder::stroke(px(3.5));
+                            track.move_to(point(ox + px((active_w + 4.0).min(w)), oy + px(cy)));
+                            track.line_to(point(ox + px(w), oy + px(cy)));
+                            if let Ok(path) = track.build() {
+                                window.paint_path(path, p.surface_container_highest.to_hsla());
+                            }
+                            if active_w > 2.0 {
+                                let amp = 2.6_f32;
+                                let wavelength = 26.0_f32;
+                                let shift = phase * std::f32::consts::TAU;
+                                let steps = (active_w / 2.0).ceil().max(4.0) as usize;
+                                let mut wave = PathBuilder::stroke(px(3.8));
+                                for i in 0..=steps {
+                                    let x = active_w * (i as f32 / steps as f32);
+                                    let y = cy
+                                        + amp
+                                            * (x / wavelength * std::f32::consts::TAU - shift).sin();
+                                    let pt = point(ox + px(x), oy + px(y));
+                                    if i == 0 {
+                                        wave.move_to(pt);
+                                    } else {
+                                        wave.line_to(pt);
+                                    }
+                                }
+                                if let Ok(path) = wave.build() {
+                                    window.paint_path(path, p.primary.to_hsla());
+                                }
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+            },
+        )
+        .into_any_element()
+}
+
+// ============================================================================
+// Overlays: dialog, sheet, menu, snackbar
+// ============================================================================
+
+/// Full-window scrim (fades with `progress`) that dismisses on click.
+fn scrim(id: &str, progress: f32, message: Message, cx: &Context<ZaloApp>) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id.to_string()))
+        .absolute()
+        .inset_0()
+        .bg(SCRIM.alpha(SCRIM.a * progress))
+        .on_click(ZaloApp::on_click(message, cx))
+}
+
+/// An M3 dialog: scrim plus a centered elevated surface that fades in and rises 24px into place
+/// (and reverses on exit). `content` is the dialog body; `progress` comes from a presence.
+pub fn dialog(
+    content: impl IntoElement,
+    max_width: f32,
+    p: &M3Palette,
     progress: f32,
-    phase: f32,
-    palette: M3Palette,
-) -> Element<'a, Message> {
-    Canvas::new(WavyProgressProgram {
-        progress: progress.clamp(0.0, 1.0),
-        phase,
-        palette,
-    })
-    .width(Length::Fill)
-    .height(Length::Fixed(14.0))
-    .into()
-}
-
-struct WavyProgressProgram {
-    progress: f32,
-    phase: f32,
-    palette: M3Palette,
-}
-
-impl<Message> canvas::Program<Message> for WavyProgressProgram {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &iced::Renderer,
-        _theme: &iced::Theme,
-        bounds: Rectangle,
-        _cursor: iced::mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let cy = bounds.height / 2.0;
-        let active_w = bounds.width * self.progress;
-
-        // Track
-        let track = Path::line(Point::new(active_w.min(bounds.width), cy), Point::new(bounds.width, cy));
-        frame.stroke(
-            &track,
-            Stroke {
-                width: 3.5,
-                line_cap: LineCap::Round,
-                ..Stroke::default()
-            }
-            .with_color(self.palette.surface_container_highest),
-        );
-
-        // Active wavy sine stroke
-        if active_w > 2.0 {
-            let amp = 2.6_f32;
-            let freq = 0.24_f32;
-            let shift = self.phase * std::f32::consts::TAU;
-            let steps = (active_w / 2.0).ceil().max(4.0) as usize;
-            let wave = Path::new(|b| {
-                for i in 0..=steps {
-                    let x = active_w * (i as f32 / steps as f32);
-                    let y = cy + amp * (x * freq + shift).sin();
-                    if i == 0 {
-                        b.move_to(Point::new(x, y));
-                    } else {
-                        b.line_to(Point::new(x, y));
-                    }
-                }
-            });
-            frame.stroke(
-                &wave,
-                Stroke {
-                    width: 3.8,
-                    line_cap: LineCap::Round,
-                    ..Stroke::default()
-                }
-                .with_color(self.palette.primary),
-            );
-        }
-
-        vec![frame.into_geometry()]
-    }
-}
-
-/// Salmon-pink Material 3 Expressive `SoftBurst` badge for the "4x faster!" Easter egg.
-pub fn four_x_badge<'a, Message: 'a>(size: f32, compact: bool) -> Element<'a, Message> {
-    let bg_svg = svg_raw(soft_burst_svg(hex(0xFF9EA8)), size, size);
-    let label = if compact { "4x!" } else { "4x\nfaster!" };
-    let text_size = if compact { (size * 0.26).max(10.0) } else { (size * 0.20).max(13.0) };
-    let text_el = container(
-        text(label)
-            .size(text_size)
-            .color(hex(0x1F1114))
-            .align_x(iced::alignment::Horizontal::Center),
-    )
-    .width(Length::Fixed(size))
-    .height(Length::Fixed(size))
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center);
-
-    stack![bg_svg, text_el]
-        .width(Length::Fixed(size))
-        .height(Length::Fixed(size))
-        .into()
-}
-
-/// Full-window translucent scrim + centered elevated modal card that dismisses on backdrop click.
-pub fn m3_modal_backdrop<'a, Message: Clone + 'a>(
-    content: Element<'a, Message>,
     on_dismiss: Message,
-    _palette: M3Palette,
-) -> Element<'a, Message> {
-    let scrim = mouse_area(
-        container(text(""))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_| container::Style {
-                // M3 dialog scrim: 32% black.
-                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.32))),
-                ..Default::default()
-            }),
-    )
-    .on_press(on_dismiss);
-
-    let centered_card = container(opaque(content))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .padding(24);
-
-    stack![scrim, centered_card]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    cx: &Context<ZaloApp>,
+) -> AnyElement {
+    let t = progress.clamp(0.0, 1.0);
+    div()
+        .absolute()
+        .inset_0()
+        .child(scrim("dialog-scrim", t, on_dismiss, cx))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .child(
+                    div()
+                        .id("dialog-surface")
+                        .occlude()
+                        .w_full()
+                        .max_w(px(max_width))
+                        .max_h_full()
+                        .relative()
+                        .top(px((1.0 - t) * 24.0))
+                        .opacity(t)
+                        .child(elevated_card(p, 28.0).w_full().overflow_hidden().child(content)),
+                ),
+        )
+        .into_any_element()
 }
 
-/// Compact pill chip (e.g., label chip or status pill).
-pub fn pill_chip<'a, Message: Clone + 'a>(
-    label: String,
-    active: bool,
-    on_press: Message,
-    palette: M3Palette,
-) -> Element<'a, Message> {
-    let (bg, fg) = if active {
-        (palette.primary_container, palette.on_primary_container)
-    } else {
-        (palette.surface_container_high, palette.on_surface_variant)
-    };
-    button(text(label).size(12).color(fg))
-        .padding([5, 11])
-        .on_press(on_press)
-        .style(move |_theme, status| {
-            let hover_bg = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-                with_alpha(fg, 0.14)
-            } else {
-                bg
-            };
-            button::Style {
-                background: Some(Background::Color(if hover_bg == bg { bg } else { bg })),
-                text_color: fg,
-                border: Border {
-                    radius: 999.0.into(),
-                    width: if active { 1.0 } else { 0.0 },
-                    color: if active { palette.primary } else { Color::TRANSPARENT },
-                },
-                ..Default::default()
-            }
-        })
-        .into()
+/// `ModalBottomSheet`: scrim plus a sheet anchored to the bottom edge (28px top corners, drag
+/// handle, `surfaceContainerLow`) that slides up on the spatial curve and back down on exit.
+pub fn bottom_sheet(
+    content: impl IntoElement,
+    p: &M3Palette,
+    progress: f32,
+    on_dismiss: Message,
+    cx: &Context<ZaloApp>,
+) -> AnyElement {
+    let t = progress.clamp(0.0, 1.0);
+    let handle = div()
+        .w(px(32.0))
+        .h(px(4.0))
+        .rounded_full()
+        .bg(p.on_surface_variant.alpha(0.4));
+    div()
+        .absolute()
+        .inset_0()
+        .child(scrim("sheet-scrim", t, on_dismiss, cx))
+        .child(
+            div().absolute().inset_0().flex().flex_col().justify_end().items_center().child(
+                div()
+                    .id("sheet-surface")
+                    .occlude()
+                    .w_full()
+                    .max_w(px(640.0))
+                    .relative()
+                    .top(px((1.0 - t) * 320.0))
+                    .rounded_tl(px(28.0))
+                    .rounded_tr(px(28.0))
+                    .bg(p.surface_container_low)
+                    .text_color(p.on_surface)
+                    .shadow(elevation_shadow(p, 2))
+                    .pb(px(20.0))
+                    .child(row().w_full().justify_center().py(px(22.0)).child(handle))
+                    .child(content),
+            ),
+        )
+        .into_any_element()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn picture(len: usize, seed: u8) -> Vec<u8> {
-        (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+/// A `DropdownMenu` anchored to the top-end corner `top` px below the window top: a click-away
+/// layer plus a `surfaceContainer` card that fades and drops 8px into place.
+/// Each item is `(label, enabled, message)`.
+pub fn dropdown_menu(
+    id: &str,
+    items: Vec<(SharedString, bool, Message)>,
+    top: f32,
+    p: &M3Palette,
+    progress: f32,
+    on_dismiss: Message,
+    cx: &Context<ZaloApp>,
+) -> AnyElement {
+    let t = progress.clamp(0.0, 1.0);
+    let mut menu = col().w(px(220.0)).py(px(8.0));
+    for (idx, (label, enabled, message)) in items.into_iter().enumerate() {
+        let fg = if enabled { p.on_surface } else { p.on_surface.alpha(0.38) };
+        menu = menu.child(
+            pressable(SharedString::from(format!("{id}-item-{idx}")), fg)
+                .h(px(48.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .disabled(!enabled)
+                .on_click_msg(message, cx)
+                .child(ty::label_large(label).font_weight(ty::REGULAR).text_color(fg)),
+        );
     }
+    div()
+        .absolute()
+        .inset_0()
+        .child(
+            div()
+                .id(SharedString::from(format!("{id}-away")))
+                .absolute()
+                .inset_0()
+                .on_click(ZaloApp::on_click(on_dismiss, cx)),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{id}-card")))
+                .occlude()
+                .absolute()
+                .top(px(top - (1.0 - t) * 8.0))
+                .right(px(8.0))
+                .opacity(t)
+                .bg(p.surface_container)
+                .text_color(p.on_surface)
+                .rounded(px(4.0))
+                .shadow(elevation_shadow(p, 2))
+                .child(menu),
+        )
+        .into_any_element()
+}
 
-    #[test]
-    fn same_picture_bytes_reuse_one_handle() {
-        // Two separate copies of the same bytes, as `view` sees on each redraw.
-        let a = picture(2 * 1024 * 1024, 7);
-        let b = a.clone();
-        assert_eq!(cached_image(&a).id(), cached_image(&b).id());
-        // Small pictures are hashed whole.
-        let s = picture(900, 1);
-        assert_eq!(cached_image(&s).id(), cached_image(&s.clone()).id());
-    }
+/// M3 snackbar above the composer: inverse surface, rises 24px and fades with `progress`.
+pub fn snackbar(text: SharedString, p: &M3Palette, progress: f32) -> AnyElement {
+    let t = progress.clamp(0.0, 1.0);
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom(px(84.0 - (1.0 - t) * 24.0))
+        .flex()
+        .justify_center()
+        .px(px(16.0))
+        .opacity(t)
+        .child(
+            div()
+                .max_w(px(560.0))
+                .px(px(16.0))
+                .py(px(14.0))
+                .rounded(px(8.0))
+                .bg(inverse_surface(p))
+                .text_color(inverse_on_surface(p))
+                .shadow(elevation_shadow(p, 3))
+                .child(ty::body_medium(text)),
+        )
+        .into_any_element()
+}
 
-    #[test]
-    fn different_pictures_get_different_handles() {
-        let a = picture(2 * 1024 * 1024, 7);
-        let mut b = a.clone();
-        b[10] ^= 0xFF; // differs inside the first 4 KiB
-        let mut c = a.clone();
-        let tail = c.len() - 5;
-        c[tail] ^= 0xFF; // differs inside the last 4 KiB
-        let d = picture(2 * 1024 * 1024 + 1, 7); // differs in length
-        let ids = [&a, &b, &c, &d].map(|v| cached_image(v).id());
-        for i in 0..ids.len() {
-            for j in i + 1..ids.len() {
-                assert_ne!(ids[i], ids[j], "pictures {i} and {j} share a handle");
-            }
-        }
-    }
+// ============================================================================
+// Misc
+// ============================================================================
 
-    #[test]
-    fn video_frame_handle_changes_only_with_the_frame() {
-        let frame1 = picture(64 * 48 * 4, 3);
-        let first = video_frame_image(64, 48, &frame1).id();
-        // Redraws of the same frame reuse the uploaded texture.
-        assert_eq!(video_frame_image(64, 48, &frame1).id(), first);
-        // A new frame (new buffer, new pixels) gets a new handle.
-        let frame2 = picture(64 * 48 * 4, 4);
-        assert_ne!(video_frame_image(64, 48, &frame2).id(), first);
+/// Empty-list placeholder (`EmptyChats`): a 72px SoftBurst in `primaryContainer` with an icon,
+/// a `titleMedium` title, a `bodyMedium` subtitle and an optional text action.
+pub fn empty_state(
+    icon: &'static str,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    action: Option<(SharedString, Message)>,
+    p: &M3Palette,
+    cx: &Context<ZaloApp>,
+) -> Div {
+    let burst = div()
+        .size(px(72.0))
+        .relative()
+        .child(svg_shape(soft_burst_svg(hex(0x000000)), 72.0, 72.0, p.primary_container))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(svg_icon(icon, 32.0, p.on_primary_container)),
+        );
+    let mut c = col()
+        .w_full()
+        .items_center()
+        .gap(px(8.0))
+        .pt(px(88.0))
+        .child(burst)
+        .child(div().h(px(4.0)))
+        .child(ty::title_medium(title).text_color(p.on_surface))
+        .child(
+            ty::body_medium(subtitle)
+                .text_color(p.on_surface_variant)
+                .text_center()
+                .px(px(32.0)),
+        );
+    if let Some((label, message)) = action {
+        c = c.child(button("empty-action", label, ButtonKind::Text, p, message, cx));
     }
+    c
+}
+
+/// Salmon-pink M3E SoftBurst badge for the "4x faster!" Easter egg.
+pub fn four_x_badge(size: f32, compact: bool) -> AnyElement {
+    let label = if compact { "4x!" } else { "4x faster!" };
+    let text_size = if compact { (size * 0.26).max(10.0) } else { (size * 0.20).max(13.0) };
+    div()
+        .size(px(size))
+        .relative()
+        .flex_none()
+        .child(svg_shape(soft_burst_svg(hex(0x000000)), size, size, hex(0xFF9EA8)))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_center()
+                .child(ty::styled(label, text_size, ty::BOLD, text_size * 1.15).text_color(hex(0x1F1114))),
+        )
+        .into_any_element()
 }

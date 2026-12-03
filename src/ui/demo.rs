@@ -1,0 +1,277 @@
+//! Demo mode for development and screenshots: `ZALO_DEMO=1` fills the app with sample chats so
+//! every screen can be seen without a Zalo session. Backend events are ignored while it is on.
+//!
+//! `ZALO_DEMO_VIEW` picks what is on screen at start:
+//! `list` (default), `chat`, `info`, `search`, `menu`, `sheet`, `select`, `focus`, `composer`,
+//! `settings`, `settings:<page>` (appearance, privacy, notifications, chats, extras, connection,
+//! account, developer), `modal:<name>` (contacts, forward, poll, sync, saved, lightbox, mute,
+//! delete, schedule, reminder), `lock`, `login`, `call:incoming`, `call:connected`.
+//! `ZALO_DEMO_SIZE=WxH` sets the window size (e.g. `420x760` for the narrow layout).
+
+use crate::models::{
+    ActiveCall, Attachment, ChatMessage, Person, Quote, ReactionSummary, SessionStatus,
+    ThreadRef, ThreadSummary, ThemeMode,
+};
+use crate::ui::{ActiveModal, ComposerPanel, ContactsTab, SettingsPage, ZaloApp};
+use crate::utils::now_ms;
+
+/// The requested demo view, if demo mode is on.
+pub fn requested() -> Option<String> {
+    std::env::var("ZALO_DEMO")
+        .ok()
+        .filter(|v| !v.is_empty() && v != "0")
+        .map(|_| std::env::var("ZALO_DEMO_VIEW").unwrap_or_else(|_| "list".to_string()))
+}
+
+/// Requested window size, if any.
+pub fn window_size() -> Option<(f32, f32)> {
+    let raw = std::env::var("ZALO_DEMO_SIZE").ok()?;
+    let (w, h) = raw.split_once('x')?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+fn msg(
+    thread: &ThreadRef,
+    id: &str,
+    from: (&str, &str),
+    is_self: bool,
+    minutes_ago: i64,
+    text: &str,
+) -> ChatMessage {
+    ChatMessage {
+        id: id.to_string(),
+        cli_msg_id: id.to_string(),
+        thread_id: thread.id.clone(),
+        thread_kind: thread.kind.clone(),
+        from_id: from.0.to_string(),
+        from_name: from.1.to_string(),
+        is_self,
+        ts: now_ms() - minutes_ago * 60_000,
+        msg_type: "webchat".to_string(),
+        text: text.to_string(),
+        status: if is_self { Some("seen".to_string()) } else { None },
+        ..Default::default()
+    }
+}
+
+fn thread(kind: &str, id: &str, name: &str, last: ChatMessage, unread: i32) -> ThreadSummary {
+    ThreadSummary {
+        id: id.to_string(),
+        kind: kind.to_string(),
+        name: name.to_string(),
+        avatar: String::new(),
+        last_message: Some(last),
+        unread,
+        pinned: false,
+        muted_until: None,
+        is_official_account: false,
+    }
+}
+
+/// Fills `app` with sample data and opens the requested view.
+pub fn populate(app: &mut ZaloApp, view: &str) {
+    app.demo = true;
+    let me = ("me", "Minh Anh");
+    app.status = SessionStatus {
+        state: "ready".to_string(),
+        own_id: Some(me.0.to_string()),
+        own_name: Some(me.1.to_string()),
+        ..Default::default()
+    };
+    if std::env::var("ZALO_DEMO_DARK").is_ok() {
+        app.settings.appearance.theme_mode = ThemeMode::Dark;
+    }
+
+    let linh = ThreadRef::new("user", "linh");
+    let team = ThreadRef::new("group", "team");
+    let mom = ThreadRef::new("user", "mom");
+    let duc = ThreadRef::new("user", "duc");
+    let family = ThreadRef::new("group", "family");
+    let bank = ThreadRef::new("user", "bank");
+    let hoa = ThreadRef::new("user", "hoa");
+    let book = ThreadRef::new("group", "book");
+
+    let linh_msgs = vec![
+        msg(&linh, "l1", ("linh", "Linh Trần"), false, 190, "Chào cậu! Cuối tuần này rảnh không? 😊"),
+        msg(&linh, "l2", ("linh", "Linh Trần"), false, 189, "Có quán cà phê mới mở ở Quận 3, view đẹp lắm"),
+        msg(&linh, "l3", me, true, 150, "Rảnh nè! Thứ bảy được không?"),
+        msg(&linh, "l4", me, true, 149, "Mình đi tầm 9h sáng nhé"),
+        {
+            let mut m = msg(&linh, "l5", ("linh", "Linh Trần"), false, 120, "Ok luôn! Để mình rủ thêm Hoa");
+            m.reactions = vec![ReactionSummary {
+                key: "heart".to_string(),
+                emoji: "❤️".to_string(),
+                count: 1,
+                mine: true,
+                people: 1,
+                mine_count: 1,
+            }];
+            m
+        },
+        {
+            let mut m = msg(&linh, "l6", me, true, 60, "Tuyệt, nhớ mang theo cuốn sách hôm trước nha");
+            m.quote = Some(Quote {
+                msg_id: "l5".to_string(),
+                from_id: "linh".to_string(),
+                from_name: "Linh Trần".to_string(),
+                text: "Ok luôn! Để mình rủ thêm Hoa".to_string(),
+            });
+            m
+        },
+        {
+            let mut m = msg(&linh, "l7", ("linh", "Linh Trần"), false, 30, "");
+            m.msg_type = "share.file".to_string();
+            m.attachment = Some(Attachment {
+                kind: Some("file".to_string()),
+                title: Some("Thực đơn quán.pdf".to_string()),
+                size: Some(1_482_000),
+                file_ext: Some("pdf".to_string()),
+                ..Default::default()
+            });
+            m
+        },
+        msg(&linh, "l8", ("linh", "Linh Trần"), false, 3, "Đây là menu nè, xem trước đi 📄"),
+        msg(&linh, "l9", me, true, 1, "Cảm ơn nha! Hẹn thứ bảy 👋"),
+    ];
+    let team_msgs = vec![
+        msg(&team, "t1", ("duc", "Đức Nguyễn"), false, 300, "Mọi người ơi, deadline sprint là thứ sáu nhé"),
+        msg(&team, "t2", ("hoa", "Hoa Lê"), false, 290, "Em đang làm phần giao diện, mai xong ạ"),
+        msg(&team, "t3", ("hoa", "Hoa Lê"), false, 289, "Animation chuyển trang mượt lắm rồi 🎉"),
+        msg(&team, "t4", me, true, 200, "Tuyệt vời! Mình review chiều nay"),
+        {
+            let mut m = msg(&team, "t5", ("duc", "Đức Nguyễn"), false, 12, "@Minh Anh xem giúp PR mới nhé");
+            m.mentions_me = true;
+            m
+        },
+    ];
+    let mom_last = msg(&mom, "m1", ("mom", "Mẹ"), false, 45, "Con nhớ ăn cơm đầy đủ nha");
+    let duc_last = msg(&duc, "d1", me, true, 600, "Ok anh, để em gửi file sau");
+    let family_last = msg(&family, "f1", ("dad", "Bố"), false, 1500, "Tết này cả nhà về quê nhé");
+    let mut bank_last = msg(&bank, "b1", ("bank", "VCB Digibank"), false, 5, "Mã OTP của bạn là 482913. Không chia sẻ mã này.");
+    bank_last.otp = Some("482913".to_string());
+    let hoa_last = msg(&hoa, "h1", ("hoa", "Hoa Lê"), false, 3000, "Gửi bạn ảnh hôm qua nè");
+    let book_last = msg(&book, "k1", ("an", "An Phạm"), false, 9000, "Tháng này mình đọc 'Nhà giả kim' nhé");
+
+    let mut threads = vec![
+        thread("user", "linh", "Linh Trần", linh_msgs.last().cloned().unwrap(), 0),
+        thread("group", "team", "Team Zalỏ 🚀", team_msgs.last().cloned().unwrap(), 3),
+        thread("user", "mom", "Mẹ", mom_last, 1),
+        thread("user", "bank", "VCB Digibank", bank_last, 1),
+        thread("user", "duc", "Đức Nguyễn", duc_last, 0),
+        thread("group", "family", "Gia đình", family_last, 0),
+        thread("user", "hoa", "Hoa Lê", hoa_last, 0),
+        thread("group", "book", "CLB Đọc sách", book_last, 0),
+    ];
+    threads[0].pinned = true;
+    threads[2].pinned = true;
+    threads[5].muted_until = Some(now_ms() + 3_600_000);
+    threads[3].is_official_account = true;
+    app.threads = threads;
+    app.messages_by_thread.insert(linh.key(), linh_msgs);
+    app.messages_by_thread.insert(team.key(), team_msgs);
+    app.friends = vec![
+        Person { id: "linh".into(), name: "Linh Trần".into(), avatar: String::new() },
+        Person { id: "duc".into(), name: "Đức Nguyễn".into(), avatar: String::new() },
+        Person { id: "hoa".into(), name: "Hoa Lê".into(), avatar: String::new() },
+        Person { id: "mom".into(), name: "Mẹ".into(), avatar: String::new() },
+    ];
+    app.typing_by_thread.insert(team.key(), ("Hoa Lê".to_string(), now_ms()));
+
+    let open = |app: &mut ZaloApp, t: &ThreadRef| app.active_thread = Some(t.clone());
+    match view {
+        "chat" | "composer" => {
+            open(app, &linh);
+            if view == "composer" {
+                app.composer_text = "Hẹn gặp lại".to_string();
+                app.composer_panel = ComposerPanel::Emoji;
+            }
+        }
+        "group" => open(app, &team),
+        "info" => {
+            open(app, &linh);
+            app.chat_info_open = true;
+        }
+        "search" => {
+            app.search_open = true;
+            app.search_query = "cà phê".to_string();
+        }
+        "menu" => app.list_menu_open = true,
+        "sheet" => app.thread_menu_open = Some(team.key()),
+        "select" => {
+            open(app, &linh);
+            app.multi_select_mode = true;
+            app.selected_msg_ids.insert("l3".to_string());
+            app.selected_msg_ids.insert("l4".to_string());
+        }
+        "focus" => {
+            open(app, &linh);
+            app.expanded_msg_id = Some("l5".to_string());
+        }
+        "lock" => {
+            app.app_locked = true;
+        }
+        "login" => {
+            app.status = SessionStatus {
+                state: "logging_in".to_string(),
+                ..Default::default()
+            };
+        }
+        "call:incoming" | "call:connected" => {
+            open(app, &linh);
+            let connected = view == "call:connected";
+            app.active_call = Some(ActiveCall {
+                call_id: "c1".to_string(),
+                caller_id: "linh".to_string(),
+                caller_name: "Linh Trần".to_string(),
+                video: false,
+                state: if connected { "connected" } else { "incoming" }.to_string(),
+                connected_at: connected.then(|| now_ms() - 83_000),
+                outgoing: false,
+                peer_muted: false,
+                peer_camera_on: false,
+            });
+        }
+        v if v.starts_with("settings") => {
+            app.settings_open = true;
+            app.settings_page = match v.split_once(':').map(|(_, p)| p) {
+                Some("appearance") => SettingsPage::Appearance,
+                Some("privacy") => SettingsPage::Privacy,
+                Some("notifications") => SettingsPage::Notifications,
+                Some("chats") => SettingsPage::Chats,
+                Some("extras") => SettingsPage::Extras,
+                Some("connection") => SettingsPage::Connection,
+                Some("account") => SettingsPage::Account,
+                Some("developer") => SettingsPage::Developer,
+                _ => SettingsPage::Top,
+            };
+        }
+        v if v.starts_with("modal:") => {
+            open(app, &linh);
+            app.active_modal = Some(match &v[6..] {
+                "forward" => ActiveModal::Forward { msg_ids: vec!["l5".to_string()] },
+                "poll" => ActiveModal::CreatePoll,
+                "sync" => {
+                    app.history_sync.state = "running".to_string();
+                    app.history_sync.imported = 420;
+                    app.history_sync.total = 1000;
+                    ActiveModal::HistorySync
+                }
+                "saved" => ActiveModal::SavedMessages,
+                "lightbox" => ActiveModal::Lightbox {
+                    url: String::new(),
+                    title: "Ảnh".to_string(),
+                },
+                "mute" => ActiveModal::MuteThread(linh.clone()),
+                "delete" => ActiveModal::DeleteThread(linh.clone()),
+                "schedule" => ActiveModal::ScheduleSend,
+                "reminder" => ActiveModal::SetReminder {
+                    thread_key: linh.key(),
+                    thread_name: "Linh Trần".to_string(),
+                    text: "Mang sách".to_string(),
+                },
+                _ => ActiveModal::Contacts { tab: ContactsTab::Friends },
+            });
+        }
+        _ => {}
+    }
+}

@@ -1,27 +1,99 @@
 //! Self-contained Material Symbols Outlined SVG strings and dynamic M3E SVG shape generators
-//! (`DeliveryIcon`, `Cookie9Sided`, `SoftBurst`).
+//! (`DeliveryIcon`, `Cookie9Sided`, `SoftBurst`), drawn with GPUI.
+//!
+//! GPUI's `svg()` element loads SVGs through the app's [`AssetSource`] by path and draws them as a
+//! single-color mask tinted with `text_color`. The inline icon strings below are registered under a
+//! content-derived path the first time they are drawn ([`AppAssets`] serves them), so call sites keep
+//! passing the `ICON_*` constants. Multi-color SVGs (delivery checks) are rasterized as images.
 
-use iced::widget::svg;
-use iced::{Color, Length};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+
+use gpui_kit::{
+    img, px, svg, AssetSource, Image, ImageFormat, Img, Radians, SharedString, Styled, Svg,
+    Transformation,
+};
 
 use crate::models::DeliveryState;
-use crate::ui::theme::color_to_hex;
+use crate::ui::theme::{color_to_hex, Color};
 
-/// Renders a static Material Symbols SVG string tinted to `color` at `size x size`.
-pub fn svg_icon<'a>(svg_str: &'static str, size: f32, color: Color) -> svg::Svg<'a> {
-    let handle = svg::Handle::from_memory(svg_str.as_bytes());
-    svg::Svg::new(handle)
-        .width(Length::Fixed(size))
-        .height(Length::Fixed(size))
-        .style(move |_theme, _status| svg::Style { color: Some(color) })
+/// Inline SVG sources served to GPUI under `zicon/<hash>.svg`.
+static INLINE_SVGS: LazyLock<Mutex<HashMap<String, Cow<'static, [u8]>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn svg_hash(bytes: &[u8]) -> u64 {
+    // FNV-1a: icons are a few hundred bytes, so hashing on every draw is cheap.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
-/// Renders a dynamic (owned) SVG string (without overriding multi-color fills).
-pub fn svg_raw<'a>(svg_str: String, width: f32, height: f32) -> svg::Svg<'a> {
-    let handle = svg::Handle::from_memory(svg_str.into_bytes());
-    svg::Svg::new(handle)
-        .width(Length::Fixed(width))
-        .height(Length::Fixed(height))
+/// Registers an SVG source and returns the asset path GPUI loads it from.
+pub fn register_svg(source: Cow<'static, [u8]>) -> SharedString {
+    let path = format!("zicon/{:016x}.svg", svg_hash(&source));
+    let mut map = INLINE_SVGS.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(path.clone()).or_insert(source);
+    path.into()
+}
+
+/// The app's asset source: inline icons first, then GPUI Kit's bundled icon set (used by
+/// gpui-component internals such as the input clear button).
+pub struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        if path.starts_with("zicon/") {
+            let map = INLINE_SVGS.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(map.get(path).cloned());
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        gpui_kit::assets::Assets.list(path)
+    }
+}
+
+/// A static Material Symbols SVG tinted to `color` at `size x size`.
+pub fn svg_icon(svg_str: &'static str, size: f32, color: Color) -> Svg {
+    let path = register_svg(Cow::Borrowed(svg_str.as_bytes()));
+    svg().path(path).size(px(size)).flex_none().text_color(color)
+}
+
+/// A static SVG icon rotated by `turns` (1.0 = full turn) around its center, e.g. a spinning
+/// sync icon or an expand chevron that flips with a spring.
+pub fn svg_icon_rotated(svg_str: &'static str, size: f32, color: Color, turns: f32) -> Svg {
+    svg_icon(svg_str, size, color)
+        .with_transformation(Transformation::rotate(Radians(turns * std::f32::consts::TAU)))
+}
+
+/// A generated single-color SVG (e.g. [`cookie_9_sided_svg`], [`soft_burst_svg`]) drawn as a
+/// `width x height` mask tinted with `color`. The fill baked into the source is ignored.
+pub fn svg_shape(svg_source: String, width: f32, height: f32, color: Color) -> Svg {
+    let path = register_svg(Cow::Owned(svg_source.into_bytes()));
+    svg().path(path).w(px(width)).h(px(height)).flex_none().text_color(color)
+}
+
+thread_local! {
+    static RASTER_SVGS: std::cell::RefCell<HashMap<u64, Arc<Image>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// A dynamic multi-color SVG drawn with its own colors (rasterized by GPUI as an image).
+pub fn svg_raw(svg_str: String, width: f32, height: f32) -> Img {
+    let key = svg_hash(svg_str.as_bytes());
+    let image = RASTER_SVGS.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| Arc::new(Image::from_bytes(ImageFormat::Svg, svg_str.into_bytes())))
+            .clone()
+    });
+    img(image).w(px(width)).h(px(height)).flex_none()
 }
 
 /// Generates the exact delivery checkmark-in-circle SVG matching Android `Components.kt`:
@@ -268,3 +340,6 @@ pub const ICON_LINK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 pub const ICON_TIMER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M15 1H9v2h6V1zm-4 13h2V8h-2v6zm8.03-6.61 1.42-1.42c-.43-.51-.9-.99-1.41-1.41l-1.42 1.42A8.962 8.962 0 0 0 12 4c-4.97 0-9 4.03-9 9s4.02 9 9 9 9-4.03 9-9c0-2.12-.74-4.07-1.97-5.61zM12 20c-3.87 0-7-3.13-7-7s3.13-7 7-7 7 3.13 7 7-3.13 7-7 7z"/></svg>"##;
 
 pub const ICON_EYE_OFF: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46A11.8 11.8 0 0 0 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27z"/></svg>"##;
+
+/// `expand_more` (dropdown chevron).
+pub const ICON_EXPAND_MORE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M16.59 8.59 12 13.17 7.41 8.59 6 10l6 6 6-6z"/></svg>"##;
