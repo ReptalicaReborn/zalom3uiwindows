@@ -14,8 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 # Upstream Zalỏ Rust core (in-process EmbeddedCore, no axum/tower inside zalo-server)
-zalo-server = { git = "https://github.com/ReptalicaReborn/zalom3ui.git", rev = "54a220eb4595d3fbeab6d08a6e56f3ef540d6661", default-features = false }
-zalo-proto = { git = "https://github.com/ReptalicaReborn/zalom3ui.git", rev = "54a220eb4595d3fbeab6d08a6e56f3ef540d6661" }
+zalo-server = { git = "https://github.com/ReptalicaReborn/zalom3ui.git", rev = "ed35a890a1352fb9e07eedcb8a24ae07e80041cc", default-features = false }
+zalo-proto = { git = "https://github.com/ReptalicaReborn/zalom3ui.git", rev = "ed35a890a1352fb9e07eedcb8a24ae07e80041cc" }
 
 # Native Rust GUI (Zero WebView2): GPUI, Zed's GPU UI framework (Direct3D 11 + DirectWrite on
 # Windows, Vulkan via wgpu on Linux), with gpui-component for text inputs and its motion toolkit.

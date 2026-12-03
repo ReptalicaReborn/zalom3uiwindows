@@ -10058,7 +10058,7 @@ dependencies = [
 [[package]]
 name = "zalo-media"
 version = "0.1.0"
-source = "git+https://github.com/ReptalicaReborn/zalom3ui.git?rev=54a220eb4595d3fbeab6d08a6e56f3ef540d6661#54a220eb4595d3fbeab6d08a6e56f3ef540d6661"
+source = "git+https://github.com/ReptalicaReborn/zalom3ui.git?rev=ed35a890a1352fb9e07eedcb8a24ae07e80041cc#ed35a890a1352fb9e07eedcb8a24ae07e80041cc"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -10080,7 +10080,7 @@ dependencies = [
 [[package]]
 name = "zalo-proto"
 version = "0.1.0"
-source = "git+https://github.com/ReptalicaReborn/zalom3ui.git?rev=54a220eb4595d3fbeab6d08a6e56f3ef540d6661#54a220eb4595d3fbeab6d08a6e56f3ef540d6661"
+source = "git+https://github.com/ReptalicaReborn/zalom3ui.git?rev=ed35a890a1352fb9e07eedcb8a24ae07e80041cc#ed35a890a1352fb9e07eedcb8a24ae07e80041cc"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -10110,7 +10110,7 @@ dependencies = [
 [[package]]
 name = "zalo-server"
 version = "0.1.0"
-source = "git+https://github.com/ReptalicaReborn/zalom3ui.git?rev=54a220eb4595d3fbeab6d08a6e56f3ef540d6661#54a220eb4595d3fbeab6d08a6e56f3ef540d6661"
+source = "git+https://github.com/ReptalicaReborn/zalom3ui.git?rev=ed35a890a1352fb9e07eedcb8a24ae07e80041cc#ed35a890a1352fb9e07eedcb8a24ae07e80041cc"
 dependencies = [
  "base64 0.22.1",
  "bytes",
