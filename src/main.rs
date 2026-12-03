@@ -15,7 +15,12 @@ fn main() {
         .try_init();
 
     // Enforce single desktop instance so EmbeddedCore's local store is never locked twice.
-    let _instance = match SingleInstance::new("com.zalom3ui.windows.single-instance") {
+    // Demo mode (`ZALO_DEMO`, sample data for UI work) uses its own data folder, so it may run
+    // beside the real app or other demo windows.
+    let demo = std::env::var_os("ZALO_DEMO").is_some_and(|v| !v.is_empty() && v != "0");
+    let _instance = match (!demo).then(|| SingleInstance::new("com.zalom3ui.windows.single-instance")) {
+        None => None,
+        Some(res) => match res {
         Ok(inst) => {
             if !inst.is_single() {
                 tracing::info!("Another Zalỏ instance is already running; exiting.");
@@ -27,6 +32,7 @@ fn main() {
             tracing::warn!("SingleInstance check failed ({err}); continuing.");
             None
         }
+        },
     };
 
     // The backend (EmbeddedCore, relay server, HTTP, call media) runs on tokio. Entering the

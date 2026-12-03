@@ -588,7 +588,12 @@ impl ZaloApp {
     /// Builds the app state: loads settings, starts the tray, relay and remote socket. Call
     /// [`ZaloApp::start`] once the entity exists to begin fetching and listening.
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let backend = DesktopBackend::new();
+        // Demo mode keeps its own data folder, so it never touches the real session or settings.
+        let backend = if demo::requested().is_some() {
+            DesktopBackend::with_root_dir(std::env::temp_dir().join("zalom3ui-demo"))
+        } else {
+            DesktopBackend::new()
+        };
         let settings = backend.load_desktop_settings();
         let system_accent_hex = backend.system_accent_hex();
         let app_locked = settings.app_lock_enabled && !settings.app_lock_pin_hash.is_empty();
