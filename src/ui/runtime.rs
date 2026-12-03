@@ -33,6 +33,9 @@ static TOKIO: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 pub fn tokio_runtime() -> &'static tokio::runtime::Runtime {
     TOKIO.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(8)
+            .thread_keep_alive(std::time::Duration::from_secs(15))
             .enable_all()
             .thread_name("zalo-tokio")
             .build()

@@ -175,6 +175,17 @@ jobs:
             throw "NSIS installer failed to build Zalo-Windows-Setup.exe"
           }
 
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $lines = @()
+          foreach ($file in @("Zalo-Windows-Setup.exe", "zalom3ui-windows-portable.zip")) {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLowerInvariant()
+            $lines += "$hash  $file"
+          }
+          Set-Content -Path "SHA256SUMS.txt" -Value $lines -Encoding ascii
+          Get-Content "SHA256SUMS.txt"
+
       - name: Upload NSIS installer artifact
         uses: actions/upload-artifact@v4
         with:
@@ -186,3 +197,9 @@ jobs:
         with:
           name: zalom3ui-windows-portable
           path: zalom3ui-windows-portable.zip
+
+      - name: Upload SHA256 checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zalom3ui-windows-sha256sums
+          path: SHA256SUMS.txt

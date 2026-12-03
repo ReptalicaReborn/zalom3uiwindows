@@ -542,6 +542,26 @@ pub enum Message {
     FetchDebugLog(String),
     DebugLogLoaded { title: String, content: String },
 
+    // Inline voice note playback
+    ToggleVoicePlayback {
+        msg_id: String,
+        url: String,
+        duration_ms: u64,
+    },
+    VoicePlaybackResult(Result<(), String>),
+    StopVoicePlayback,
+
+    // In-app GitHub Releases auto-updater
+    CheckForUpdates,
+    UpdateChecked(Result<crate::backend::updater::ReleaseInfo, String>),
+    DownloadUpdate,
+    UpdateDownloaded {
+        version: String,
+        is_portable: bool,
+        res: Result<(PathBuf, bool), String>,
+    },
+    LaunchUpdate,
+
     // Media cache & misc
     StorageBreakdownLoaded(StorageBreakdown),
     ClearMediaCache,
@@ -601,6 +621,7 @@ pub struct ZaloApp {
     pub debug_log_title: String,
     pub debug_log_text: String,
     pub replay_mode: String,
+    pub update_state: crate::backend::updater::UpdateState,
 
     pub threads: Vec<ThreadSummary>,
     pub filter: ThreadFilter,
@@ -805,6 +826,7 @@ impl ZaloApp {
             debug_log_title: String::new(),
             debug_log_text: String::new(),
             replay_mode: "null".to_string(),
+            update_state: crate::backend::updater::UpdateState::Idle,
             threads: Vec::new(),
             filter: ThreadFilter::All,
             active_label_id: None,

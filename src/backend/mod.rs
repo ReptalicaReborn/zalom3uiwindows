@@ -14,6 +14,8 @@ pub mod relay;
 pub mod scheduler;
 pub mod settings_store;
 pub mod tray;
+pub mod updater;
+pub mod voice_player;
 pub mod windows_hello;
 
 use std::path::Path;
@@ -37,6 +39,9 @@ fn fallback_runtime_handle() -> tokio::runtime::Handle {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(8)
+            .thread_keep_alive(Duration::from_secs(15))
             .enable_all()
             .thread_name("zalo-backend-rt")
             .build()
@@ -90,6 +95,7 @@ pub struct DesktopBackend {
     pub scheduler: Arc<scheduler::SchedulerStore>,
     pub presence: Arc<events::PresenceState>,
     pub call_media: Arc<call_media::NativeCallEngine>,
+    pub voice_player: Arc<voice_player::VoicePlayer>,
     pub media_cache: Arc<media_cache::MediaCache>,
     http_client: reqwest::Client,
     event_tx: broadcast::Sender<BackendEvent>,
@@ -106,6 +112,11 @@ impl DesktopBackend {
     pub fn new() -> Self {
         let root_dir = settings_store::resolve_app_root_dir();
         Self::with_root_dir(root_dir)
+    }
+
+    /// Returns a cloned handle to the shared HTTP client.
+    pub fn http_client(&self) -> reqwest::Client {
+        self.http_client.clone()
     }
 
     /// Initializes the backend rooted at a specific directory (useful for portable mode and tests).
@@ -126,6 +137,7 @@ impl DesktopBackend {
         let scheduler = Arc::new(scheduler::SchedulerStore::open(&root_dir));
         let presence = Arc::new(events::PresenceState::new());
         let call_media = Arc::new(call_media::NativeCallEngine::new(recordings_dir));
+        let voice_player = Arc::new(voice_player::VoicePlayer::new());
         let media_cache = Arc::new(media_cache::MediaCache::new(cache_dir));
 
         let http_client = reqwest::Client::builder()
@@ -142,6 +154,7 @@ impl DesktopBackend {
             scheduler,
             presence,
             call_media,
+            voice_player,
             media_cache,
             http_client,
             event_tx,

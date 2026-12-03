@@ -96,6 +96,15 @@ pub fn svg_raw(svg_str: String, width: f32, height: f32) -> Img {
     img(image).w(px(width)).h(px(height)).flex_none()
 }
 
+/// Drops cached rasterized SVGs (delivery checks, QR codes) when hiding to the tray.
+pub fn clear_raster_svg_cache() {
+    RASTER_SVGS.with(|cache| {
+        let mut map = cache.borrow_mut();
+        map.clear();
+        map.shrink_to_fit();
+    });
+}
+
 /// Generates the exact delivery checkmark-in-circle SVG matching Android `Components.kt`:
 /// - `Sent`: 1 outlined circle with check (`12x12`)
 /// - `Delivered`: 2 overlapping outlined circles with checks (`18x12`)
@@ -348,3 +357,12 @@ pub const ICON_EYE_OFF: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewB
 
 /// `expand_more` (dropdown chevron).
 pub const ICON_EXPAND_MORE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M16.59 8.59 12 13.17 7.41 8.59 6 10l6 6 6-6z"/></svg>"##;
+
+/// `play_arrow` (inline voice note play).
+pub const ICON_PLAY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>"##;
+
+/// `pause` (inline voice note pause).
+pub const ICON_PAUSE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>"##;
+
+/// `system_update_alt` / `download` (app updates).
+pub const ICON_DOWNLOAD: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z"/></svg>"##;
