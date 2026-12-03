@@ -11,8 +11,6 @@ use serde_json::{json, Value};
 
 use super::runtime::{Effect, Task};
 use super::*;
-use crate::backend::backup::{export_backup, restore_backup};
-use crate::backend::export::export_chat;
 use crate::backend::tray::{spawn_exit_watchdog, TrayCommand};
 use crate::backend::BackendEvent;
 use crate::models::{
@@ -72,7 +70,15 @@ impl ZaloApp {
     }
 
     pub(crate) fn save_settings(&self) {
-        if let Err(err) = self.backend.save_desktop_settings(&self.settings) {
+        if self.backend.is_daemon_mode() {
+            let b = self.backend.clone();
+            let s = self.settings.clone();
+            tokio::spawn(async move {
+                if let Err(err) = b.save_desktop_settings_async(s).await {
+                    tracing::warn!("Failed to persist settings via daemon: {err}");
+                }
+            });
+        } else if let Err(err) = self.backend.save_desktop_settings(&self.settings) {
             tracing::warn!("Failed to persist settings: {err}");
         }
     }
@@ -118,11 +124,7 @@ impl ZaloApp {
     pub(crate) fn fetch_storage_breakdown_task(&self) -> Task<Message> {
         let b = self.backend.clone();
         Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || b.storage_breakdown())
-                    .await
-                    .unwrap_or_default()
-            },
+            async move { b.storage_breakdown_async().await },
             Message::StorageBreakdownLoaded,
         )
     }
@@ -131,14 +133,62 @@ impl ZaloApp {
         self.toast = Some((msg.into(), now_ms() + 4_000));
     }
 
-    /// Quits the app: stops call media, flushes and stops the core, removes the tray icon, and
-    /// quits GPUI's event loop directly, whether the window is open or closed to the tray. Data is
-    /// flushed by now, so a watchdog then force-ends the process if teardown stalls.
-    pub(crate) fn quit_app(&mut self) -> Task<Message> {
-        self.flush_drafts_if_dirty();
+    /// Exits only the GUI process in 2-process daemon mode (flushing drafts & lock state to the
+    /// daemon first), leaving the headless tray daemon running at < 15 MB Commit Size.
+    pub(crate) fn exit_gui_process(&mut self) -> Task<Message> {
+        self.backend.voice_player.stop();
         self.backend.call_media.stop_call_media();
         let _ = self.backend.call_media.stop_voice_recording();
-        let _ = self.backend.core.stop();
+        self.backend.set_call_active(false);
+        self.backend.set_window_focused(false);
+        let b = self.backend.clone();
+        let dirty = std::mem::take(&mut self.drafts_dirty);
+        let settings = self.settings.clone();
+        let lock_state = crate::backend::daemon_ipc::AppLockState {
+            explicitly_locked: self.app_locked,
+            ever_unlocked: !self.app_locked,
+            last_activity_ms: self.last_activity_ms,
+        };
+        spawn_exit_watchdog(Duration::from_secs(3));
+        Task::perform(
+            async move {
+                if dirty {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(1200),
+                        b.save_desktop_settings_async(settings),
+                    )
+                    .await;
+                }
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    b.push_lock_state_async(lock_state),
+                )
+                .await;
+            },
+            |_| Message::FinishQuit,
+        )
+    }
+
+    /// Quits the app: stops call media, flushes and stops the core (or signals daemon Quit All in
+    /// 2-process mode), removes the tray icon, and quits GPUI's event loop directly.
+    pub(crate) fn quit_app(&mut self) -> Task<Message> {
+        self.flush_drafts_if_dirty();
+        self.backend.voice_player.stop();
+        self.backend.call_media.stop_call_media();
+        let _ = self.backend.call_media.stop_voice_recording();
+        self.backend.set_call_active(false);
+        if self.backend.is_daemon_mode() {
+            let b = self.backend.clone();
+            spawn_exit_watchdog(Duration::from_secs(5));
+            return Task::perform(
+                async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), b.quit_daemon_async())
+                        .await;
+                },
+                |_| Message::FinishQuit,
+            );
+        }
+        self.backend.stop_local_core_if_owned();
         self._tray = None;
         spawn_exit_watchdog(Duration::from_secs(5));
         Task::effect(Effect::Quit)
@@ -573,26 +623,19 @@ impl ZaloApp {
     }
 
     pub(crate) fn start_native_call_media(&self, call: &ActiveCall) {
-        if let Some(core) = self.backend.core.current() {
-            let (tx, mut rx) = tokio::sync::broadcast::channel(64);
-            let backend_clone = self.backend.clone();
-            tokio::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
-                    backend_clone.emit_event(ev);
-                }
-            });
-            let record_peer = if self.settings.call_recording_enabled {
-                Some((call.call_id.as_str(), call.caller_name.as_str()))
-            } else {
-                None
-            };
-            if let Err(err) =
-                self.backend
-                    .call_media
-                    .start_call_media(&core, call.video, record_peer, tx)
-            {
-                tracing::warn!("Call media start failed: {err}");
-            }
+        let record_peer = if self.settings.call_recording_enabled {
+            Some((call.call_id.as_str(), call.caller_name.as_str()))
+        } else {
+            None
+        };
+        if let Err(err) = self.backend.start_call_media_for(
+            &self.settings.server,
+            call.video,
+            record_peer,
+        ) {
+            tracing::warn!("Call media start failed: {err}");
+        } else {
+            self.backend.set_call_active(true);
         }
     }
 
@@ -702,8 +745,14 @@ impl ZaloApp {
                 if let Some(call_val) = val.get("call") {
                     if call_val.is_null() {
                         self.backend.call_media.stop_call_media();
+                        self.backend.set_call_active(false);
                         self.active_call = None;
                         self.call_video_frame = None;
+                        if self.exit_after_call && self.hidden_to_tray && self.backend.is_daemon_mode()
+                        {
+                            self.exit_after_call = false;
+                            return self.exit_gui_process();
+                        }
                     } else if let Ok(c) = serde_json::from_value::<ActiveCall>(call_val.clone()) {
                         let became_connected = c.state == "connected"
                             && self
@@ -751,6 +800,20 @@ impl ZaloApp {
             }
             Message::WindowCloseRequested => {
                 self.flush_drafts_if_dirty();
+                if self.backend.is_daemon_mode() {
+                    if self.settings.eco_tray_mode {
+                        if self.active_call.is_some() || self.recording_voice {
+                            self.exit_after_call = true;
+                            self.hidden_to_tray = true;
+                            self.show_toast(
+                                "Call in progress — minimized; closing will resume after call ends.",
+                            );
+                            return Task::effect(Effect::HideToTray);
+                        }
+                        return self.exit_gui_process();
+                    }
+                    return self.quit_app();
+                }
                 if self.settings.eco_tray_mode && self._tray.is_some() {
                     self.hidden_to_tray = true;
                     Task::batch(vec![
@@ -763,7 +826,8 @@ impl ZaloApp {
             }
             Message::WindowFocusChanged(true) => {
                 self.window_focused = true;
-                self.backend.presence.set_window_focused(true);
+                self.exit_after_call = false;
+                self.backend.set_window_focused(true);
                 // Focus means the window is on screen, however it got there.
                 let was_hidden = std::mem::take(&mut self.hidden_to_tray);
                 self.housekeeping();
@@ -781,7 +845,7 @@ impl ZaloApp {
                 self.window_focused = false;
                 self.keyboard_modifiers = Modifiers::default();
                 self.flush_drafts_if_dirty();
-                self.backend.presence.set_window_focused(false);
+                self.backend.set_window_focused(false);
                 Task::none()
             }
             Message::FileDropped(path) => {
@@ -914,13 +978,38 @@ impl ZaloApp {
                 },
                 BackendEvent::Toast(msg) => {
                     self.show_toast(msg);
-                    self.scheduled_items =
-                        serde_json::from_value(self.backend.scheduler.scheduled_list())
-                            .unwrap_or_default();
-                    self.reminder_items =
-                        serde_json::from_value(self.backend.scheduler.reminders_list())
-                            .unwrap_or_default();
+                    let b = self.backend.clone();
+                    let b2 = self.backend.clone();
+                    Task::batch(vec![
+                        Task::perform(
+                            async move { b.scheduled_list_async().await },
+                            Message::ScheduledListLoaded,
+                        ),
+                        Task::perform(
+                            async move { b2.reminders_list_async().await },
+                            Message::RemindersListLoaded,
+                        ),
+                    ])
+                }
+                BackendEvent::ActivateWindow { .. } => self.show_window_from_tray(),
+                BackendEvent::SettingsSynced(next) => {
+                    self.settings = next;
                     Task::none()
+                }
+                BackendEvent::DaemonQuit => self.exit_gui_process(),
+                BackendEvent::DaemonDisconnected => {
+                    self.daemon_disconnected = true;
+                    self.show_toast("Reconnecting to background service…");
+                    Task::none()
+                }
+                BackendEvent::DaemonReconnected => {
+                    self.daemon_disconnected = false;
+                    self.show_toast("Background service reconnected.");
+                    let b = self.backend.clone();
+                    Task::perform(
+                        async move { b.bootstrap_from_daemon().await },
+                        Message::DaemonBootstrapLoaded,
+                    )
                 }
             },
 
@@ -990,11 +1079,11 @@ impl ZaloApp {
                 )
             }
             Message::RestartCore => {
-                match self.backend.core.restart() {
-                    Ok(_) => self.show_toast("Embedded core restarted."),
-                    Err(err) => self.show_toast(format!("Restart failed: {err}")),
-                }
-                self.fetch_status_task()
+                let b = self.backend.clone();
+                Task::perform(
+                    async move { b.restart_core_async().await },
+                    Message::CoreRestarted,
+                )
             }
             Message::PauseListener => {
                 let b = self.backend.clone();
@@ -2629,7 +2718,7 @@ impl ZaloApp {
                 thread_name,
                 format,
             } => {
-                let core = self.backend.core.clone();
+                let b = self.backend.clone();
                 let ext = format.clone();
                 let suggested = format!("zalo-export-{}.{ext}", tref.id);
                 Task::perform(
@@ -2641,13 +2730,12 @@ impl ZaloApp {
                         else {
                             return Ok(String::new());
                         };
-                        export_chat(
-                            &core,
-                            &tref.kind,
-                            &tref.id,
-                            &thread_name,
-                            &format,
-                            handle.path(),
+                        b.export_chat_async(
+                            tref.kind,
+                            tref.id,
+                            thread_name,
+                            format,
+                            handle.path().to_path_buf(),
                         )
                         .await
                         .map(|p| format!("Exported to {p}"))
@@ -3139,23 +3227,19 @@ impl ZaloApp {
                     "text": text,
                     "sendAt": send_at,
                 });
-                match self.backend.scheduler.scheduled_add(item) {
-                    Ok(_) => {
-                        self.scheduled_items =
-                            serde_json::from_value(self.backend.scheduler.scheduled_list())
-                                .unwrap_or_default();
-                        self.show_toast(format!("Scheduled to send in {mins} min."));
-                    }
-                    Err(err) => self.show_toast(err),
-                }
-                Task::none()
+                let b = self.backend.clone();
+                self.show_toast(format!("Scheduled to send in {mins} min."));
+                Task::perform(
+                    async move { b.scheduled_add_async(item).await },
+                    Message::ScheduledListLoaded,
+                )
             }
             Message::RemoveScheduledMessage(id) => {
-                let _ = self.backend.scheduler.scheduled_remove(&id);
-                self.scheduled_items =
-                    serde_json::from_value(self.backend.scheduler.scheduled_list())
-                        .unwrap_or_default();
-                Task::none()
+                let b = self.backend.clone();
+                Task::perform(
+                    async move { b.scheduled_remove_async(&id).await },
+                    Message::ScheduledListLoaded,
+                )
             }
             Message::OpenReminderModal {
                 thread_key,
@@ -3188,23 +3272,19 @@ impl ZaloApp {
                     "text": text,
                     "remindAt": remind_at,
                 });
-                match self.backend.scheduler.reminders_add(item) {
-                    Ok(_) => {
-                        self.reminder_items =
-                            serde_json::from_value(self.backend.scheduler.reminders_list())
-                                .unwrap_or_default();
-                        self.show_toast(format!("Reminder set for {mins} min."));
-                    }
-                    Err(err) => self.show_toast(err),
-                }
-                Task::none()
+                let b = self.backend.clone();
+                self.show_toast(format!("Reminder set for {mins} min."));
+                Task::perform(
+                    async move { b.reminders_add_async(item).await },
+                    Message::RemindersListLoaded,
+                )
             }
             Message::RemoveReminder(id) => {
-                let _ = self.backend.scheduler.reminders_remove(&id);
-                self.reminder_items =
-                    serde_json::from_value(self.backend.scheduler.reminders_list())
-                        .unwrap_or_default();
-                Task::none()
+                let b = self.backend.clone();
+                Task::perform(
+                    async move { b.reminders_remove_async(&id).await },
+                    Message::RemindersListLoaded,
+                )
             }
 
             // ---- Calls ----
@@ -3352,8 +3432,12 @@ impl ZaloApp {
                 if open {
                     // Like Android, Settings opens on its category list.
                     self.settings_page = SettingsPage::Top;
-                    self.relay_status = self.backend.relay.get_status().ok();
+                    let b = self.backend.clone();
                     return Task::batch(vec![
+                        Task::perform(
+                            async move { b.relay_status_async().await },
+                            Message::RelayStatusLoaded,
+                        ),
                         self.fetch_core_prefs_task(),
                         self.fetch_storage_breakdown_task(),
                     ]);
@@ -3363,7 +3447,11 @@ impl ZaloApp {
             Message::SelectSettingsPage(page) => {
                 self.settings_page = page;
                 if page == SettingsPage::Connection {
-                    self.relay_status = self.backend.relay.get_status().ok();
+                    let b = self.backend.clone();
+                    return Task::perform(
+                        async move { b.relay_status_async().await },
+                        Message::RelayStatusLoaded,
+                    );
                 } else if page == SettingsPage::Chats {
                     return self.fetch_storage_breakdown_task();
                 }
@@ -3629,7 +3717,7 @@ impl ZaloApp {
                     self.show_toast("Enter a backup password first.");
                     return Task::none();
                 }
-                let core = self.backend.core.clone();
+                let b = self.backend.clone();
                 Task::perform(
                     async move {
                         let Some(handle) = rfd::AsyncFileDialog::new()
@@ -3640,7 +3728,8 @@ impl ZaloApp {
                         else {
                             return Ok(String::new());
                         };
-                        export_backup(&core, &pwd, handle.path())
+                        b.export_backup_async(pwd, handle.path().to_path_buf())
+                            .await
                             .map(|p| format!("Encrypted backup saved to {p}"))
                     },
                     Message::ActionResult,
@@ -3652,8 +3741,7 @@ impl ZaloApp {
                     self.show_toast("Enter the backup password first.");
                     return Task::none();
                 }
-                let core = self.backend.core.clone();
-                let sched = self.backend.scheduler.clone();
+                let b = self.backend.clone();
                 Task::perform(
                     async move {
                         let Some(handle) = rfd::AsyncFileDialog::new()
@@ -3663,7 +3751,8 @@ impl ZaloApp {
                         else {
                             return Ok(String::new());
                         };
-                        restore_backup(&core, Some(&sched), &pwd, handle.path())
+                        b.restore_backup_async(pwd, handle.path().to_path_buf())
+                            .await
                             .map(|_| "Backup restored and core restarted.".to_string())
                     },
                     Message::ActionResult,
@@ -3678,7 +3767,9 @@ impl ZaloApp {
                     if let Some(h) = self.remote_ws_task.take() {
                         h.abort();
                     }
-                    let _ = self.backend.core.start();
+                    if !self.backend.is_daemon_mode() {
+                        let _ = self.backend.core.start();
+                    }
                     self.fetch_status_task()
                 } else {
                     Task::none()
@@ -3699,11 +3790,13 @@ impl ZaloApp {
                 if let Some(h) = self.remote_ws_task.take() {
                     h.abort();
                 }
-                if !self.settings.server.on_device {
-                    self.remote_ws_task =
-                        Some(self.backend.spawn_remote_ws(self.settings.server.clone()));
-                } else {
-                    let _ = self.backend.core.start();
+                if !self.backend.is_daemon_mode() {
+                    if !self.settings.server.on_device {
+                        self.remote_ws_task =
+                            Some(self.backend.spawn_remote_ws(self.settings.server.clone()));
+                    } else {
+                        let _ = self.backend.core.start();
+                    }
                 }
                 self.fetch_status_task()
             }
@@ -3719,7 +3812,7 @@ impl ZaloApp {
                 Task::none()
             }
             Message::ToggleRelay(enabled) => {
-                let relay = self.backend.relay.clone();
+                let b = self.backend.clone();
                 let host = Some(self.relay_host_input.clone());
                 let port = self.relay_port_input.trim().parse::<u16>().ok();
                 let custom = if self.relay_custom_url_input.trim().is_empty() {
@@ -3728,7 +3821,10 @@ impl ZaloApp {
                     Some(self.relay_custom_url_input.trim().to_string())
                 };
                 Task::perform(
-                    async move { relay.configure(enabled, host, port, custom, Some(false)).await },
+                    async move {
+                        b.relay_configure_async(enabled, host, port, custom, Some(false))
+                            .await
+                    },
                     Message::RelayStatusLoaded,
                 )
             }
@@ -3745,7 +3841,7 @@ impl ZaloApp {
                 Task::none()
             }
             Message::ApplyRelayConfig { regenerate_token } => {
-                let relay = self.backend.relay.clone();
+                let b = self.backend.clone();
                 let enabled = self.relay_status.as_ref().is_some_and(|r| r.enabled);
                 let host = Some(self.relay_host_input.clone());
                 let port = self.relay_port_input.trim().parse::<u16>().ok();
@@ -3756,22 +3852,28 @@ impl ZaloApp {
                 };
                 Task::perform(
                     async move {
-                        relay
-                            .configure(enabled, host, port, custom, Some(regenerate_token))
-                            .await
+                        b.relay_configure_async(
+                            enabled,
+                            host,
+                            port,
+                            custom,
+                            Some(regenerate_token),
+                        )
+                        .await
                     },
                     Message::RelayStatusLoaded,
                 )
             }
             Message::SelectRelayUrl(url) => {
-                if let Ok(qr) = self.backend.relay.get_qr(&url) {
-                    if let Some(st) = &mut self.relay_status {
-                        st.selected_url = url;
-                        st.pairing_uri = qr.pairing_uri;
-                        st.qr_svg = qr.qr_svg;
-                    }
-                }
-                Task::none()
+                let b = self.backend.clone();
+                let url_clone = url.clone();
+                Task::perform(
+                    async move {
+                        let res = b.relay_qr_async(&url_clone).await;
+                        (url_clone, res)
+                    },
+                    |(url, res)| Message::RelayQrLoaded { url, res },
+                )
             }
             Message::SetEcoTrayMode(v) => {
                 self.settings.eco_tray_mode = v;
@@ -3823,9 +3925,11 @@ impl ZaloApp {
             }
             Message::FetchDebugLog(kind) => {
                 if kind == "startup" {
-                    self.debug_log_title = "Startup log".to_string();
-                    self.debug_log_text = self.backend.core.get_startup_log();
-                    return Task::none();
+                    let b = self.backend.clone();
+                    return Task::perform(
+                        async move { ("Startup log".to_string(), b.startup_log_async().await) },
+                        |(title, content)| Message::DebugLogLoaded { title, content },
+                    );
                 }
                 let (title, path) = match kind.as_str() {
                     "call" => ("Call trace log", "/api/debug/call-log"),
@@ -3865,15 +3969,7 @@ impl ZaloApp {
 
                 let b = self.backend.clone();
                 Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            let freed = b.clear_media_cache()?;
-                            let breakdown = b.storage_breakdown();
-                            Ok((freed, breakdown))
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(format!("Cache clear task failed: {e}")))
-                    },
+                    async move { b.clear_media_cache_async().await },
                     Message::MediaCacheCleared,
                 )
             }
@@ -4105,6 +4201,114 @@ impl ZaloApp {
                 }
                 Task::batch(tasks)
             }
+
+            // ---- 2-process daemon synchronization ----
+            Message::DaemonBootstrapLoaded(res) => match res {
+                Ok(boot) => {
+                    self.core_error = None;
+                    self.daemon_disconnected = false;
+                    self.settings = boot.settings;
+                    if let Ok(cp) = serde_json::from_value::<CorePrefs>(boot.core_prefs) {
+                        self.core_prefs = cp;
+                    }
+                    if let Some(st) = boot.relay_status {
+                        self.relay_host_input = st.host.clone();
+                        self.relay_port_input = st.port.to_string();
+                        self.relay_status = Some(st);
+                    }
+                    self.scheduled_items =
+                        serde_json::from_value(boot.scheduled).unwrap_or_default();
+                    self.reminder_items =
+                        serde_json::from_value(boot.reminders).unwrap_or_default();
+
+                    // Reconcile RAM-only app lock state carried across GUI exits/respawns.
+                    if self.settings.app_lock_configured() {
+                        let elapsed_ms = now_ms().saturating_sub(boot.lock_state.last_activity_ms);
+                        let timeout_ms =
+                            (self.settings.app_lock_timeout_secs as i64).saturating_mul(1000);
+                        let timed_out = timeout_ms > 0 && elapsed_ms >= timeout_ms;
+                        self.app_locked = boot.lock_state.explicitly_locked
+                            || !boot.lock_state.ever_unlocked
+                            || timed_out;
+                        if !self.app_locked {
+                            self.last_activity_ms = now_ms();
+                        }
+                    } else {
+                        self.app_locked = false;
+                    }
+
+                    let mut tasks = Vec::new();
+                    if let Ok(st) = serde_json::from_value::<SessionStatus>(boot.status) {
+                        let logged_in = st.is_logged_in();
+                        self.status = st;
+                        if let Some(u) = self.status.own_avatar.clone() {
+                            if let Some(t) = self.queue_image_fetch(&u) {
+                                tasks.push(t);
+                            }
+                        }
+                        if logged_in {
+                            if let Ok(threads) =
+                                serde_json::from_value::<Vec<ThreadSummary>>(boot.threads)
+                            {
+                                tasks.push(Task::done(Message::ThreadsLoaded(Ok(threads))));
+                            } else {
+                                tasks.push(self.fetch_threads_task());
+                            }
+                            if let Ok(labels) =
+                                serde_json::from_value::<Vec<ChatLabel>>(boot.labels)
+                            {
+                                self.labels = labels;
+                            }
+                        }
+                    } else {
+                        tasks.push(self.fetch_status_task());
+                    }
+                    Task::batch(tasks)
+                }
+                Err(err) => {
+                    self.core_error = Some(err);
+                    self.fetch_status_task()
+                }
+            },
+            Message::ScheduledListLoaded(res) => {
+                match res {
+                    Ok(v) => {
+                        self.scheduled_items = serde_json::from_value(v).unwrap_or_default();
+                    }
+                    Err(err) => self.show_toast(err),
+                }
+                Task::none()
+            }
+            Message::RemindersListLoaded(res) => {
+                match res {
+                    Ok(v) => {
+                        self.reminder_items = serde_json::from_value(v).unwrap_or_default();
+                    }
+                    Err(err) => self.show_toast(err),
+                }
+                Task::none()
+            }
+            Message::RelayQrLoaded { url, res } => {
+                match res {
+                    Ok(qr) => {
+                        if let Some(st) = &mut self.relay_status {
+                            st.selected_url = url;
+                            st.pairing_uri = qr.pairing_uri;
+                            st.qr_svg = qr.qr_svg;
+                        }
+                    }
+                    Err(err) => self.show_toast(err),
+                }
+                Task::none()
+            }
+            Message::CoreRestarted(res) => {
+                match res {
+                    Ok(_) => self.show_toast("Embedded core restarted."),
+                    Err(err) => self.show_toast(format!("Restart failed: {err}")),
+                }
+                self.fetch_status_task()
+            }
+            Message::FinishQuit => Task::effect(Effect::Quit),
         }
     }
 
