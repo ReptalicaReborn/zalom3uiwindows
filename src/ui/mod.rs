@@ -437,6 +437,9 @@ pub enum Message {
     ToggleForwardTarget(String),
     ConfirmForward,
     OpenLightbox { url: String, title: String },
+    CopyImageToClipboard(String),
+    LightboxStep(isize),
+    LightboxZoom(f32),
     SaveMediaToDisk { url: String, suggested_name: String },
     OpenHistorySyncModal,
     HistorySyncLoaded(Result<HistorySyncStatus, String>),
@@ -535,6 +538,8 @@ pub enum Message {
     SelectRelayUrl(String),
     SetEcoTrayMode(bool),
     SetAutostart(bool),
+    SetStartMinimized(bool),
+    SetNotificationSound(bool),
 
     // Developer
     SetPerfOverlay(bool),
@@ -550,6 +555,11 @@ pub enum Message {
     },
     VoicePlaybackResult(Result<(), String>),
     StopVoicePlayback,
+    CycleVoiceSpeed,
+    SeekVoicePlayback {
+        msg_id: String,
+        fraction: f32,
+    },
 
     // In-app GitHub Releases auto-updater
     CheckForUpdates,
@@ -700,6 +710,9 @@ pub struct ZaloApp {
     /// Downloaded pictures by URL, decoded and kept under a memory budget (see `pictures.rs`).
     pub pictures: pictures::PictureStore,
     pub image_inflight: HashSet<String>,
+    pub lightbox_gallery: Vec<(String, String)>,
+    pub lightbox_index: usize,
+    pub lightbox_zoom: f32,
     pub toast: Option<(String, i64)>,
     pub frame_count: u64,
 
@@ -897,6 +910,9 @@ impl ZaloApp {
             storage_breakdown: StorageBreakdown::default(),
             pictures: pictures::PictureStore::default(),
             image_inflight: HashSet::new(),
+            lightbox_gallery: Vec::new(),
+            lightbox_index: 0,
+            lightbox_zoom: 1.0,
             toast: None,
             frame_count: 0,
             demo: false,
@@ -1201,14 +1217,28 @@ pub fn open_main_window(app: Entity<ZaloApp>, cx: &mut App) {
     }
 }
 
-/// Creates the app entity, starts it, and opens the window. Called from `main` inside
-/// `Application::run`.
-pub fn launch(cx: &mut App) {
+/// Creates the app entity, starts it, and opens the window (unless `start_minimized` is set and
+/// the system tray is available, in which case the app stays headless in Eco Tray until opened).
+pub fn launch_with_options(cx: &mut App, start_minimized: bool) {
     typography::register_fonts(cx);
     let app = cx.new(ZaloApp::new);
     app.update(cx, |app, cx| app.start(cx));
     cx.set_global(AppEntity(app.clone()));
-    open_main_window(app, cx);
+    let can_start_in_tray = start_minimized && app.read(cx)._tray.is_some();
+    if can_start_in_tray {
+        app.update(cx, |app, _| {
+            app.hidden_to_tray = true;
+            app.window_focused = false;
+        });
+    } else {
+        open_main_window(app, cx);
+    }
+}
+
+/// Creates the app entity, starts it, and opens the window. Called from `main` inside
+/// `Application::run`.
+pub fn launch(cx: &mut App) {
+    launch_with_options(cx, false);
 }
 
 impl Render for ZaloApp {

@@ -329,6 +329,10 @@ impl ZaloApp {
         self.sticker_results.shrink_to_fit();
         self.debug_log_text.clear();
         self.debug_log_text.shrink_to_fit();
+        self.lightbox_gallery.clear();
+        self.lightbox_gallery.shrink_to_fit();
+        self.lightbox_index = 0;
+        self.lightbox_zoom = 1.0;
         self.last_modal = None;
         self.last_open_thread = None;
         self.chat_list.reset(0);
@@ -643,8 +647,18 @@ impl ZaloApp {
                         }
                         // Someone else's message in the chat on screen is read as it arrives (Android does
                         // the same); the read reloads the list itself, after the count is cleared.
-                        let in_open_chat = !msg.is_self
+                        let is_self = msg.is_self;
+                        let in_open_chat = !is_self
                             && self.active_thread.as_ref().is_some_and(|a| a.key() == key);
+                        if !is_self
+                            && self.settings.notifications_enabled
+                            && !self.window_focused
+                            && !self.hidden_to_tray
+                        {
+                            if let Some(hwnd) = self.hwnd {
+                                crate::backend::tray::flash_window_taskbar(hwnd);
+                            }
+                        }
                         let list = self.messages_by_thread.entry(key).or_default();
                         if let Some(existing) = list.iter_mut().find(|m| m.id == msg.id) {
                             *existing = msg;
@@ -728,6 +742,11 @@ impl ZaloApp {
             Message::Tick => {
                 self.frame_count = self.frame_count.wrapping_add(1);
                 self.housekeeping();
+                if let Some(finished_id) = self.backend.voice_player.take_finished_msg_id() {
+                    if let Some(next_voice) = self.find_next_voice_message(&finished_id) {
+                        return Task::done(next_voice);
+                    }
+                }
                 Task::none()
             }
             Message::WindowCloseRequested => {
@@ -777,6 +796,19 @@ impl ZaloApp {
             Message::KeyPressed { key, modifiers } => {
                 self.keyboard_modifiers = modifiers;
                 self.last_activity_ms = now_ms();
+                if matches!(self.active_modal, Some(ActiveModal::Lightbox { .. }))
+                    && !modifiers.control()
+                    && !modifiers.alt()
+                {
+                    match key.to_ascii_lowercase().as_str() {
+                        "left" | "arrowleft" => return Task::done(Message::LightboxStep(-1)),
+                        "right" | "arrowright" => return Task::done(Message::LightboxStep(1)),
+                        "+" | "=" => return Task::done(Message::LightboxZoom(0.25)),
+                        "-" | "_" => return Task::done(Message::LightboxZoom(-0.25)),
+                        "0" => return Task::done(Message::LightboxZoom(0.0)),
+                        _ => {}
+                    }
+                }
                 if modifiers.command() && !modifiers.alt() && !modifiers.shift() {
                     let in_chat_workspace = self.status.is_logged_in()
                         && !self.settings_open
@@ -2867,12 +2899,132 @@ impl ZaloApp {
                 )
             }
             Message::OpenLightbox { url, title } => {
+                let mut gallery: Vec<(String, String)> = Vec::new();
+                if let Some(active) = self.active_thread.as_ref() {
+                    if let Some(msgs) = self.messages_by_thread.get(&active.key()) {
+                        for m in msgs {
+                            if m.recalled {
+                                continue;
+                            }
+                            let Some(att) = m.attachment.as_ref() else {
+                                continue;
+                            };
+                            if !matches!(att.kind.as_deref(), Some("photo" | "gif")) {
+                                continue;
+                            }
+                            let Some(item_url) = att.remote_href().or_else(|| att.remote_thumb())
+                            else {
+                                continue;
+                            };
+                            if gallery.iter().any(|(u, _)| u == item_url) {
+                                continue;
+                            }
+                            let item_title = att
+                                .title
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("Photo")
+                                .to_string();
+                            gallery.push((item_url.to_string(), item_title));
+                        }
+                    }
+                }
+                let index = if let Some(idx) = gallery.iter().position(|(u, _)| u == &url) {
+                    idx
+                } else {
+                    gallery.push((url.clone(), title.clone()));
+                    gallery.len() - 1
+                };
+                self.lightbox_gallery = gallery;
+                self.lightbox_index = index;
+                self.lightbox_zoom = 1.0;
+
                 let mut tasks = Vec::new();
                 if let Some(t) = self.queue_picture_fetch(&url, pictures::VIEWER_MAX_SIDE) {
                     tasks.push(t);
                 }
+                // Prefetch immediate gallery neighbors for instant Left/Right navigation.
+                for neighbor in [index.checked_sub(1), index.checked_add(1)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some((n_url, _)) = self.lightbox_gallery.get(neighbor).cloned() {
+                        if let Some(t) =
+                            self.queue_picture_fetch(&n_url, pictures::VIEWER_MAX_SIDE)
+                        {
+                            tasks.push(t);
+                        }
+                    }
+                }
                 self.active_modal = Some(ActiveModal::Lightbox { url, title });
                 Task::batch(tasks)
+            }
+            Message::CopyImageToClipboard(url) => {
+                let cache = self.backend.media_cache.clone();
+                Task::perform(
+                    async move {
+                        let bytes = cache.fetch_bytes(&url).await?;
+                        tokio::task::spawn_blocking(move || {
+                            let rgba = image::load_from_memory(&bytes)
+                                .map_err(|e| format!("Failed to decode image: {e}"))?
+                                .to_rgba8();
+                            let (w, h) = rgba.dimensions();
+                            let mut cb = arboard::Clipboard::new()
+                                .map_err(|e| format!("Clipboard unavailable: {e}"))?;
+                            cb.set_image(arboard::ImageData {
+                                width: w as usize,
+                                height: h as usize,
+                                bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+                            })
+                            .map_err(|e| format!("Failed to copy image: {e}"))?;
+                            Ok::<String, String>("Image copied to clipboard.".to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Clipboard copy task failed: {e}")))
+                    },
+                    Message::ActionResult,
+                )
+            }
+            Message::LightboxStep(delta) => {
+                if !matches!(self.active_modal, Some(ActiveModal::Lightbox { .. }))
+                    || self.lightbox_gallery.is_empty()
+                {
+                    return Task::none();
+                }
+                let max_idx = self.lightbox_gallery.len().saturating_sub(1) as isize;
+                let next_idx = (self.lightbox_index as isize + delta).clamp(0, max_idx) as usize;
+                if next_idx == self.lightbox_index {
+                    return Task::none();
+                }
+                self.lightbox_index = next_idx;
+                self.lightbox_zoom = 1.0;
+                let (url, title) = self.lightbox_gallery[next_idx].clone();
+                let mut tasks = Vec::new();
+                if let Some(t) = self.queue_picture_fetch(&url, pictures::VIEWER_MAX_SIDE) {
+                    tasks.push(t);
+                }
+                for neighbor in [next_idx.checked_sub(1), next_idx.checked_add(1)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some((n_url, _)) = self.lightbox_gallery.get(neighbor).cloned() {
+                        if let Some(t) =
+                            self.queue_picture_fetch(&n_url, pictures::VIEWER_MAX_SIDE)
+                        {
+                            tasks.push(t);
+                        }
+                    }
+                }
+                self.active_modal = Some(ActiveModal::Lightbox { url, title });
+                Task::batch(tasks)
+            }
+            Message::LightboxZoom(delta) => {
+                if delta == 0.0 {
+                    self.lightbox_zoom = 1.0;
+                } else {
+                    self.lightbox_zoom = (self.lightbox_zoom + delta).clamp(1.0, 3.0);
+                }
+                Task::none()
             }
             Message::SaveMediaToDisk {
                 url,
@@ -3285,6 +3437,11 @@ impl ZaloApp {
                 self.save_settings();
                 Task::none()
             }
+            Message::SetNotificationSound(v) => {
+                self.settings.notification_sound = v;
+                self.save_settings();
+                Task::none()
+            }
             Message::SetHideOfficialAccounts(v) => {
                 self.settings.hide_official_accounts = v;
                 self.save_settings();
@@ -3624,8 +3781,18 @@ impl ZaloApp {
             Message::SetAutostart(v) => {
                 self.settings.autostart = v;
                 self.save_settings();
-                if let Err(err) = self.backend.set_autostart(v) {
+                if let Err(err) = self.backend.set_autostart(v, self.settings.start_minimized) {
                     self.show_toast(err);
+                }
+                Task::none()
+            }
+            Message::SetStartMinimized(v) => {
+                self.settings.start_minimized = v;
+                self.save_settings();
+                if self.settings.autostart {
+                    if let Err(err) = self.backend.set_autostart(true, v) {
+                        self.show_toast(err);
+                    }
                 }
                 Task::none()
             }
@@ -3801,6 +3968,14 @@ impl ZaloApp {
                 self.backend.voice_player.stop();
                 Task::none()
             }
+            Message::CycleVoiceSpeed => {
+                self.backend.voice_player.cycle_speed();
+                Task::none()
+            }
+            Message::SeekVoicePlayback { msg_id, fraction } => {
+                self.backend.voice_player.seek_fraction(&msg_id, fraction);
+                Task::none()
+            }
 
             // ---- In-app GitHub Releases auto-updater ----
             Message::CheckForUpdates => {
@@ -3948,6 +4123,33 @@ impl ZaloApp {
             },
             Message::CorePrefsLoaded,
         )
+    }
+
+    /// If the message immediately following `finished_msg_id` in the open chat is another
+    /// non-recalled voice message with a playable URL, returns a `ToggleVoicePlayback` message
+    /// so consecutive voice notes auto-play seamlessly.
+    fn find_next_voice_message(&self, finished_msg_id: &str) -> Option<Message> {
+        let active = self.active_thread.as_ref()?;
+        let msgs = self.messages_by_thread.get(&active.key())?;
+        let idx = msgs.iter().position(|m| m.id == finished_msg_id)?;
+        let next = msgs.get(idx + 1)?;
+        if next.recalled {
+            return None;
+        }
+        let att = next.attachment.as_ref()?;
+        if att.kind.as_deref() != Some("voice") {
+            return None;
+        }
+        let url = att
+            .remote_href()
+            .or_else(|| att.remote_thumb())
+            .map(str::to_string)?;
+        let duration_ms = att.duration.unwrap_or(0).max(0) as u64;
+        Some(Message::ToggleVoicePlayback {
+            msg_id: next.id.clone(),
+            url,
+            duration_ms,
+        })
     }
 }
 

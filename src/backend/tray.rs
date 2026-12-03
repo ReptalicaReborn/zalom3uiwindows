@@ -374,6 +374,50 @@ pub fn spawn_system_tray(event_tx: broadcast::Sender<BackendEvent>) -> Option<Tr
     })
 }
 
+#[repr(C)]
+#[allow(dead_code)]
+struct FlashWInfo {
+    cb_size: u32,
+    hwnd: isize,
+    dw_flags: u32,
+    u_count: u32,
+    dw_timeout: u32,
+}
+
+#[allow(dead_code)]
+const FLASHW_TRAY: u32 = 0x0000_0002;
+#[allow(dead_code)]
+const FLASHW_TIMERNOFG: u32 = 0x0000_000C;
+
+/// Flashes the application's Windows taskbar button when an unfocused window needs attention.
+/// Safe no-op when `hwnd == 0` or on non-Windows platforms.
+pub fn flash_window_taskbar(hwnd: isize) {
+    #[cfg(windows)]
+    {
+        if hwnd == 0 {
+            return;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn FlashWindowEx(pfwi: *const FlashWInfo) -> i32;
+        }
+        let info = FlashWInfo {
+            cb_size: std::mem::size_of::<FlashWInfo>() as u32,
+            hwnd,
+            dw_flags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+            u_count: 3,
+            dw_timeout: 0,
+        };
+        unsafe {
+            FlashWindowEx(&info as *const FlashWInfo);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,5 +469,14 @@ mod tests {
             format_tray_tooltip(3, Some("Reconnecting…")),
             "Zalỏ — 3 unread messages (Reconnecting…)"
         );
+    }
+
+    #[test]
+    fn flash_window_info_matches_win32_abi_and_zero_hwnd_is_safe() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<FlashWInfo>(), 32);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(std::mem::size_of::<FlashWInfo>(), 20);
+        flash_window_taskbar(0);
     }
 }

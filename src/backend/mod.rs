@@ -220,7 +220,7 @@ impl DesktopBackend {
     }
 
     /// Enables or disables launch-at-login (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows).
-    pub fn set_autostart(&self, enabled: bool) -> Result<(), String> {
+    pub fn set_autostart(&self, enabled: bool, start_minimized: bool) -> Result<(), String> {
         #[cfg(windows)]
         {
             use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
@@ -237,7 +237,7 @@ impl DesktopBackend {
             if enabled {
                 let exe = std::env::current_exe()
                     .map_err(|e| format!("Failed to locate current executable: {e}"))?;
-                let cmd = format!("\"{}\"", exe.display());
+                let cmd = format_autostart_command(&exe, start_minimized);
                 run_key
                     .set_value("Zalom3UI", &cmd)
                     .map_err(|e| format!("Failed to write Windows autostart entry: {e}"))?;
@@ -250,7 +250,7 @@ impl DesktopBackend {
         }
         #[cfg(not(windows))]
         {
-            let _ = enabled;
+            let _ = (enabled, start_minimized);
             Ok(())
         }
     }
@@ -600,6 +600,15 @@ impl DesktopBackend {
     }
 }
 
+/// Formats the Windows Run registry command line for launching Zalỏ at sign-in.
+pub fn format_autostart_command(exe_path: &Path, start_minimized: bool) -> String {
+    if start_minimized {
+        format!("\"{}\" --minimized", exe_path.display())
+    } else {
+        format!("\"{}\"", exe_path.display())
+    }
+}
+
 fn maybe_append_image_dimensions(
     path_and_query: &str,
     content_type: &str,
@@ -798,5 +807,18 @@ mod tests {
         assert_eq!(after.total_bytes(), 605);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_autostart_command_quotes_path_and_appends_minimized_flag() {
+        let exe = Path::new(r"C:\Program Files\Zalo\zalom3ui-windows.exe");
+        assert_eq!(
+            format_autostart_command(exe, false),
+            r#""C:\Program Files\Zalo\zalom3ui-windows.exe""#
+        );
+        assert_eq!(
+            format_autostart_command(exe, true),
+            r#""C:\Program Files\Zalo\zalom3ui-windows.exe" --minimized"#
+        );
     }
 }

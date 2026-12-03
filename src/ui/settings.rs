@@ -714,6 +714,13 @@ fn view_notifications_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloAp
             Message::SetNotificationsEnabled,
         ),
         toggle(
+            "notif-sound",
+            "Notification sound",
+            "Play a subtle chime when new messages arrive",
+            s.notification_sound,
+            Message::SetNotificationSound,
+        ),
+        toggle(
             "notif-hide",
             "Hide notification preview",
             "Only show sender name without message text in toasts",
@@ -1332,6 +1339,13 @@ fn view_connection_page(
             "Launch Zalỏ automatically when you sign in to Windows",
             app.settings.autostart,
             Message::SetAutostart,
+        ),
+        toggle(
+            "start-minimized",
+            "Start minimized to tray",
+            "Boot directly into Eco Tray without opening a window",
+            app.settings.start_minimized,
+            Message::SetStartMinimized,
         ),
         Item::Body(
             row()

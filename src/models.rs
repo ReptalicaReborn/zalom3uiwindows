@@ -697,8 +697,12 @@ pub struct DesktopSettings {
     pub eco_tray_mode: bool,
     #[serde(default)]
     pub autostart: bool,
+    #[serde(default)]
+    pub start_minimized: bool,
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
+    #[serde(default = "default_true")]
+    pub notification_sound: bool,
     #[serde(default)]
     pub hide_notification_previews: bool,
     #[serde(default)]
@@ -809,7 +813,9 @@ impl Default for DesktopSettings {
             software_rendering: false,
             eco_tray_mode: true,
             autostart: false,
+            start_minimized: false,
             notifications_enabled: true,
+            notification_sound: true,
             hide_notification_previews: false,
             app_lock_enabled: false,
             app_lock_pin_hash: String::new(),
@@ -909,5 +915,21 @@ mod app_lock_tests {
         assert!(json.as_object_mut().unwrap().remove("appLockWindowsHello").is_some());
         let s: DesktopSettings = serde_json::from_value(json).unwrap();
         assert!(!s.app_lock_windows_hello);
+    }
+
+    #[test]
+    fn start_minimized_and_notification_sound_defaults_match_older_settings() {
+        let defaults = DesktopSettings::default();
+        assert!(!defaults.start_minimized);
+        assert!(defaults.notification_sound);
+
+        let mut json = serde_json::to_value(&defaults).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        assert!(obj.remove("startMinimized").is_some());
+        assert!(obj.remove("notificationSound").is_some());
+
+        let parsed: DesktopSettings = serde_json::from_value(json).unwrap();
+        assert!(!parsed.start_minimized);
+        assert!(parsed.notification_sound);
     }
 }
