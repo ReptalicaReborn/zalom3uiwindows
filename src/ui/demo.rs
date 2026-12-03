@@ -78,9 +78,12 @@ pub fn populate(app: &mut ZaloApp, view: &str) {
         own_name: Some(me.1.to_string()),
         ..Default::default()
     };
-    if std::env::var("ZALO_DEMO_DARK").is_ok() {
-        app.settings.appearance.theme_mode = ThemeMode::Dark;
-    }
+    // Screenshots are deterministic: light unless asked (headless X reports a dark system theme).
+    app.settings.appearance.theme_mode = if std::env::var("ZALO_DEMO_DARK").is_ok() {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
 
     let linh = ThreadRef::new("user", "linh");
     let team = ThreadRef::new("group", "team");
