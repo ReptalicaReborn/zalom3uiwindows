@@ -9,13 +9,13 @@
 use std::time::Duration;
 
 use gpui_kit::{
-    div, img, px, Animation, AnimationExt as _, AnyElement, Context, Div, ElementId,
+    div, img, px, Animation, AnimationExt as _, AnyElement, Context, Div, ElementId, ImageSource,
     InteractiveElement as _, IntoElement, StatefulInteractiveElement as _, ObjectFit, ParentElement as _, SharedString,
     SpringAnimation, Styled as _, StyledImage as _, Window,
 };
 
 use crate::ui::icons::{
-    svg_icon, svg_icon_rotated, ICON_CHECK, ICON_CLOSE, ICON_LOCK, ICON_SYNC,
+    svg_icon, svg_icon_rotated, ICON_CHECK, ICON_CLOSE, ICON_FINGERPRINT, ICON_LOCK, ICON_SYNC,
 };
 use crate::ui::motion::{self, Enter};
 use crate::ui::theme::{Color, M3Palette};
@@ -23,7 +23,7 @@ use crate::ui::typography as ty;
 use crate::ui::widgets::{
     self, avatar, button, col, dialog, divider, icon_button, pressable, row, scroll_area, ButtonKind,
 };
-use crate::ui::{ActiveModal, ContactsTab, InputOptions, Message, ZaloApp};
+use crate::ui::{ActiveModal, ContactsTab, HelloPurpose, InputOptions, Message, ZaloApp};
 use crate::utils::format_clock;
 
 fn sid(s: impl Into<String>) -> SharedString {
@@ -151,7 +151,7 @@ fn check_box(checked: bool, p: &M3Palette) -> Div {
 // App lock
 // ============================================================================
 
-/// The app lock (PIN) screen.
+/// The app lock screen: PIN entry, Windows Hello, or both.
 pub fn view_app_lock(
     app: &ZaloApp,
     p: &M3Palette,
@@ -159,6 +159,65 @@ pub fn view_app_lock(
     cx: &mut Context<ZaloApp>,
 ) -> AnyElement {
     let motion = app.motion();
+    let has_pin = !app.settings.app_lock_pin_hash.is_empty();
+    let hello = app.hello_usable();
+    let subtitle = match (hello, has_pin) {
+        (true, true) => "Use Windows Hello or enter your PIN",
+        (true, false) => "Use Windows Hello to unlock",
+        _ => "Enter your PIN to unlock",
+    };
+    let hello_button = hello.then(|| {
+        let label = if app.hello_in_progress {
+            "Waiting for Windows Hello\u{2026}"
+        } else {
+            "Unlock with Windows Hello"
+        };
+        // Filled when it's the only way in, tonal next to the PIN's Unlock button.
+        let kind = if has_pin { ButtonKind::Tonal } else { ButtonKind::Filled };
+        widgets::button_with_icon(
+            "app-lock-hello",
+            Some(ICON_FINGERPRINT),
+            label,
+            kind,
+            p,
+            Message::RunWindowsHello(HelloPurpose::Unlock),
+            cx,
+        )
+        .disabled(app.hello_in_progress)
+    });
+
+    let mut card = col()
+        .items_center()
+        .gap(px(12.0))
+        .p(px(32.0))
+        .child(
+            div()
+                .size(px(72.0))
+                .rounded(px(24.0))
+                .bg(p.primary_container)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(svg_icon(ICON_LOCK, 36.0, p.on_primary_container)),
+        )
+        .child(ty::headline_small("Zal\u{1ECF} is locked").text_color(p.on_surface))
+        .child(muted(subtitle, p));
+
+    if !has_pin {
+        if let Some(err) = app.pin_error.as_deref() {
+            card = card.child(motion::enter(
+                ty::body_small(err.to_string()).text_color(p.error),
+                sid(format!("pin-error-{err}")),
+                Enter::Fade,
+                motion,
+            ));
+        }
+        if let Some(b) = hello_button {
+            card = card.child(div().pt(px(4.0)).child(b));
+        }
+        return lock_backdrop(card, p);
+    }
+
     let input = app.text_input(
         "app-lock-pin",
         &app.pin_input,
@@ -206,23 +265,7 @@ pub fn view_app_lock(
         _ => entry.into_any_element(),
     };
 
-    let mut card = col()
-        .items_center()
-        .gap(px(12.0))
-        .p(px(32.0))
-        .child(
-            div()
-                .size(px(72.0))
-                .rounded(px(24.0))
-                .bg(p.primary_container)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(svg_icon(ICON_LOCK, 36.0, p.on_primary_container)),
-        )
-        .child(ty::headline_small("Zal\u{1ECF} is locked").text_color(p.on_surface))
-        .child(muted("Enter your PIN to unlock", p))
-        .child(entry);
+    card = card.child(entry);
     if let Some(err) = app.pin_error.as_deref() {
         card = card.child(motion::enter(
             ty::body_small(err.to_string()).text_color(p.error),
@@ -231,8 +274,18 @@ pub fn view_app_lock(
             motion,
         ));
     }
-    card = card.child(button("app-lock-submit", "Unlock", ButtonKind::Filled, p, Message::SubmitPinUnlock, cx));
+    let mut buttons = row().gap(px(8.0)).justify_center();
+    if let Some(b) = hello_button {
+        buttons = buttons.child(b);
+    }
+    buttons = buttons.child(button("app-lock-submit", "Unlock", ButtonKind::Filled, p, Message::SubmitPinUnlock, cx));
+    card = card.child(buttons);
 
+    lock_backdrop(card, p)
+}
+
+/// The lock card, centred on the window's background.
+fn lock_backdrop(card: Div, p: &M3Palette) -> AnyElement {
     div()
         .size_full()
         .bg(p.background)
@@ -664,6 +717,8 @@ fn forward(app: &ZaloApp, count: usize, p: &M3Palette, cx: &Context<ZaloApp>) ->
                 Message::ConfirmForward,
                 cx,
             )
+            // Nothing to send to until a chat is picked.
+            .disabled(app.forward_targets.is_empty())
             .into_any_element(),
         ]))
         .into_any_element()
@@ -900,7 +955,7 @@ fn lightbox(
     let white = Color::from_rgba(1.0, 1.0, 1.0, 1.0);
 
     let picture: AnyElement = match app.image(url) {
-        Some(image) => img(image)
+        Some(image) => img(ImageSource::Render(image))
             .size_full()
             .object_fit(ObjectFit::Contain)
             .into_any_element(),
@@ -956,7 +1011,8 @@ fn lightbox(
                 .id("lightbox-scrim")
                 .absolute()
                 .inset_0()
-                .bg(Color::from_rgba(0.0, 0.0, 0.0, 0.96 * t))
+                // Solid black once open, like Android's `PhotoViewer`.
+                .bg(Color::from_rgba(0.0, 0.0, 0.0, t))
                 .on_click(ZaloApp::on_click(Message::CloseModal, cx)),
         )
         .child(

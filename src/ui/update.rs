@@ -5,7 +5,6 @@
 //! is framework-independent apart from the few window [`Effect`]s.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -234,10 +233,53 @@ impl ZaloApp {
         if self.toast.is_some() || typing || self.recording_voice || call_clock {
             return Some(Duration::from_secs(1));
         }
-        if self.settings.app_lock_enabled && !self.settings.app_lock_pin_hash.is_empty() && !self.app_locked {
+        if self.app_lock_armed() && !self.app_locked {
             return Some(Duration::from_secs(5));
         }
         Some(Duration::from_secs(30))
+    }
+
+    /// Windows Hello is turned on for the app lock and works here (or hasn't been checked yet).
+    pub(crate) fn hello_usable(&self) -> bool {
+        self.settings.app_lock_windows_hello
+            && !matches!(
+                self.hello_availability,
+                Some(HelloAvailability::NotSetUp | HelloAvailability::Unsupported)
+            )
+    }
+
+    /// The app lock is on and something can open it now: the app PIN or Windows Hello. With neither
+    /// (Hello turned on but gone from this PC, and no PIN), the app doesn't lock, so nobody is shut out.
+    pub(crate) fn app_lock_armed(&self) -> bool {
+        self.settings.app_lock_enabled && (!self.settings.app_lock_pin_hash.is_empty() || self.hello_usable())
+    }
+
+    /// Locks the app. With `offer_hello`, Windows Hello prompts by itself once the window is in front.
+    pub(crate) fn lock_app(&mut self, offer_hello: bool) {
+        self.app_locked = true;
+        self.pin_input.clear();
+        self.pin_error = None;
+        self.hello_prompted = !offer_hello;
+    }
+
+    fn unlock_app(&mut self) -> Task<Message> {
+        self.app_locked = false;
+        self.pin_input.clear();
+        self.pin_error = None;
+        self.last_activity_ms = now_ms();
+        self.read_open_chat_if_unread()
+    }
+
+    /// Asks Windows (off the UI thread) whether Windows Hello can be used here.
+    pub(crate) fn check_windows_hello_task(&self) -> Task<Message> {
+        Task::perform(
+            async {
+                tokio::task::spawn_blocking(crate::backend::windows_hello::availability)
+                    .await
+                    .unwrap_or(HelloAvailability::Unsupported)
+            },
+            Message::HelloAvailabilityChecked,
+        )
     }
 
     /// The timed chores besides animation: expire the toast, flush drafts, and lock the app after the idle timeout.
@@ -247,11 +289,10 @@ impl ZaloApp {
         if self.toast.as_ref().is_some_and(|(_, exp)| now >= *exp) {
             self.toast = None;
         }
-        if self.settings.app_lock_enabled && !self.settings.app_lock_pin_hash.is_empty() && !self.app_locked {
+        if self.app_lock_armed() && !self.app_locked {
             let idle_secs = ((now - self.last_activity_ms).max(0) / 1000) as u64;
             if idle_secs >= self.settings.app_lock_timeout_secs {
-                self.app_locked = true;
-                self.pin_input.clear();
+                self.lock_app(true);
             }
         }
     }
@@ -264,8 +305,9 @@ impl ZaloApp {
         self.backend.media_cache.clear_memory();
         // Photos, stickers and other large pictures go; small ones (avatars) stay, so the list doesn't
         // flash initials on return. `reload_images_on_screen` reads the dropped ones back from disk.
-        self.image_cache.retain(|_, image| image.bytes().len() <= 64 * 1024);
-        self.image_cache.shrink_to_fit();
+        self.pictures.retain(|d| d.bytes <= 64 * 1024);
+        // The window's GPU textures close with it.
+        self.pictures.forget_textures();
         // Other chats' messages and details are fetched again from the core when opened.
         let keep = self.active_thread.as_ref().map(ThreadRef::key);
         self.messages_by_thread.retain(|k, _| keep.as_ref() == Some(k));
@@ -295,16 +337,21 @@ impl ZaloApp {
             }
         }
         urls.extend(self.sticker_results.iter().take(12).map(|s| s.url.clone()));
+        let mut tasks: Vec<Task<Message>> = urls.iter().filter_map(|u| self.queue_image_fetch(u)).collect();
         if let Some(ActiveModal::Lightbox { url, .. }) = &self.active_modal {
-            urls.push(url.clone());
+            let url = url.clone();
+            tasks.extend(self.queue_picture_fetch(&url, pictures::VIEWER_MAX_SIDE));
         }
-        let tasks: Vec<Task<Message>> = urls.iter().filter_map(|u| self.queue_image_fetch(u)).collect();
         Task::batch(tasks)
     }
 
     /// Shows the window again after the tray, catching up on what happened while it was hidden.
     pub(crate) fn show_window_from_tray(&mut self) -> Task<Message> {
         let was_hidden = std::mem::take(&mut self.hidden_to_tray);
+        if self.app_locked {
+            // Coming back to a locked app: offer Windows Hello again.
+            self.hello_prompted = false;
+        }
         self.housekeeping();
         let mut tasks = vec![Task::effect(Effect::ShowWindow)];
         if was_hidden {
@@ -416,6 +463,10 @@ impl ZaloApp {
                         .and_then(Value::as_str)
                         .map(str::to_string);
                     info.last_online = val.get("lastOnline").and_then(Value::as_i64);
+                    info.own_role = val.get("ownRole").and_then(Value::as_str).and_then(GroupRole::parse);
+                    if let Some(settings) = val.get("settings") {
+                        info.locks = GroupLocks::from_settings(settings);
+                    }
                 }
                 if tref.kind == "group" {
                     if let Ok(gl) = b
@@ -461,12 +512,18 @@ impl ZaloApp {
         )
     }
 
+    /// Fetches a picture for drawing in the app (avatars, chat photos, stickers).
     pub(crate) fn queue_image_fetch(&mut self, url: &str) -> Option<Task<Message>> {
+        self.queue_picture_fetch(url, pictures::MAX_SIDE)
+    }
+
+    /// Fetches a picture and decodes it off the UI thread, scaled to fit `max_side` pixels.
+    pub(crate) fn queue_picture_fetch(&mut self, url: &str, max_side: u32) -> Option<Task<Message>> {
         // Nothing is drawn while hidden to the tray; `reload_images_on_screen` fetches on return.
         if self.hidden_to_tray
             || url.is_empty()
             || !(url.starts_with("http://") || url.starts_with("https://"))
-            || self.image_cache.contains_key(url)
+            || !self.pictures.needs_fetch(url, max_side)
             || !self.image_inflight.insert(url.to_string())
         {
             return None;
@@ -475,10 +532,17 @@ impl ZaloApp {
         let url_owned = url.to_string();
         Some(Task::perform(
             async move {
-                let bytes = cache.fetch_bytes(&url_owned).await;
-                (url_owned, bytes)
+                let picture = match cache.fetch_bytes(&url_owned).await {
+                    Ok(bytes) => tokio::task::spawn_blocking(move || pictures::decode(&bytes, max_side))
+                        .await
+                        .ok()
+                        .flatten()
+                        .ok_or_else(|| "Not a picture".to_string()),
+                    Err(err) => Err(err),
+                };
+                (url_owned, picture)
             },
-            |(url, bytes)| Message::ImageLoaded { url, bytes },
+            |(url, picture)| Message::ImageLoaded { url, picture },
         ))
     }
 
@@ -665,6 +729,10 @@ impl ZaloApp {
                 let mut tasks = vec![self.read_open_chat_if_unread()];
                 if was_hidden {
                     tasks.push(self.reload_images_on_screen());
+                }
+                if self.settings_open {
+                    // Back from Windows Settings, maybe having just set up Windows Hello.
+                    tasks.push(self.check_windows_hello_task());
                 }
                 Task::batch(tasks)
             }
@@ -904,12 +972,10 @@ impl ZaloApp {
                 Task::none()
             }
             Message::SubmitPinUnlock => {
-                if sha256_hex(&self.pin_input) == self.settings.app_lock_pin_hash {
-                    self.app_locked = false;
-                    self.pin_input.clear();
-                    self.pin_error = None;
-                    self.last_activity_ms = now_ms();
-                    return self.read_open_chat_if_unread();
+                if !self.settings.app_lock_pin_hash.is_empty()
+                    && sha256_hex(&self.pin_input) == self.settings.app_lock_pin_hash
+                {
+                    return self.unlock_app();
                 } else {
                     self.pin_error = Some("Incorrect PIN. Try again.".to_string());
                     self.pin_input.clear();
@@ -934,8 +1000,8 @@ impl ZaloApp {
                 Task::none()
             }
             Message::ToggleAppLock(en) => {
-                if en && self.settings.app_lock_pin_hash.is_empty() {
-                    self.show_toast("Set a PIN below before enabling App Lock.");
+                if en && self.settings.app_lock_pin_hash.is_empty() && !self.settings.app_lock_windows_hello {
+                    self.show_toast("Set a PIN below or turn on Windows Hello before enabling App Lock.");
                 } else {
                     self.settings.app_lock_enabled = en;
                     self.save_settings();
@@ -948,9 +1014,84 @@ impl ZaloApp {
                 Task::none()
             }
             Message::LockNow => {
-                if !self.settings.app_lock_pin_hash.is_empty() {
-                    self.app_locked = true;
-                    self.pin_input.clear();
+                if self.app_lock_armed() {
+                    // Locked on purpose with the window in front: wait for the Windows Hello button.
+                    self.lock_app(false);
+                }
+                Task::none()
+            }
+            Message::HelloAvailabilityChecked(availability) => {
+                self.hello_availability = Some(availability);
+                // Locked with Windows Hello alone on a PC where it's gone: don't keep the user out.
+                if self.app_locked && !self.app_lock_armed() {
+                    self.app_locked = false;
+                    self.show_toast(
+                        "Windows Hello isn't available, so Zalỏ opened unlocked. Set an app PIN in Settings → Privacy.",
+                    );
+                }
+                Task::none()
+            }
+            Message::RunWindowsHello(purpose) => {
+                let Some(hwnd) = self.hwnd else {
+                    return Task::none();
+                };
+                if self.hello_in_progress {
+                    return Task::none();
+                }
+                self.hello_in_progress = true;
+                self.hello_prompted = true;
+                self.pin_error = None;
+                let prompt = match purpose {
+                    HelloPurpose::Unlock => "Unlock Zalỏ",
+                    HelloPurpose::Enable => "Confirm it's you to unlock Zalỏ with Windows Hello",
+                };
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || crate::backend::windows_hello::verify(hwnd, prompt))
+                            .await
+                            .unwrap_or_else(|_| HelloOutcome::Failed("Windows Hello stopped unexpectedly.".into()))
+                    },
+                    move |outcome| Message::HelloFinished { purpose, outcome },
+                )
+            }
+            Message::HelloFinished { purpose, outcome } => {
+                self.hello_in_progress = false;
+                match (purpose, outcome) {
+                    (HelloPurpose::Unlock, HelloOutcome::Verified) => {
+                        if self.app_locked {
+                            return self.unlock_app();
+                        }
+                    }
+                    (HelloPurpose::Unlock, HelloOutcome::Failed(reason)) => self.pin_error = Some(reason),
+                    (HelloPurpose::Enable, HelloOutcome::Verified) => {
+                        self.settings.app_lock_windows_hello = true;
+                        self.settings.app_lock_enabled = true;
+                        self.save_settings();
+                        self.show_toast("Windows Hello will unlock Zalỏ.");
+                    }
+                    (HelloPurpose::Enable, HelloOutcome::Failed(reason)) => self.show_toast(reason),
+                    (_, HelloOutcome::Canceled) => {}
+                }
+                Task::none()
+            }
+            Message::SetAppLockWindowsHello(on) => {
+                if on {
+                    match self.hello_availability {
+                        Some(HelloAvailability::NotSetUp) => self.show_toast(
+                            "Set up Windows Hello first: Windows Settings → Accounts → Sign-in options.",
+                        ),
+                        Some(HelloAvailability::Unsupported) => self.show_toast(
+                            "No Windows Hello sign-in found. Add one in Windows Settings → Accounts → Sign-in options.",
+                        ),
+                        // Turned on only once it has verified the user, so it surely works.
+                        _ => return Task::done(Message::RunWindowsHello(HelloPurpose::Enable)),
+                    }
+                } else {
+                    self.settings.app_lock_windows_hello = false;
+                    if self.settings.app_lock_pin_hash.is_empty() {
+                        self.settings.app_lock_enabled = false;
+                    }
+                    self.save_settings();
                 }
                 Task::none()
             }
@@ -1382,7 +1523,11 @@ impl ZaloApp {
                 }
                 Task::none()
             }
-            Message::ThreadInfoLoaded { key, info } => {
+            Message::ThreadInfoLoaded { key, mut info } => {
+                // The disappearing-message timer is set here, not by the core: keep it.
+                if let Some(old) = self.thread_info.get(&key) {
+                    info.ttl_ms = old.ttl_ms;
+                }
                 self.thread_info.insert(key, info);
                 Task::none()
             }
@@ -2701,7 +2846,7 @@ impl ZaloApp {
             }
             Message::OpenLightbox { url, title } => {
                 let mut tasks = Vec::new();
-                if let Some(t) = self.queue_image_fetch(&url) {
+                if let Some(t) = self.queue_picture_fetch(&url, pictures::VIEWER_MAX_SIDE) {
                     tasks.push(t);
                 }
                 self.active_modal = Some(ActiveModal::Lightbox { url, title });
@@ -3524,9 +3669,8 @@ impl ZaloApp {
                 Task::none()
             }
             Message::ClearMediaCache => {
-                // Drop decoded pictures, in-memory image bytes, and backend RAM cache.
-                self.image_cache.clear();
-                self.image_cache.shrink_to_fit();
+                // Drop decoded pictures (those on screen are fetched again) and the backend RAM cache.
+                self.pictures.clear();
                 self.image_inflight.clear();
                 self.backend.media_cache.clear_memory();
 
@@ -3559,12 +3703,10 @@ impl ZaloApp {
                 }
                 Task::none()
             }
-            Message::ImageLoaded { url, bytes } => {
+            Message::ImageLoaded { url, picture } => {
                 self.image_inflight.remove(&url);
-                if let Ok(data) = bytes {
-                    if let Some(image) = decode_image_source(data) {
-                        self.image_cache.insert(url, image);
-                    }
+                if let Ok(decoded) = picture {
+                    self.pictures.insert(url, decoded);
                 }
                 Task::none()
             }
@@ -3646,21 +3788,4 @@ fn guess_content_type(filename: &str) -> &'static str {
     } else {
         "application/octet-stream"
     }
-}
-
-/// Wraps downloaded picture bytes as a GPUI image (decoded and uploaded lazily when first drawn,
-/// then cached by GPUI). Returns `None` for bytes that aren't a picture format GPUI can draw.
-pub(crate) fn decode_image_source(bytes: Vec<u8>) -> Option<Arc<gpui_kit::Image>> {
-    use gpui_kit::ImageFormat;
-    let format = match image::guess_format(&bytes).ok()? {
-        image::ImageFormat::Png => ImageFormat::Png,
-        image::ImageFormat::Jpeg => ImageFormat::Jpeg,
-        image::ImageFormat::Gif => ImageFormat::Gif,
-        image::ImageFormat::WebP => ImageFormat::Webp,
-        image::ImageFormat::Bmp => ImageFormat::Bmp,
-        image::ImageFormat::Tiff => ImageFormat::Tiff,
-        image::ImageFormat::Ico => ImageFormat::Ico,
-        _ => return None,
-    };
-    Some(Arc::new(gpui_kit::Image::from_bytes(format, bytes)))
 }

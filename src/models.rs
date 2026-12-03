@@ -707,6 +707,9 @@ pub struct DesktopSettings {
     pub app_lock_pin_hash: String,
     #[serde(default = "default_lock_timeout")]
     pub app_lock_timeout_secs: u64,
+    /// Windows Hello (face, fingerprint, Windows PIN) unlocks the app lock, with or without an app PIN.
+    #[serde(default)]
+    pub app_lock_windows_hello: bool,
     #[serde(default)]
     pub perf_overlay: bool,
     // Extras (all off by default)
@@ -786,6 +789,13 @@ fn default_quiet_end() -> u32 {
     7 * 60
 }
 
+impl DesktopSettings {
+    /// App lock is on and has a way to unlock it: an app PIN, Windows Hello, or both.
+    pub fn app_lock_configured(&self) -> bool {
+        self.app_lock_enabled && (!self.app_lock_pin_hash.is_empty() || self.app_lock_windows_hello)
+    }
+}
+
 impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
@@ -804,6 +814,7 @@ impl Default for DesktopSettings {
             app_lock_enabled: false,
             app_lock_pin_hash: String::new(),
             app_lock_timeout_secs: 60,
+            app_lock_windows_hello: false,
             perf_overlay: false,
             double_click_react: false,
             custom_reactions: false,
@@ -873,3 +884,30 @@ pub const QUICK_REACTIONS: [(&str, &str); 6] = [
     ("sad", "😭"),
     ("angry", "😡"),
 ];
+
+#[cfg(test)]
+mod app_lock_tests {
+    use super::DesktopSettings;
+
+    #[test]
+    fn app_lock_needs_a_pin_or_windows_hello() {
+        let mut s = DesktopSettings::default();
+        s.app_lock_enabled = true;
+        assert!(!s.app_lock_configured(), "nothing can open it");
+        s.app_lock_windows_hello = true;
+        assert!(s.app_lock_configured(), "Windows Hello alone");
+        s.app_lock_windows_hello = false;
+        s.app_lock_pin_hash = "hash".to_string();
+        assert!(s.app_lock_configured(), "PIN alone");
+        s.app_lock_enabled = false;
+        assert!(!s.app_lock_configured(), "switched off");
+    }
+
+    #[test]
+    fn older_settings_files_have_windows_hello_off() {
+        let mut json = serde_json::to_value(DesktopSettings::default()).unwrap();
+        assert!(json.as_object_mut().unwrap().remove("appLockWindowsHello").is_some());
+        let s: DesktopSettings = serde_json::from_value(json).unwrap();
+        assert!(!s.app_lock_windows_hello);
+    }
+}

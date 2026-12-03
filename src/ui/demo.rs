@@ -2,17 +2,22 @@
 //! every screen can be seen without a Zalo session. Backend events are ignored while it is on.
 //!
 //! `ZALO_DEMO_VIEW` picks what is on screen at start:
-//! `list` (default), `chat`, `info`, `search`, `menu`, `sheet`, `select`, `focus`, `composer`,
+//! `list` (default), `chat`, `info`, `info:group-owner`, `info:group-member`, `group:readonly`,
+//! `search`, `menu`, `sheet`, `select`, `focus`, `composer`,
 //! `settings`, `settings:<page>` (appearance, privacy, notifications, chats, extras, connection,
 //! account, developer), `modal:<name>` (contacts, forward, poll, sync, saved, lightbox, mute,
-//! delete, schedule, reminder), `lock`, `login`, `call:incoming`, `call:connected`.
+//! delete, schedule, reminder), `lock`, `lock:pin`, `lock:hello`, `login`, `call:incoming`,
+//! `call:connected`.
 //! `ZALO_DEMO_SIZE=WxH` sets the window size (e.g. `420x760` for the narrow layout).
 
 use crate::models::{
-    ActiveCall, Attachment, ChatMessage, Person, Quote, ReactionSummary, SessionStatus,
-    ThreadRef, ThreadSummary, ThemeMode,
+    ActiveCall, Attachment, ChatMessage, GroupLinkInfo, GroupMember, Person, Quote,
+    ReactionSummary, SessionStatus, ThreadRef, ThreadSummary, ThemeMode,
 };
-use crate::ui::{ActiveModal, ComposerPanel, ContactsTab, SettingsPage, ZaloApp};
+use crate::ui::{
+    ActiveModal, ComposerPanel, ContactsTab, GroupLocks, GroupRole, HelloAvailability, SettingsPage,
+    ThreadInfoState, ZaloApp,
+};
 use crate::utils::now_ms;
 
 /// The requested demo view, if demo mode is on.
@@ -213,6 +218,27 @@ pub fn populate(app: &mut ZaloApp, view: &str) {
             open(app, &linh);
             app.chat_info_open = true;
         }
+        // Group info as the owner, or as a plain member of a group that locks renaming, pinning,
+        // polls and posting (`group:readonly` shows the chat itself).
+        "info:group-owner" | "info:group-member" | "group:readonly" => {
+            let owner = view == "info:group-owner";
+            let locks = GroupLocks { rename: true, pin: true, create_note: true, create_poll: true, send: true };
+            let member = |id: &str, name: &str| GroupMember { id: id.into(), name: name.into() };
+            app.thread_info.insert(
+                team.key(),
+                ThreadInfoState {
+                    members: vec![member("hoa", "Hoa Lê"), member("duc", "Đức Nguyễn"), member("linh", "Linh Trần")],
+                    creator_id: Some(if owner { "me" } else { "hoa" }.into()),
+                    deputies: vec!["duc".into()],
+                    group_link: Some(GroupLinkInfo { enabled: true, link: Some("https://zalo.me/g/demo123".into()) }),
+                    own_role: Some(if owner { GroupRole::Owner } else { GroupRole::Member }),
+                    locks,
+                    ..Default::default()
+                },
+            );
+            open(app, &team);
+            app.chat_info_open = view != "group:readonly";
+        }
         "search" => {
             app.search_open = true;
             app.search_query = "cà phê".to_string();
@@ -229,8 +255,19 @@ pub fn populate(app: &mut ZaloApp, view: &str) {
             open(app, &linh);
             app.expanded_msg_id = Some("l5".to_string());
         }
-        "lock" => {
+        "lock" | "lock:pin" | "lock:hello" => {
+            // `lock`: PIN and Windows Hello; `lock:pin` / `lock:hello`: just one. Hello is shown as
+            // available but never prompts by itself here.
             app.app_locked = true;
+            app.settings.app_lock_enabled = true;
+            if view != "lock:hello" {
+                app.settings.app_lock_pin_hash = "demo".to_string();
+            }
+            if view != "lock:pin" {
+                app.settings.app_lock_windows_hello = true;
+                app.hello_availability = Some(HelloAvailability::Available);
+            }
+            app.hello_prompted = true;
         }
         "login" => {
             app.status = SessionStatus {

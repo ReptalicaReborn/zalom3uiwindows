@@ -1,9 +1,9 @@
 //! Message composer (`ChatScreen.kt` bottom bar) — GPUI port.
 //!
-//! Layout, bottom bar: filled `+` circle, the rounded field (reply preview, emoji and sticker
-//! buttons inside, multi-line text), and the filled send / mic circle in the outgoing bubble
-//! color. Above it float the `@mention` / `/` quick reply suggestions and the panel drawer
-//! (attachments, contact card, stickers, emoji).
+//! Layout, bottom bar: filled `+` circle, the rounded field (reply preview, the emoji & stickers
+//! button, multi-line text), and the filled send / mic circle in the outgoing bubble color. Above it
+//! float the `@mention` / `/` quick reply suggestions and the panel drawer (attachments, contact
+//! card, and emoji / stickers with an Emoji | Stickers switcher).
 //!
 //! Motion: the drawer grows/shrinks on the spatial spring and crossfades between panels, the reply
 //! preview collapses in and out, `+` turns into an `×`, send / mic crossfade with a rotation, the
@@ -12,7 +12,7 @@
 use std::time::Duration;
 
 use gpui_kit::{
-    div, img, px, Animation, AnimationExt as _, AnyElement, Context, Div,
+    div, img, px, Animation, AnimationExt as _, AnyElement, Context, Div, ImageSource,
     IntoElement, ObjectFit, ParentElement, SpringAnimation, StyledImage as _, Styled, Window,
 };
 
@@ -51,9 +51,34 @@ fn panel_height(panel: ComposerPanel) -> f32 {
         ComposerPanel::None => 0.0,
         ComposerPanel::Attachments => 124.0,
         ComposerPanel::ContactCard => 104.0,
-        ComposerPanel::Stickers => 236.0,
-        ComposerPanel::Emoji => 188.0,
+        ComposerPanel::Stickers => 236.0 + SWITCHER_HEIGHT,
+        ComposerPanel::Emoji => 188.0 + SWITCHER_HEIGHT,
     }
+}
+
+/// Height of the Emoji | Stickers switcher at the top of that drawer (40px buttons + 8px gap).
+const SWITCHER_HEIGHT: f32 = 48.0;
+
+/// `EmojiStickerDrawer`'s connected Emoji | Stickers toggle.
+fn emoji_sticker_switcher(panel: ComposerPanel, p: &M3Palette, motion: Motion, cx: &Context<ZaloApp>) -> Div {
+    div().w_full().max_w(px(320.0)).pb(px(8.0)).child(widgets::connected_button_group(
+        "composer-drawer-tabs",
+        vec![
+            (
+                "Emoji".into(),
+                panel == ComposerPanel::Emoji,
+                Message::SetComposerPanel(ComposerPanel::Emoji),
+            ),
+            (
+                "Stickers".into(),
+                panel == ComposerPanel::Stickers,
+                Message::SetComposerPanel(ComposerPanel::Stickers),
+            ),
+        ],
+        p,
+        motion,
+        cx,
+    ))
 }
 
 /// A fade + rise whose spring softens with `index`, so a grid's first items cascade in.
@@ -195,6 +220,29 @@ pub fn view_composer(
     let key = thread.key();
     let is_group = thread.kind == "group";
     let mut stack = col().w_full().bg(p.chat.chat_bg);
+
+    // A group where only the owner and deputies may post: say so instead of a field Zalo would refuse.
+    let can_send = !is_group
+        || app
+            .thread_info
+            .get(&key)
+            .is_none_or(crate::ui::ThreadInfoState::can_send);
+    if !can_send {
+        return stack
+            .child(
+                div()
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(16.0))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        ty::body_medium("Only the group's owner and deputies can send messages here.")
+                            .text_color(p.on_surface_variant),
+                    ),
+            )
+            .into_any_element();
+    }
 
     // `@mention` suggestions in groups.
     if is_group {
@@ -412,33 +460,39 @@ pub fn view_composer(
                 );
             }
         }
-        let panel_btn = |id: &'static str, icon: &'static str, panel: ComposerPanel, cx: &Context<ZaloApp>| {
-            // The selected tint is a rounded background (a state layer would be clipped square).
-            let selected = app.composer_panel == panel;
-            pressable(id, p.on_surface_variant)
-                .radius(24.0)
-                .pressed_radius(14.0)
-                .motion(motion)
-                .surface(if selected {
-                    crate::ui::theme::lerp_color(p.surface_container_high, p.on_surface, 0.10)
+        // One "Emoji & stickers" button, as on Android: it opens the drawer on Emoji (the drawer's
+        // switcher goes to Stickers) and closes it from either. The selected tint is a rounded
+        // background (a state layer would be clipped square).
+        let drawer_open = matches!(app.composer_panel, ComposerPanel::Emoji | ComposerPanel::Stickers);
+        let emoji_btn = pressable("composer-emoji-btn", p.on_surface_variant)
+            .radius(24.0)
+            .pressed_radius(14.0)
+            .motion(motion)
+            .surface(if drawer_open {
+                crate::ui::theme::lerp_color(p.surface_container_high, p.on_surface, 0.10)
+            } else {
+                p.surface_container_high
+            })
+            .size(px(48.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click_msg(
+                Message::ToggleComposerPanel(if drawer_open {
+                    app.composer_panel
                 } else {
-                    p.surface_container_high
-                })
-                .size(px(48.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click_msg(Message::ToggleComposerPanel(panel), cx)
-                .child(svg_icon(icon, 24.0, p.on_surface_variant))
-        };
+                    ComposerPanel::Emoji
+                }),
+                cx,
+            )
+            .child(svg_icon(ICON_EMOJI, 24.0, p.on_surface_variant));
         pill = pill.child(
             row()
                 .w_full()
                 .items_end()
-                .child(panel_btn("composer-emoji-btn", ICON_EMOJI, ComposerPanel::Emoji, cx))
-                .child(widgets::bare_text_area(&input).py(px(12.0)))
-                .child(panel_btn("composer-sticker-btn", ICON_STICKER, ComposerPanel::Stickers, cx)),
+                .child(emoji_btn)
+                .child(widgets::bare_text_area(&input).py(px(12.0)).mr(px(16.0))),
         );
         pill.into_any_element()
     };
@@ -572,7 +626,11 @@ fn drawer_panel(
                     motion,
                     cx,
                 ));
-            if is_group {
+            let can_create_poll = app
+                .thread_info
+                .get(&thread.key())
+                .is_none_or(crate::ui::ThreadInfoState::can_create_poll);
+            if is_group && can_create_poll {
                 tiles = tiles.child(attachment_tile(
                     "tile-poll",
                     ICON_POLL,
@@ -664,7 +722,7 @@ fn drawer_panel(
                 let mut grid = div().flex().flex_row().flex_wrap().gap(px(4.0));
                 for (i, st) in stickers.into_iter().enumerate() {
                     let preview: AnyElement = match app.image(&st.url) {
-                        Some(image) => img(image)
+                        Some(image) => img(ImageSource::Render(image))
                             .w(px(64.0))
                             .h(px(64.0))
                             .object_fit(ObjectFit::Contain)
@@ -698,7 +756,11 @@ fn drawer_panel(
                 body = body.child(grid);
             }
             composer_drawer(
-                scroll_area("composer-sticker-scroll").max_h(px(panel_height(panel) - 24.0)).child(body),
+                col().child(emoji_sticker_switcher(panel, p, motion, cx)).child(
+                    scroll_area("composer-sticker-scroll")
+                        .max_h(px(panel_height(panel) - 24.0 - SWITCHER_HEIGHT))
+                        .child(body),
+                ),
                 p.surface_container_low,
                 28.0,
             )
@@ -720,7 +782,11 @@ fn drawer_panel(
                 grid = grid.child(rise_staggered(cell, format!("emoji-in-{i}"), i, motion));
             }
             composer_drawer(
-                scroll_area("composer-emoji-scroll").max_h(px(panel_height(panel) - 24.0)).child(grid),
+                col().child(emoji_sticker_switcher(panel, p, motion, cx)).child(
+                    scroll_area("composer-emoji-scroll")
+                        .max_h(px(panel_height(panel) - 24.0 - SWITCHER_HEIGHT))
+                        .child(grid),
+                ),
                 p.surface_container_low,
                 28.0,
             )

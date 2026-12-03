@@ -5,12 +5,11 @@
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use gpui_kit::{
-    div, img, px, size, Animation, AnimationExt as _, AnyElement, Context, Image, IntoElement,
+    div, img, px, size, Animation, AnimationExt as _, AnyElement, Context, ImageSource, IntoElement,
     ObjectFit, ParentElement as _, Radians, Styled as _, StyledImage as _, Transformation, Window,
 };
 
@@ -19,6 +18,7 @@ use crate::ui::icons::{
     ICON_QR_CODE, ICON_SETTINGS,
 };
 use crate::ui::motion::{self, Enter};
+use crate::ui::pictures::{self, Picture};
 use crate::ui::theme::{hex, M3Palette};
 use crate::ui::typography as ty;
 use crate::ui::widgets::{self, col, icon_button, loading_indicator, pressable, row, scroll_area};
@@ -38,7 +38,7 @@ pub fn decode_qr_data_url(data_url: &str) -> Option<Vec<u8>> {
 
 thread_local! {
     /// The last decoded QR picture, keyed by its data URL (so it is not rebuilt every frame).
-    static QR_CACHE: RefCell<Option<(u64, Option<Arc<Image>>)>> = const { RefCell::new(None) };
+    static QR_CACHE: RefCell<Option<(u64, Option<Picture>)>> = const { RefCell::new(None) };
 }
 
 fn url_key(url: &str) -> u64 {
@@ -47,19 +47,26 @@ fn url_key(url: &str) -> u64 {
     h.finish()
 }
 
-fn qr_image(data_url: &str) -> (u64, Option<Arc<Image>>) {
+/// The QR picture for `data_url`, decoded once; the previous code's texture is freed when it changes.
+fn qr_image(data_url: &str, window: &mut Window) -> (u64, Option<Picture>) {
     let key = url_key(data_url);
-    QR_CACHE.with(|cache| {
+    let (image, old) = QR_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some((k, image)) = cache.as_ref() {
             if *k == key {
-                return (key, image.clone());
+                return (image.clone(), None);
             }
         }
-        let image = decode_qr_data_url(data_url).and_then(crate::ui::update::decode_image_source);
-        *cache = Some((key, image.clone()));
-        (key, image)
-    })
+        let image = decode_qr_data_url(data_url)
+            .and_then(|bytes| pictures::decode(&bytes, pictures::MAX_SIDE))
+            .map(|d| d.picture);
+        let old = cache.replace((key, image.clone())).and_then(|(_, old)| old);
+        (image, old)
+    });
+    if let Some(old) = old {
+        let _ = window.drop_image(old);
+    }
+    (key, image)
 }
 
 fn gap(h: f32) -> gpui_kit::Div {
@@ -162,7 +169,7 @@ pub fn view_login(
         .child(icon_button("login-help-btn", ICON_HELP, p.on_surface_variant, p, Message::ToggleLoginHelp, cx))
         .child(icon_button("login-settings-btn", ICON_SETTINGS, p.on_surface_variant, p, Message::OpenSettings(true), cx));
 
-    let qr = status.qr_image.as_deref().map(qr_image);
+    let qr = status.qr_image.as_deref().map(|url| qr_image(url, window));
     let reconnecting = status.connecting_with_saved_session();
     let starting = status.state.is_empty() || status.state == "starting" || status.state == "logging_in";
 
@@ -176,7 +183,7 @@ pub fn view_login(
                 .to_string(),
         };
         let picture: AnyElement = match image {
-            Some(image) => img(image)
+            Some(image) => img(ImageSource::Render(image))
                 .size(px(228.0))
                 .object_fit(ObjectFit::Contain)
                 .into_any_element(),

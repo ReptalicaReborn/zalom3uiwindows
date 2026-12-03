@@ -14,6 +14,7 @@ pub mod relay;
 pub mod scheduler;
 pub mod settings_store;
 pub mod tray;
+pub mod windows_hello;
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};

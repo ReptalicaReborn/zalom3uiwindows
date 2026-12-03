@@ -625,13 +625,31 @@ fn view_privacy_page(
             cx,
         ));
 
+    use crate::ui::HelloAvailability;
+    let hello_sub = match app.hello_availability {
+        Some(HelloAvailability::Available) => "Open Zalỏ with your face, fingerprint or Windows PIN",
+        Some(HelloAvailability::NotSetUp) => {
+            "Set up Windows Hello first: Windows Settings → Accounts → Sign-in options"
+        }
+        Some(HelloAvailability::Unsupported) => {
+            "No Windows Hello sign-in: add one in Windows Settings → Accounts → Sign-in options"
+        }
+        None => "Checking Windows Hello…",
+    };
     let lock_items = vec![
         toggle(
             "applock",
-            "App Lock PIN",
-            "Require a PIN when opening or returning to Zalỏ",
+            "App lock",
+            "Require a PIN or Windows Hello when opening or returning to Zalỏ",
             s.app_lock_enabled,
             Message::ToggleAppLock,
+        ),
+        toggle(
+            "applock-hello",
+            "Unlock with Windows Hello",
+            hello_sub,
+            s.app_lock_windows_hello,
+            Message::SetAppLockWindowsHello,
         ),
         Item::Body(body(12.0).child(pin_row).into_any_element()),
         Item::Body(slider.into_any_element()),

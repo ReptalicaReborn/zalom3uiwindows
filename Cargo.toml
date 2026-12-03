@@ -20,6 +20,8 @@ zalo-proto = { git = "https://github.com/ReptalicaReborn/zalom3ui.git", rev = "5
 # Native Rust GUI (Zero WebView2): GPUI, Zed's GPU UI framework (Direct3D 11 + DirectWrite on
 # Windows, Vulkan via wgpu on Linux), with gpui-component for text inputs and its motion toolkit.
 gpui-kit = "0.12"
+# The window's native handle (GPUI exposes it), to parent system prompts such as Windows Hello.
+raw-window-handle = "0.6"
 
 # Async runtime, HTTP/WS (Remote Server + Built-in Android Relay Server)
 tokio = { version = "1", features = ["full"] }
@@ -62,6 +64,10 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
+# Windows Hello for the app lock (UserConsentVerifier), parented to the app window. The same
+# `windows` / `raw-window-handle` versions GPUI already builds.
+windows = { version = "0.62", features = ["Foundation", "Security_Credentials_UI", "Win32_Foundation", "Win32_System_WinRT"] }
+windows-future = "0.3"
 
 [target.'cfg(windows)'.build-dependencies]
 tauri-winres = "0.3"

@@ -15,13 +15,12 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::{
     canvas, div, img, point, px, AnimationExt as _, AnyElement, App, Bounds, ClickEvent, Context,
-    Div, ElementId, Entity, Image, InteractiveElement as _, IntoElement, MouseButton,
+    Div, ElementId, Entity, ImageSource, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, MouseUpEvent, ObjectFit, ParentElement, PathBuilder, Pixels, Point, RenderOnce,
     SharedString, SpringAnimation, Stateful, StatefulInteractiveElement as _, Styled, StyleRefinement,
     StyledImage as _, Window, Focusable as _,
@@ -29,6 +28,7 @@ use gpui_kit::{
 
 use crate::ui::icons::{soft_burst_svg, svg_icon, svg_shape, ICON_PEOPLE, ICON_PERSON};
 use crate::ui::motion::Motion;
+use crate::ui::pictures::Picture;
 use crate::ui::theme::{
     avatar_colors, elevation_shadow, expressive_group_radius, hex, inverse_on_surface,
     inverse_surface, Color, M3Palette, Radius, SCRIM,
@@ -1292,7 +1292,7 @@ pub fn bare_input(input: &Entity<InputState>) -> Div {
 /// Circle for people, 30% rounded squircle for groups. Respects the `hide_avatars` privacy mode.
 pub fn avatar(
     name: &str,
-    image: Option<Arc<Image>>,
+    image: Option<Picture>,
     key: &str,
     is_group: bool,
     size: f32,
@@ -1312,7 +1312,7 @@ pub fn avatar(
             .into_any_element();
     }
     if let Some(image) = image {
-        return img(image)
+        return img(ImageSource::Render(image))
             .size(px(size))
             .flex_none()
             .rounded(px(radius))
@@ -1337,22 +1337,13 @@ pub fn avatar(
 }
 
 /// A picture cropped to fill `width x height` with rounded corners.
-pub fn rounded_image(image: Arc<Image>, width: f32, height: f32, radius: Radius) -> AnyElement {
-    with_radius(img(image), radius)
+pub fn rounded_image(image: Picture, width: f32, height: f32, radius: Radius) -> AnyElement {
+    with_radius(img(ImageSource::Render(image)), radius)
         .w(px(width))
         .h(px(height))
         .flex_none()
         .object_fit(ObjectFit::Cover)
         .into_any_element()
-}
-
-/// Width and height of encoded picture bytes (header only; cheap).
-pub fn image_dimensions(image: &Image) -> Option<(u32, u32)> {
-    ::image::ImageReader::new(std::io::Cursor::new(image.bytes()))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()
 }
 
 // ============================================================================

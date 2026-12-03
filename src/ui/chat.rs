@@ -20,7 +20,8 @@ use std::time::Duration;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, img, list, px, relative, Animation, AnimationExt as _, AnyElement, Context, Div, Entity,
-    HighlightStyle, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ObjectFit,
+    HighlightStyle, ImageSource, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    ObjectFit,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     StyledImage as _, StyledText, Window,
 };
@@ -32,8 +33,8 @@ use crate::ui::composer;
 use crate::ui::icons::{
     delivery_icon_svg, svg_icon, svg_raw, ICON_BACK, ICON_BOOKMARK, ICON_CALL, ICON_CHECK_CIRCLE,
     ICON_CLOSE, ICON_COPY, ICON_DELETE, ICON_FORWARD, ICON_MIC, ICON_MORE_VERT, ICON_PHOTO,
-    ICON_PIN_OUTLINED, ICON_POLL, ICON_RECORD, ICON_REMINDER, ICON_REPLY, ICON_SEARCH,
-    ICON_TRANSLATE, ICON_UNDO, ICON_VIDEOCAM,
+    ICON_PIN_OUTLINED, ICON_POLL, ICON_RADIO_UNCHECKED, ICON_RECORD, ICON_REMINDER, ICON_REPLY,
+    ICON_SEARCH, ICON_TRANSLATE, ICON_UNDO, ICON_VIDEOCAM,
 };
 use crate::ui::motion::{self, Motion};
 use crate::ui::runtime::InputOptions;
@@ -44,8 +45,8 @@ use crate::ui::theme::{
 use crate::ui::thread_list::list_pane_width;
 use crate::ui::typography::{self as ty, BOLD, MEDIUM, SEMIBOLD};
 use crate::ui::widgets::{
-    avatar, bare_input, button, col, filled_icon_button, hscroll_area, icon_button,
-    image_dimensions, pressable, rounded_image, row, spacer, with_radius, ButtonKind,
+    avatar, bare_input, button, col, filled_icon_button, hscroll_area, icon_button, pressable,
+    rounded_image, row, spacer, with_radius, ButtonKind,
 };
 use crate::ui::{Message, ThreadInfoState, ZaloApp};
 use crate::utils::{
@@ -1204,8 +1205,7 @@ fn is_frameless_media(app: &ZaloApp, msg: &ChatMessage) -> bool {
     }
     msg.attachment.as_ref().is_some_and(|a| {
         matches!(a.kind.as_deref(), Some("photo" | "gif" | "video"))
-            && a.display_image_url()
-                .is_some_and(|u| app.image_cache.contains_key(u))
+            && a.display_image_url().is_some_and(|u| app.has_image(u))
     })
 }
 
@@ -1213,8 +1213,7 @@ fn is_sticker(app: &ZaloApp, msg: &ChatMessage) -> bool {
     !msg.recalled
         && msg.attachment.as_ref().is_some_and(|a| {
             a.kind.as_deref() == Some("sticker")
-                && a.display_image_url()
-                    .is_some_and(|u| app.image_cache.contains_key(u))
+                && a.display_image_url().is_some_and(|u| app.has_image(u))
         })
 }
 
@@ -1384,10 +1383,11 @@ fn view_message_item(
 
     let mut outer = row().w_full();
     if selection {
+        // `SelectionCheckIndicator`: filled check when selected, an empty outline circle when not.
         let (icon, tint) = if selected {
             (ICON_CHECK_CIRCLE, p.primary)
         } else {
-            (ICON_RECORD, with_alpha(p.on_surface_variant, 0.35))
+            (ICON_RADIO_UNCHECKED, p.outline)
         };
         outer = outer.child(
             div()
@@ -1817,14 +1817,15 @@ fn bubble(
         if show_sender {
             c = c.child(div().px(px(4.0)).child(sender_label()));
         }
-        if let Some(image) = app.image(url) {
-            c = c.child(
-                img(image)
-                    .w(px(148.0))
-                    .h(px(148.0))
-                    .object_fit(ObjectFit::Contain),
-            );
-        }
+        c = c.child(match app.image(url) {
+            Some(image) => img(ImageSource::Render(image))
+                .w(px(148.0))
+                .h(px(148.0))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            // Dropped to save memory and on its way back: hold its place.
+            None => div().size(px(148.0)).into_any_element(),
+        });
         c = c.child(
             div().px(px(4.0)).child(
                 ty::label_small(format_clock(msg.ts))
@@ -1862,16 +1863,30 @@ fn bubble(
             bottom_left: if has_caption { 0.0 } else { radius.bottom_left },
         };
 
-        let media_el: AnyElement = if let Some(image) = app.image(url) {
+        let media_el: AnyElement = {
             let dims = match (att.width, att.height) {
                 (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
-                _ => image_dimensions(&image),
+                _ => app.image_size(url),
             };
             let draw_h = dims
+                .filter(|(w, _)| *w > 0)
                 .map(|(w, h)| (media_w * h as f32 / w as f32).clamp(120.0, 360.0))
                 .unwrap_or(200.0);
             let full_url = att.remote_href().unwrap_or(url).to_string();
             let title = att.title.clone().unwrap_or_else(|| "Photo".to_string());
+            let visual = match app.image(url) {
+                Some(image) => rounded_image(image, media_w, draw_h, img_radius),
+                // Dropped to save memory and on its way back: same size, so the chat doesn't jump.
+                None => with_radius(
+                    div()
+                        .w(px(media_w))
+                        .h(px(draw_h))
+                        .flex_none()
+                        .bg(p.surface_container_high),
+                    img_radius,
+                )
+                .into_any_element(),
+            };
             let picture = stop_bubble_click(
                 div()
                     .id(SharedString::from(format!("media-img-{}", msg.id)))
@@ -1883,7 +1898,7 @@ fn bubble(
                         },
                         cx,
                     ))
-                    .child(rounded_image(image, media_w, draw_h, img_radius)),
+                    .child(visual),
             );
             if has_caption {
                 picture.into_any_element()
@@ -1907,8 +1922,6 @@ fn bubble(
                     )
                     .into_any_element()
             }
-        } else {
-            div().into_any_element()
         };
 
         c = c.child(media_el);
@@ -2259,7 +2272,8 @@ fn focused_message_overlay(
         );
     }
 
-    // ---- Elevated preview of the focused bubble
+    // ---- Elevated preview of the focused bubble, as wide as the bubble in the list (Android's 310dp
+    // cap is a phone's bubble width; a wide pane allows more) so it wraps the same way.
     let preview_bubble = bubble(
         app,
         thread,
@@ -2268,7 +2282,7 @@ fn focused_message_overlay(
         true,
         p,
         motion,
-        max_bubble.min(310.0),
+        max_bubble,
         SearchMatchState::None,
         window,
         cx,
@@ -2365,7 +2379,11 @@ fn focused_message_overlay(
                 cx,
             ));
         }
-        if is_group && !msg.text.trim().is_empty() {
+        let can_pin_note = app
+            .thread_info
+            .get(&thread.key())
+            .is_none_or(crate::ui::ThreadInfoState::can_pin_note);
+        if is_group && can_pin_note && !msg.text.trim().is_empty() {
             items.push(toolbar_item(
                 "tb-pin",
                 ICON_PIN_OUTLINED,

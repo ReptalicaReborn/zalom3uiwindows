@@ -30,7 +30,7 @@ use crate::ui::widgets::{
     avatar, hscroll_area, icon_button, m3_switch, pill_chip, pressable, row, rounded_image,
     scroll_area,
 };
-use crate::ui::{InputOptions, Message, ZaloApp};
+use crate::ui::{InputOptions, Message, ThreadInfoState, ZaloApp};
 
 /// Sections that animate in on open (later ones are below the fold anyway).
 const STAGGER_SECTIONS: usize = 6;
@@ -56,6 +56,8 @@ pub fn view_chat_info(
     let is_group = thread.kind == "group";
     let tref = thread.thread_ref();
     let info = app.thread_info.get(&key);
+    // Group actions Zalo would refuse from this account stay hidden (see `ThreadInfoState`).
+    let allowed = |check: fn(&ThreadInfoState) -> bool| info.is_none_or(check);
     let rid = |s: &str| SharedString::from(format!("ci-{key}-{s}"));
 
     let top_bar = row()
@@ -310,31 +312,43 @@ pub fn view_chat_info(
         let link_info = info.and_then(|i| i.group_link.as_ref());
         let link_enabled = link_info.is_some_and(|l| l.enabled);
         let link_url = link_info.and_then(|l| l.link.clone()).unwrap_or_default();
+        let can_manage_link = allowed(ThreadInfoState::can_manage_link);
+        let show_link_card = can_manage_link || (link_enabled && !link_url.is_empty());
         let toggle_link = Message::ToggleGroupLink {
             group_id: thread.id.clone(),
             enable: !link_enabled,
         };
-        let mut link_card = div().flex().flex_col().child(
-            pressable(rid("invite-link"), p.on_surface)
-                .radius(0.0)
-                .motion(motion)
-                .w_full()
-                .px(px(18.0))
-                .py(px(10.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(14.0))
-                .on_click_msg(toggle_link.clone(), cx)
-                .child(svg_icon(ICON_LINK, 22.0, p.on_surface))
-                .child(
-                    ty::body_large("Invite link")
-                        .flex_1()
-                        .font_weight(MEDIUM)
-                        .text_color(p.on_surface),
-                )
-                .child(m3_switch(rid("invite-switch"), link_enabled, &p, motion, toggle_link, cx)),
-        );
+        let link_header = |el: Div| {
+            el.child(svg_icon(ICON_LINK, 22.0, p.on_surface)).child(
+                ty::body_large("Invite link")
+                    .flex_1()
+                    .font_weight(MEDIUM)
+                    .text_color(p.on_surface),
+            )
+        };
+        // The owner and deputies get the on/off switch; members only see (and copy) a live link.
+        let mut link_card = div().flex().flex_col();
+        if can_manage_link {
+            link_card = link_card.child(
+                pressable(rid("invite-link"), p.on_surface)
+                    .radius(0.0)
+                    .motion(motion)
+                    .w_full()
+                    .px(px(18.0))
+                    .py(px(10.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(14.0))
+                    .on_click_msg(toggle_link.clone(), cx)
+                    .child(link_header(row().flex_1().min_w(px(0.0)).gap(px(14.0))))
+                    .child(m3_switch(rid("invite-switch"), link_enabled, &p, motion, toggle_link, cx)),
+            );
+        } else if link_enabled && !link_url.is_empty() {
+            link_card = link_card.child(link_header(
+                row().w_full().h(px(52.0)).px(px(18.0)).gap(px(14.0)),
+            ));
+        }
         if link_enabled && !link_url.is_empty() {
             link_card = link_card.child(
                 row()
@@ -360,7 +374,9 @@ pub fn view_chat_info(
                     )),
             );
         }
-        sections.push(info_card(link_card, &p).into_any_element());
+        if show_link_card {
+            sections.push(info_card(link_card, &p).into_any_element());
+        }
 
         // ---- Members.
         if let Some(info) = info {
@@ -376,6 +392,7 @@ pub fn view_chat_info(
                                 .text_color(p.on_surface),
                         ),
                 );
+                let can_manage_deputies = info.can_manage_deputies();
                 let member_rows: Vec<AnyElement> = info
                     .members
                     .iter()
@@ -390,6 +407,7 @@ pub fn view_chat_info(
                             &m.name,
                             is_dep,
                             is_creator,
+                            can_manage_deputies,
                             &thread.id,
                             app.settings.hide_avatars,
                             &p,
@@ -578,20 +596,24 @@ pub fn view_chat_info(
         // ---- Group settings: pinned notes, disappearing messages, rename, leave.
         let board_notes = info.map(|i| i.board_notes.as_slice()).unwrap_or(&[]);
         let note_count = board_notes.len();
-        let note_input = inline_input(
-            app,
-            "group-note",
-            "Pin a note for the group…",
-            &app.group_note_input,
-            Message::GroupNoteInputChanged,
-            Message::CreateGroupNote(thread.id.clone()),
-            "Pin",
-            rid("group-note-pin"),
-            &p,
-            motion,
-            window,
-            cx,
-        );
+        let can_pin_note = allowed(ThreadInfoState::can_pin_note);
+        let can_rename = allowed(ThreadInfoState::can_rename_group);
+        let note_input = can_pin_note.then(|| {
+            inline_input(
+                app,
+                "group-note",
+                "Pin a note for the group…",
+                &app.group_note_input,
+                Message::GroupNoteInputChanged,
+                Message::CreateGroupNote(thread.id.clone()),
+                "Pin",
+                rid("group-note-pin"),
+                &p,
+                motion,
+                window,
+                cx,
+            )
+        });
         let note_rows: Vec<AnyElement> = board_notes
             .iter()
             .take(50)
@@ -618,20 +640,22 @@ pub fn view_chat_info(
                     .into_any_element()
             })
             .collect();
-        let rename_input = inline_input(
-            app,
-            "group-rename",
-            "New group name",
-            &app.group_rename_input,
-            Message::GroupRenameInputChanged,
-            Message::RenameGroup(thread.id.clone()),
-            "Rename",
-            rid("group-rename-go"),
-            &p,
-            motion,
-            window,
-            cx,
-        );
+        let rename_input = can_rename.then(|| {
+            inline_input(
+                app,
+                "group-rename",
+                "New group name",
+                &app.group_rename_input,
+                Message::GroupRenameInputChanged,
+                Message::RenameGroup(thread.id.clone()),
+                "Rename",
+                rid("group-rename-go"),
+                &p,
+                motion,
+                window,
+                cx,
+            )
+        });
         let mut group_card = div()
             .flex()
             .flex_col()
@@ -649,7 +673,7 @@ pub fn view_chat_info(
                 motion,
                 cx,
             ))
-            .child(note_input);
+            .children(note_input);
         if !note_rows.is_empty() {
             group_card = group_card.child(expandable(
                 rid("notes-more"),
@@ -676,10 +700,14 @@ pub fn view_chat_info(
                 motion,
                 cx,
             ))
-            .child(ttl_chips(cx))
-            .child(divider(&p))
-            .child(info_row(None, ICON_EDIT, "Rename group", None, false, None, &p, motion, cx))
-            .child(rename_input)
+            .child(ttl_chips(cx));
+        if let Some(rename_input) = rename_input {
+            group_card = group_card
+                .child(divider(&p))
+                .child(info_row(None, ICON_EDIT, "Rename group", None, false, None, &p, motion, cx))
+                .child(rename_input);
+        }
+        group_card = group_card
             .child(divider(&p))
             .child(info_row(
                 Some(rid("leave")),
@@ -1151,7 +1179,8 @@ fn accent_swatch(
         .into_any_element()
 }
 
-/// One member row with a ripple, creator / deputy badges and the deputy toggle.
+/// One member row with a ripple, creator / deputy badges and, for the group's owner, the deputy
+/// toggle.
 #[allow(clippy::too_many_arguments)]
 fn member_row(
     id: SharedString,
@@ -1159,6 +1188,7 @@ fn member_row(
     name: &str,
     is_deputy: bool,
     is_creator: bool,
+    can_manage_deputies: bool,
     group_id: &str,
     hide_avatars: bool,
     p: &M3Palette,
@@ -1189,7 +1219,7 @@ fn member_row(
         .gap(px(12.0))
         .child(avatar(name, None, user_id, false, 36.0, hide_avatars, p))
         .child(name_col);
-    if !is_creator {
+    if can_manage_deputies && !is_creator {
         r = r.child(text_button(
             SharedString::from(format!("{id}-dep")),
             if is_deputy { "Remove deputy" } else { "Make deputy" },

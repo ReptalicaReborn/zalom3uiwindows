@@ -15,6 +15,7 @@ pub mod icons;
 pub mod login;
 pub mod modals;
 pub mod motion;
+pub mod pictures;
 pub mod runtime;
 pub mod settings;
 pub mod theme;
@@ -25,7 +26,6 @@ pub mod widgets;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
@@ -38,6 +38,7 @@ use gpui_kit::{
 
 use crate::backend::relay::RelayStatusDto;
 use crate::backend::tray::{spawn_system_tray, TrayHandle};
+pub use crate::backend::windows_hello::{HelloAvailability, HelloOutcome};
 use crate::backend::{BackendEvent, DesktopBackend, StorageBreakdown};
 use crate::models::{
     ActiveCall, BoardNoteItem, ChatAccent, ChatLabel, ChatMessage, CorePrefs, DesktopSettings,
@@ -117,6 +118,112 @@ pub struct ThreadInfoState {
     pub board_notes: Vec<BoardNoteItem>,
     pub group_link: Option<GroupLinkInfo>,
     pub ttl_ms: u64,
+    /// Your standing in this group (`ownRole` from the core); `None` until known.
+    pub own_role: Option<GroupRole>,
+    /// What this group's settings keep plain members from doing.
+    pub locks: GroupLocks,
+}
+
+/// Why a Windows Hello prompt is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelloPurpose {
+    Unlock,
+    /// Confirms Windows Hello works before turning it on for the app lock.
+    Enable,
+}
+
+/// Your standing in a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupRole {
+    Owner,
+    Deputy,
+    Member,
+}
+
+impl GroupRole {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "owner" => Some(Self::Owner),
+            "deputy" => Some(Self::Deputy),
+            "member" => Some(Self::Member),
+            _ => None,
+        }
+    }
+}
+
+/// A group's member restrictions, from Zalo's group `setting` (1 = members may not; the owner and
+/// deputies always may).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupLocks {
+    /// `blockName`: change the group's name and picture.
+    pub rename: bool,
+    /// `setTopicOnly`: pin messages, notes and polls to the top of the chat.
+    pub pin: bool,
+    /// `lockCreatePost`: create notes and reminders.
+    pub create_note: bool,
+    /// `lockCreatePoll`: create polls.
+    pub create_poll: bool,
+    /// `lockSendMsg`: send messages.
+    pub send: bool,
+}
+
+impl GroupLocks {
+    pub fn from_settings(settings: &serde_json::Value) -> Self {
+        let on = |key: &str| {
+            settings.get(key).is_some_and(|v| match v {
+                serde_json::Value::Bool(b) => *b,
+                serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                serde_json::Value::String(s) => s == "1" || s.eq_ignore_ascii_case("true"),
+                _ => false,
+            })
+        };
+        Self {
+            rename: on("blockName"),
+            pin: on("setTopicOnly"),
+            create_note: on("lockCreatePost"),
+            create_poll: on("lockCreatePoll"),
+            send: on("lockSendMsg"),
+        }
+    }
+}
+
+/// What you may do in a group, so the UI offers only actions Zalo will accept. While the role is
+/// unknown (info not loaded yet), everything is offered and Zalo has the last word.
+impl ThreadInfoState {
+    #[cfg(test)]
+    fn group(role: GroupRole, locks: GroupLocks) -> Self {
+        Self {
+            own_role: Some(role),
+            locks,
+            ..Default::default()
+        }
+    }
+
+    /// Owner or deputy.
+    pub fn is_admin(&self) -> bool {
+        !matches!(self.own_role, Some(GroupRole::Member))
+    }
+    /// Only the owner appoints or removes deputies.
+    pub fn can_manage_deputies(&self) -> bool {
+        matches!(self.own_role, None | Some(GroupRole::Owner))
+    }
+    /// Turning the invite link on or off is for the owner and deputies.
+    pub fn can_manage_link(&self) -> bool {
+        self.is_admin()
+    }
+    pub fn can_rename_group(&self) -> bool {
+        self.is_admin() || !self.locks.rename
+    }
+    /// Pinned notes are created and pinned in one step, so both must be allowed.
+    pub fn can_pin_note(&self) -> bool {
+        self.is_admin() || !(self.locks.create_note || self.locks.pin)
+    }
+    pub fn can_create_poll(&self) -> bool {
+        self.is_admin() || !self.locks.create_poll
+    }
+    pub fn can_send(&self) -> bool {
+        self.is_admin() || !self.locks.send
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +258,13 @@ pub enum Message {
     SaveAppLockPin,
     ToggleAppLock(bool),
     SetAppLockTimeout(u64),
+    /// The startup Windows Hello availability check finished.
+    HelloAvailabilityChecked(HelloAvailability),
+    /// Show the Windows Hello prompt, to unlock or to confirm turning it on.
+    RunWindowsHello(HelloPurpose),
+    HelloFinished { purpose: HelloPurpose, outcome: HelloOutcome },
+    /// Settings → Privacy: unlock with Windows Hello on / off.
+    SetAppLockWindowsHello(bool),
     LockNow,
 
     // Threads & global search
@@ -432,7 +546,7 @@ pub enum Message {
     StorageBreakdownLoaded(StorageBreakdown),
     ClearMediaCache,
     MediaCacheCleared(Result<(u64, StorageBreakdown), String>),
-    ImageLoaded { url: String, bytes: Result<Vec<u8>, String> },
+    ImageLoaded { url: String, picture: Result<pictures::Decoded, String> },
     ActionResult(Result<String, String>),
 }
 
@@ -462,6 +576,15 @@ pub struct ZaloApp {
     pub pin_input: String,
     pub pin_error: Option<String>,
     pub last_activity_ms: i64,
+    /// Windows Hello on this PC (`None` until checked at startup).
+    pub hello_availability: Option<HelloAvailability>,
+    /// A Windows Hello prompt is showing.
+    pub hello_in_progress: bool,
+    /// Windows Hello was already offered for the current lock (it isn't offered again by itself
+    /// after the user cancels; the lock screen's button still works).
+    pub hello_prompted: bool,
+    /// The window's HWND, which the Windows Hello prompt is parented to (`None` while closed).
+    pub hwnd: Option<isize>,
 
     pub settings_open: bool,
     pub settings_page: SettingsPage,
@@ -553,8 +676,8 @@ pub struct ZaloApp {
     pub selected_output_device: Option<String>,
 
     pub storage_breakdown: StorageBreakdown,
-    /// Downloaded pictures by URL, ready to draw with `img()` (GPUI decodes and caches them).
-    pub image_cache: HashMap<String, Arc<gpui_kit::Image>>,
+    /// Downloaded pictures by URL, decoded and kept under a memory budget (see `pictures.rs`).
+    pub pictures: pictures::PictureStore,
     pub image_inflight: HashSet<String>,
     pub toast: Option<(String, i64)>,
     pub frame_count: u64,
@@ -596,7 +719,7 @@ impl ZaloApp {
         };
         let settings = backend.load_desktop_settings();
         let system_accent_hex = backend.system_accent_hex();
-        let app_locked = settings.app_lock_enabled && !settings.app_lock_pin_hash.is_empty();
+        let app_locked = settings.app_lock_configured();
 
         // Spawn OS system tray and forward commands into DesktopBackend's event bus
         let (tray_tx, mut tray_rx) = tokio::sync::broadcast::channel(32);
@@ -663,6 +786,10 @@ impl ZaloApp {
             pin_input: String::new(),
             pin_error: None,
             last_activity_ms: now,
+            hello_availability: None,
+            hello_in_progress: false,
+            hello_prompted: false,
+            hwnd: None,
             settings_open: false,
             settings_page: SettingsPage::Top,
             preview_tap_count: 0,
@@ -746,7 +873,7 @@ impl ZaloApp {
             selected_input_device: None,
             selected_output_device: None,
             storage_breakdown: StorageBreakdown::default(),
-            image_cache: HashMap::new(),
+            pictures: pictures::PictureStore::default(),
             image_inflight: HashSet::new(),
             toast: None,
             frame_count: 0,
@@ -806,7 +933,11 @@ impl ZaloApp {
             }
         }));
 
-        let init = Task::batch(vec![self.fetch_status_task(), self.fetch_core_prefs_task()]);
+        let init = Task::batch(vec![
+            self.fetch_status_task(),
+            self.fetch_core_prefs_task(),
+            self.check_windows_hello_task(),
+        ]);
         self.run_task(init, cx);
     }
 
@@ -904,9 +1035,31 @@ impl ZaloApp {
         }
     }
 
-    /// A downloaded picture ready for `img()`, if it has arrived.
-    pub fn image(&self, url: &str) -> Option<Arc<gpui_kit::Image>> {
-        self.image_cache.get(url).cloned()
+    /// A downloaded picture ready for `img(ImageSource::Render(..))`, if it's in memory. A picture
+    /// dropped to save memory returns `None` and is fetched again after this frame.
+    pub fn image(&self, url: &str) -> Option<pictures::Picture> {
+        self.pictures.get(url)
+    }
+
+    /// Whether the picture was downloaded, even if it's been dropped from memory since. Use this,
+    /// not `image()`, to choose a layout, so the layout doesn't change while it comes back.
+    pub fn has_image(&self, url: &str) -> bool {
+        self.pictures.known(url)
+    }
+
+    /// Width and height of a downloaded picture's source.
+    pub fn image_size(&self, url: &str) -> Option<(u32, u32)> {
+        self.pictures.source_size(url)
+    }
+
+    /// Fetches the dropped pictures that drawing asked for (from the disk cache, normally).
+    fn fetch_wanted_pictures(&mut self, cx: &mut Context<Self>) {
+        for url in self.pictures.take_wanted() {
+            let side = self.pictures.dropped_max_side(&url).unwrap_or(pictures::MAX_SIDE);
+            if let Some(task) = self.queue_picture_fetch(&url, side) {
+                self.run_task(task, cx);
+            }
+        }
     }
 
     /// The palette for the open chat, with its per-chat accent applied.
@@ -955,6 +1108,16 @@ impl ZaloApp {
         c.scrollbar_thumb_hover = p.on_surface_variant.alpha(0.55).into();
         c.link = p.primary.into();
         c.overlay = theme::SCRIM.into();
+    }
+}
+
+/// The window's Win32 handle (`HWND`), to parent system prompts such as Windows Hello.
+fn native_window_handle(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    // `Window::window_handle` is also an inherent GPUI method: call the trait's.
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
     }
 }
 
@@ -1037,6 +1200,37 @@ impl Render for ZaloApp {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         self.inputs.apply_focus_requests(window, cx);
+
+        // ---- Pictures: stay within the memory budget, free the GPU textures of dropped pictures,
+        // and after this frame fetch again the dropped ones it drew.
+        self.pictures.enforce_budget();
+        self.pictures.release_textures(window);
+        if self.pictures.has_dropped() {
+            let this = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = this.update(cx, |app, cx| app.fetch_wanted_pictures(cx));
+            });
+        }
+
+        // ---- Windows Hello: prompts are parented to this window. Locked with Hello on, it is
+        // offered by itself once per lock, when the window is in front.
+        self.hwnd = native_window_handle(window);
+        if self.app_locked
+            && self.hello_usable()
+            && self.hello_availability == Some(HelloAvailability::Available)
+            && !self.hello_prompted
+            && !self.hello_in_progress
+            && self.window_focused
+            && self.hwnd.is_some()
+        {
+            self.hello_prompted = true;
+            let this = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.dispatch(Message::RunWindowsHello(HelloPurpose::Unlock), cx)
+                });
+            });
+        }
         let title = self.title();
         if title != self.last_title {
             window.set_window_title(&title);
@@ -1206,9 +1400,10 @@ fn root_layers(
 
     if app.settings.perf_overlay {
         let perf = format!(
-            "GPUI · tick #{} · imgs: {} · threads: {}",
+            "GPUI · tick #{} · imgs: {} ({} MB) · threads: {}",
             app.frame_count,
-            app.image_cache.len(),
+            app.pictures.len(),
+            app.pictures.bytes() / (1024 * 1024),
             app.threads.len()
         );
         root = root.child(
@@ -1341,4 +1536,60 @@ fn workspace(
         }
     }
     row.into_any_element()
+}
+
+#[cfg(test)]
+mod group_permission_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn plain_members_lose_only_what_the_group_locks() {
+        let open = ThreadInfoState::group(GroupRole::Member, GroupLocks::default());
+        assert!(open.can_rename_group() && open.can_pin_note() && open.can_create_poll() && open.can_send());
+        // Always the owner's or deputies' call, whatever the settings.
+        assert!(!open.can_manage_link());
+        assert!(!open.can_manage_deputies());
+
+        let locked = ThreadInfoState::group(
+            GroupRole::Member,
+            GroupLocks::from_settings(&json!({
+                "blockName": 1, "setTopicOnly": 1, "lockCreatePoll": 1, "lockSendMsg": 1
+            })),
+        );
+        assert!(!locked.can_rename_group());
+        assert!(!locked.can_pin_note());
+        assert!(!locked.can_create_poll());
+        assert!(!locked.can_send());
+    }
+
+    #[test]
+    fn deputies_do_everything_but_appoint_deputies() {
+        let all_locked = GroupLocks { rename: true, pin: true, create_note: true, create_poll: true, send: true };
+        let deputy = ThreadInfoState::group(GroupRole::Deputy, all_locked);
+        assert!(deputy.can_rename_group() && deputy.can_pin_note() && deputy.can_create_poll());
+        assert!(deputy.can_send() && deputy.can_manage_link());
+        assert!(!deputy.can_manage_deputies());
+
+        let owner = ThreadInfoState::group(GroupRole::Owner, all_locked);
+        assert!(owner.can_manage_deputies() && owner.can_manage_link() && owner.can_send());
+    }
+
+    #[test]
+    fn an_unknown_role_offers_everything() {
+        let unknown = ThreadInfoState::default();
+        assert!(unknown.can_manage_deputies() && unknown.can_manage_link() && unknown.can_rename_group());
+    }
+
+    #[test]
+    fn settings_accept_numbers_bools_and_strings() {
+        let locks = GroupLocks::from_settings(&json!({
+            "blockName": true, "lockCreatePost": "1", "lockCreatePoll": 0, "setTopicOnly": null
+        }));
+        assert!(locks.rename && locks.create_note);
+        assert!(!locks.create_poll && !locks.pin && !locks.send);
+        assert_eq!(GroupLocks::from_settings(&serde_json::Value::Null), GroupLocks::default());
+        assert_eq!(GroupRole::parse("deputy"), Some(GroupRole::Deputy));
+        assert_eq!(GroupRole::parse("admin"), None);
+    }
 }

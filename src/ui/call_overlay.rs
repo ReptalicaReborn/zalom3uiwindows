@@ -239,22 +239,36 @@ pub fn view_call_overlay(
             ),
             &p,
         );
-        let answer = labelled_button(
-            "Answer",
-            filled_icon_button(
-                "call-answer",
-                ICON_CALL,
-                64.0,
-                p.primary,
-                p.on_primary,
-                Message::AnswerCall {
-                    call_id: id.clone(),
-                    video: false,
-                },
-                cx,
-            ),
-            &p,
+        let answer_button = filled_icon_button(
+            "call-answer",
+            ICON_CALL,
+            64.0,
+            p.primary,
+            p.on_primary,
+            Message::AnswerCall {
+                call_id: id.clone(),
+                video: false,
+            },
+            cx,
         );
+        // The answer button bobs gently to invite a tap; its caption stays in line with the others.
+        let answer_button = if motion.reduced {
+            answer_button.into_any_element()
+        } else {
+            div()
+                .flex_none()
+                .child(answer_button)
+                .with_animation(
+                    "call-answer-bob",
+                    Animation::new(Duration::from_millis(1100)).repeat(),
+                    |el, t| {
+                        let wave = (t * std::f32::consts::TAU).sin();
+                        el.relative().top(px(-4.0 * wave))
+                    },
+                )
+                .into_any_element()
+        };
+        let answer = labelled_button("Answer", answer_button, &p);
         let video = labelled_button(
             "Video",
             filled_icon_button(
@@ -271,21 +285,6 @@ pub fn view_call_overlay(
             ),
             &p,
         );
-        // The answer button bobs gently to invite a tap.
-        let answer = if motion.reduced {
-            answer.into_any_element()
-        } else {
-            answer
-                .with_animation(
-                    "call-answer-bob",
-                    Animation::new(Duration::from_millis(1100)).repeat(),
-                    |el, t| {
-                        let wave = (t * std::f32::consts::TAU).sin();
-                        el.relative().top(px(-4.0 * wave))
-                    },
-                )
-                .into_any_element()
-        };
         content = content.child(
             row()
                 .gap(px(28.0))
