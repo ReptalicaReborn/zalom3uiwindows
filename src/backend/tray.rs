@@ -1,5 +1,7 @@
 //! Native OS system tray integration via `tray-icon` (Zero WebView2 / Zero Tauri).
 
+use std::time::Duration;
+
 use tokio::sync::broadcast;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -11,6 +13,23 @@ const TRAY_ICON_PNG: &[u8] = include_bytes!("../../icons/32x32.png");
 const MENU_ID_OPEN: &str = "zalo-tray-open";
 const MENU_ID_PAUSE: &str = "zalo-tray-pause";
 const MENU_ID_QUIT: &str = "zalo-tray-quit";
+
+/// Backstop for tray Quit. The UI's normal quit (flush core, exit event loop) finishes well
+/// under a second; this only fires if that never happens, e.g. the Quit message is lost or
+/// the UI is stalled while hidden to the tray.
+const TRAY_QUIT_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Force-ends the process after `delay` if it is still running by then, so a stuck shutdown
+/// can never leave a windowless `zalom3ui-windows.exe` behind.
+pub fn spawn_exit_watchdog(delay: Duration) {
+    let _ = std::thread::Builder::new()
+        .name("zalo-exit-watchdog".to_string())
+        .spawn(move || {
+            std::thread::sleep(delay);
+            tracing::warn!("Shutdown did not finish within {delay:?}; forcing process exit");
+            std::process::exit(0);
+        });
+}
 
 /// User commands triggered from the OS system tray icon or context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +121,11 @@ pub fn spawn_system_tray(event_tx: broadcast::Sender<BackendEvent>) -> Option<Tr
             _ => None,
         };
         if let Some(cmd) = cmd {
+            if cmd == TrayCommand::Quit {
+                // This handler runs on the OS message loop, outside iced's message pipeline,
+                // so the process still ends even if the Quit sent below is never handled.
+                spawn_exit_watchdog(TRAY_QUIT_DEADLINE);
+            }
             let _ = menu_tx.send(BackendEvent::TrayAction(cmd));
         }
     }));

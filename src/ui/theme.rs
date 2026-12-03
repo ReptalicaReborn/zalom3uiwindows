@@ -770,20 +770,20 @@ pub fn bordered_card_style(
     }
 }
 
-/// Elevated modal/sheet surface style.
+/// M3 `AlertDialog` surface: `surfaceContainerHigh`, no outline, soft level-3 shadow.
 pub fn elevated_card_style(p: &M3Palette, radius: f32) -> container::Style {
     container::Style {
-        background: Some(Background::Color(p.surface_container_low)),
+        background: Some(Background::Color(p.surface_container_high)),
         text_color: Some(p.on_surface),
         border: Border {
             radius: radius.into(),
-            width: 1.0,
-            color: with_alpha(p.outline_variant, 0.55),
+            width: 0.0,
+            color: Color::TRANSPARENT,
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if p.dark { 0.45 } else { 0.16 }),
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 24.0,
+            color: Color::from_rgba(0.0, 0.0, 0.0, if p.dark { 0.45 } else { 0.18 }),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 18.0,
         },
     }
 }
@@ -985,6 +985,163 @@ pub fn list_row_button_style(
             },
             shadow: Shadow::default(),
         }
+    }
+}
+
+/// M3 `inverseSurface` (snackbars), derived from the palette like Compose's baseline schemes.
+pub fn inverse_surface(p: &M3Palette) -> Color {
+    if p.dark {
+        p.on_surface
+    } else {
+        hex(0x303034)
+    }
+}
+
+/// M3 `inverseOnSurface` (snackbar text).
+pub fn inverse_on_surface(p: &M3Palette) -> Color {
+    if p.dark {
+        hex(0x303034)
+    } else {
+        hex(0xF2F0F4)
+    }
+}
+
+/// Snackbar surface (`SnackbarHost` in `App.kt`): inverse surface, small corners, soft shadow.
+pub fn snackbar_style(p: &M3Palette) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(inverse_surface(p))),
+        text_color: Some(inverse_on_surface(p)),
+        border: Border {
+            radius: p.shapes.extra_small.into(),
+            width: 0.0,
+            color: Color::TRANSPARENT,
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.28),
+            offset: Vector::new(0.0, 3.0),
+            blur_radius: 8.0,
+        },
+    }
+}
+
+/// Chat list row (`ConversationRow`): full-bleed on the page, or a 16px rounded
+/// `surfaceContainerHighest` card when it is the chat open beside the list.
+pub fn chat_row_button_style(
+    p: M3Palette,
+    selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let base = if selected {
+            p.surface_container_highest
+        } else {
+            p.background
+        };
+        let bg = match status {
+            button::Status::Hovered => lerp_color(base, p.on_surface, 0.05),
+            button::Status::Pressed => lerp_color(base, p.on_surface, 0.10),
+            _ => base,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: p.on_surface,
+            border: Border {
+                radius: if selected { 16.0.into() } else { 0.0.into() },
+                width: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Floating action button (`FloatingActionButton` on the chat list): `primaryContainer`, 20px corners.
+pub fn fab_style(p: M3Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let base = p.primary_container;
+        let bg = match status {
+            button::Status::Hovered => lerp_color(base, p.on_primary_container, 0.08),
+            button::Status::Pressed => lerp_color(base, p.on_primary_container, 0.14),
+            _ => base,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: p.on_primary_container,
+            border: Border {
+                radius: 20.0.into(),
+                width: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, if p.dark { 0.45 } else { 0.22 }),
+                offset: Vector::new(0.0, 3.0),
+                blur_radius: if matches!(status, button::Status::Hovered) { 10.0 } else { 6.0 },
+            },
+        }
+    }
+}
+
+/// Circular `FilledIconButton` with explicit colors (composer `+`, send and mic buttons).
+pub fn filled_icon_button_style(
+    bg: Color,
+    fg: Color,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let fill = match status {
+            button::Status::Hovered => lerp_color(bg, fg, 0.10),
+            button::Status::Pressed => lerp_color(bg, fg, 0.18),
+            button::Status::Disabled => with_alpha(bg, 0.38),
+            button::Status::Active => bg,
+        };
+        button::Style {
+            background: Some(Background::Color(fill)),
+            text_color: fg,
+            border: Border {
+                radius: 999.0.into(),
+                width: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Sheet / menu action row (`SheetActionRow`, `DropdownMenuItem`): transparent, 16px rounded hover.
+pub fn menu_item_button_style(
+    p: M3Palette,
+    radius: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = match status {
+            button::Status::Hovered => with_alpha(p.on_surface, 0.08),
+            button::Status::Pressed => with_alpha(p.on_surface, 0.12),
+            _ => Color::TRANSPARENT,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: p.on_surface,
+            border: Border {
+                radius: radius.into(),
+                width: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Borderless text field that sits inside a rounded `Surface` (composer, search bar).
+pub fn bare_input_style(p: M3Palette) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    move |_theme, _status| text_input::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border: Border {
+            radius: 0.0.into(),
+            width: 0.0,
+            color: Color::TRANSPARENT,
+        },
+        icon: p.on_surface_variant,
+        placeholder: p.on_surface_variant,
+        value: p.on_surface,
+        selection: with_alpha(p.primary, 0.30),
     }
 }
 

@@ -10,6 +10,7 @@ pub mod modals;
 pub mod settings;
 pub mod theme;
 pub mod thread_list;
+pub mod typography;
 pub mod widgets;
 
 use std::collections::{HashMap, HashSet};
@@ -17,14 +18,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use iced::futures::SinkExt as _;
-use iced::widget::{container, row, stack, text, vertical_rule};
+use iced::widget::{container, row, stack, vertical_rule};
+use typography::text;
 use iced::{event, keyboard, window, Alignment, Element, Event, Length, Subscription, Task, Theme};
 use serde_json::{json, Value};
 
 use crate::backend::backup::{export_backup, restore_backup};
 use crate::backend::export::export_chat;
 use crate::backend::relay::RelayStatusDto;
-use crate::backend::tray::{spawn_system_tray, TrayCommand, TrayHandle};
+use crate::backend::tray::{spawn_exit_watchdog, spawn_system_tray, TrayCommand, TrayHandle};
 use crate::backend::{BackendEvent, DesktopBackend};
 use crate::models::{
     ActiveCall, BoardNoteItem, ChatAccent, ChatLabel, ChatMessage, CorePrefs, DesktopSettings,
@@ -51,6 +53,8 @@ pub enum ThreadFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
+    /// The category list Settings opens on (Android's `SettingsPage.TOP`).
+    Top,
     Appearance,
     Privacy,
     Notifications,
@@ -143,6 +147,8 @@ pub enum Message {
     SelectLabelFilter(Option<i64>),
     LabelsLoaded(Result<Vec<ChatLabel>, String>),
     ToggleGlobalSearch,
+    /// Opens or closes the chat list's overflow (⋮) menu.
+    ToggleListMenu,
     GlobalSearchChanged(String),
     SearchHitsLoaded(Result<Vec<MessageSearchHit>, String>),
     ToggleHiddenSection,
@@ -345,6 +351,7 @@ pub enum Message {
     SetTintedBackground(bool),
     SetAmoledBlack(bool),
     SetReducedMotion(bool),
+    SetSoftwareRendering(bool),
     SetUltraExpressive(bool),
     SetNotificationsEnabled(bool),
     SetHideNotifPreviews(bool),
@@ -425,6 +432,10 @@ pub struct ZaloApp {
     pub window_width: f32,
     pub window_height: f32,
     pub window_id: Option<window::Id>,
+    /// Whether the window has keyboard focus (false while it is behind others or hidden to the tray).
+    pub window_focused: bool,
+    /// Hidden to the tray by the close button (eco tray mode); timers stop and memory is released.
+    pub hidden_to_tray: bool,
     pub anim_phase: f32,
 
     pub login_help_expanded: bool,
@@ -454,6 +465,8 @@ pub struct ZaloApp {
     pub active_label_id: Option<i64>,
     pub labels: Vec<ChatLabel>,
     pub search_open: bool,
+    /// The chat list's overflow (⋮) menu is showing.
+    pub list_menu_open: bool,
     pub search_query: String,
     pub search_hits: Vec<MessageSearchHit>,
     pub hidden_expanded: bool,
@@ -583,6 +596,8 @@ impl ZaloApp {
             window_width: 1180.0,
             window_height: 760.0,
             window_id: None,
+            window_focused: true,
+            hidden_to_tray: false,
             anim_phase: 0.0,
             login_help_expanded: false,
             app_locked,
@@ -590,7 +605,7 @@ impl ZaloApp {
             pin_error: None,
             last_activity_ms: now,
             settings_open: false,
-            settings_page: SettingsPage::Appearance,
+            settings_page: SettingsPage::Top,
             preview_tap_count: 0,
             pin_setup_input: String::new(),
             new_quick_reply_shortcut: String::new(),
@@ -609,6 +624,7 @@ impl ZaloApp {
             active_label_id: None,
             labels: Vec::new(),
             search_open: false,
+            list_menu_open: false,
             search_query: String::new(),
             search_hits: Vec::new(),
             hidden_expanded: false,
@@ -728,12 +744,10 @@ impl ZaloApp {
 
         let close_sub = window::close_requests().map(Message::WindowCloseRequested);
         let events_sub = event::listen().map(Message::AppEvent);
-        let tick_ms = if self.settings.reduced_motion {
-            250
-        } else {
-            80
+        let tick_sub = match self.tick_interval() {
+            Some(every) => iced::time::every(every).map(|_| Message::Tick),
+            None => Subscription::none(),
         };
-        let tick_sub = iced::time::every(Duration::from_millis(tick_ms)).map(|_| Message::Tick);
 
         Subscription::batch(vec![backend_sub, close_sub, events_sub, tick_sub])
     }
@@ -746,6 +760,20 @@ impl ZaloApp {
 
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), now_ms() + 4_000));
+    }
+
+    /// Quits the app: stops call media, flushes and stops the core, removes the tray icon, and
+    /// exits the event loop directly. `iced::exit()` works the same whether the window is
+    /// visible, hidden to the tray, or its id is unknown, unlike closing the window and waiting
+    /// for iced to notice it was the last one. Data is flushed by now, so a watchdog then
+    /// force-ends the process if teardown stalls.
+    fn quit_app(&mut self) -> Task<Message> {
+        self.backend.call_media.stop_call_media();
+        let _ = self.backend.call_media.stop_voice_recording();
+        let _ = self.backend.core.stop();
+        self._tray = None;
+        spawn_exit_watchdog(Duration::from_secs(5));
+        iced::exit()
     }
 
     fn fetch_status_task(&self) -> Task<Message> {
@@ -764,6 +792,173 @@ impl ZaloApp {
             async move { b.request_json::<Vec<ThreadSummary>>(&s, "GET", "/api/threads", None).await },
             Message::ThreadsLoaded,
         )
+    }
+
+    /// Drops a chat's unread badge in the list right away, as Android does when it marks a chat read.
+    /// The core only answers a read with a `read` event, never a fresh thread list.
+    fn clear_unread_locally(&mut self, kind: &str, id: &str) {
+        for t in self.threads.iter_mut().filter(|t| t.kind == kind && t.id == id) {
+            t.unread = 0;
+        }
+    }
+
+    /// Marks a chat read on the core (which sends Zalo the "seen" receipt), then reloads the list.
+    /// The reload runs after the read, so it can't land with the old count.
+    fn mark_read_task(&self, tref: ThreadRef) -> Task<Message> {
+        let b = self.backend.clone();
+        let s = self.settings.server.clone();
+        Task::perform(
+            async move {
+                let _ = b
+                    .request_empty(&s, "POST", &format!("/api/threads/{}/{}/read", tref.kind, tref.id), None)
+                    .await;
+                b.request_json::<Vec<ThreadSummary>>(&s, "GET", "/api/threads", None).await
+            },
+            Message::ThreadsLoaded,
+        )
+    }
+
+    /// Marks the open chat read when the user can actually see it, clearing its badge at once.
+    /// Not while a saved session is still reconnecting: Zalo can't be sent the "seen" receipt then,
+    /// and marking it read would drop that receipt for good (Android waits the same way).
+    fn mark_open_chat_read(&mut self) -> Option<Task<Message>> {
+        let tref = self.active_thread.clone()?;
+        let visible = self.window_focused && !self.settings_open && !self.app_locked;
+        if !visible || self.status.connecting_with_saved_session() {
+            return None;
+        }
+        self.clear_unread_locally(&tref.kind, &tref.id);
+        Some(self.mark_read_task(tref))
+    }
+
+    /// When the open chat comes back into view (window focused, Settings closed, app unlocked),
+    /// reads what arrived in it while it was out of sight.
+    fn read_open_chat_if_unread(&mut self) -> Task<Message> {
+        let has_unread = self.active_thread.as_ref().is_some_and(|a| {
+            self.threads.iter().any(|t| t.key() == a.key() && t.unread > 0)
+        });
+        if has_unread {
+            self.mark_open_chat_read().unwrap_or_else(Task::none)
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Nothing of the window can be seen: hidden to the tray, or minimized (winit reports 0×0 then).
+    fn window_hidden(&self) -> bool {
+        self.hidden_to_tray || self.window_width < 1.0 || self.window_height < 1.0
+    }
+
+    /// Something on screen moves every frame: the login spinner or the history-sync wave.
+    fn animating(&self) -> bool {
+        let st = &self.status;
+        let login_spinner = !st.is_logged_in()
+            && st.qr_image.is_none()
+            && (st.connecting_with_saved_session()
+                || matches!(st.state.as_str(), "" | "starting" | "logging_in"));
+        login_spinner || matches!(self.active_modal, Some(ActiveModal::HistorySync))
+    }
+
+    /// How often `Tick` fires, if at all. Every tick rebuilds and redraws the window, so it runs only
+    /// as fast as what is on screen needs (it used to fire every 80 ms no matter what):
+    /// - an animation (spinner, wave): every 80 ms, or 250 ms with Reduced motion;
+    /// - a clock on screen (toast countdown, typing indicator, recording or call timer): every second;
+    /// - app lock armed: every 5 s, to lock on time;
+    /// - otherwise every 30 s, so "5m ago" and "Yesterday" stay current;
+    /// - never while the window is hidden. Showing it again catches up (`housekeeping`).
+    fn tick_interval(&self) -> Option<Duration> {
+        if self.window_hidden() {
+            return None;
+        }
+        if self.animating() {
+            return Some(Duration::from_millis(if self.settings.reduced_motion { 250 } else { 80 }));
+        }
+        let now = now_ms();
+        let typing = self.typing_by_thread.values().any(|(_, ts)| now - ts < 6_000);
+        let call_clock = self.active_call.as_ref().is_some_and(|c| c.state == "connected");
+        if self.toast.is_some() || typing || self.recording_voice || call_clock {
+            return Some(Duration::from_secs(1));
+        }
+        if self.settings.app_lock_enabled && !self.settings.app_lock_pin_hash.is_empty() && !self.app_locked {
+            return Some(Duration::from_secs(5));
+        }
+        Some(Duration::from_secs(30))
+    }
+
+    /// The timed chores besides animation: expire the toast, and lock the app after the idle timeout.
+    fn housekeeping(&mut self) {
+        let now = now_ms();
+        if self.toast.as_ref().is_some_and(|(_, exp)| now >= *exp) {
+            self.toast = None;
+        }
+        if self.settings.app_lock_enabled && !self.settings.app_lock_pin_hash.is_empty() && !self.app_locked {
+            let idle_secs = ((now - self.last_activity_ms).max(0) / 1000) as u64;
+            if idle_secs >= self.settings.app_lock_timeout_secs {
+                self.app_locked = true;
+                self.pin_input.clear();
+            }
+        }
+    }
+
+    /// Hidden to the tray: drop what can be rebuilt (from the disk cache or the in-process core) once
+    /// the window is back, then let Windows take back the RAM the app isn't touching.
+    fn release_memory_for_tray(&mut self) -> Task<Message> {
+        // Decoded pictures are most of the picture memory; the media cache's RAM copies duplicate ours.
+        widgets::clear_image_caches();
+        self.backend.media_cache.clear_memory();
+        // Photos, stickers and other large pictures go; small ones (avatars) stay, so the list doesn't
+        // flash initials on return. `reload_images_on_screen` reads the dropped ones back from disk.
+        self.image_cache.retain(|_, bytes| bytes.len() <= 64 * 1024);
+        self.image_cache.shrink_to_fit();
+        // Other chats' messages and details are fetched again from the core when opened.
+        let keep = self.active_thread.as_ref().map(ThreadRef::key);
+        self.messages_by_thread.retain(|k, _| keep.as_ref() == Some(k));
+        self.thread_info.retain(|k, _| keep.as_ref() == Some(k));
+        // Give the hide a moment to finish, so the trim isn't undone by the last frame.
+        Task::perform(
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                trim_working_set();
+            },
+            |_| Message::Noop,
+        )
+    }
+
+    /// Back from the tray: fetch the pictures now on screen that `release_memory_for_tray` dropped.
+    fn reload_images_on_screen(&mut self) -> Task<Message> {
+        let mut urls: Vec<String> = Vec::new();
+        urls.extend(self.status.own_avatar.clone());
+        urls.extend(self.threads.iter().map(|t| t.avatar.clone()));
+        if !self.settings.data_saver {
+            if let Some(msgs) = self.active_thread.as_ref().and_then(|a| self.messages_by_thread.get(&a.key())) {
+                urls.extend(
+                    msgs.iter()
+                        .filter_map(|m| m.attachment.as_ref().and_then(|a| a.display_image_url()))
+                        .map(str::to_string),
+                );
+            }
+        }
+        urls.extend(self.sticker_results.iter().take(12).map(|s| s.url.clone()));
+        if let Some(ActiveModal::Lightbox { url, .. }) = &self.active_modal {
+            urls.push(url.clone());
+        }
+        let tasks: Vec<Task<Message>> = urls.iter().filter_map(|u| self.queue_image_fetch(u)).collect();
+        Task::batch(tasks)
+    }
+
+    /// Shows the window again after the tray, catching up on what happened while it was hidden.
+    fn show_window_from_tray(&mut self) -> Task<Message> {
+        let was_hidden = std::mem::take(&mut self.hidden_to_tray);
+        self.housekeeping();
+        let mut tasks = Vec::new();
+        if let Some(id) = self.window_id {
+            tasks.push(window::change_mode(id, window::Mode::Windowed));
+            tasks.push(window::gain_focus(id));
+        }
+        if was_hidden {
+            tasks.push(self.reload_images_on_screen());
+        }
+        Task::batch(tasks)
     }
 
     fn fetch_friends_task(&self) -> Task<Message> {
@@ -915,7 +1110,9 @@ impl ZaloApp {
     }
 
     fn queue_image_fetch(&mut self, url: &str) -> Option<Task<Message>> {
-        if url.is_empty()
+        // Nothing is drawn while hidden to the tray; `reload_images_on_screen` fetches on return.
+        if self.hidden_to_tray
+            || url.is_empty()
             || !(url.starts_with("http://") || url.starts_with("https://"))
             || self.image_cache.contains_key(url)
             || !self.image_inflight.insert(url.to_string())
@@ -969,13 +1166,16 @@ impl ZaloApp {
                         let was_logged_in = self.status.is_logged_in();
                         self.status = st;
                         if self.status.is_logged_in() && !was_logged_in {
-                            return Task::batch(vec![
+                            let mut tasks = vec![
                                 self.fetch_threads_task(),
                                 self.fetch_friends_task(),
                                 self.fetch_friend_requests_task(),
                                 self.fetch_labels_task(),
                                 self.fetch_core_prefs_task(),
-                            ]);
+                            ];
+                            // A chat opened while the saved session reconnected wasn't marked read yet.
+                            tasks.extend(self.mark_open_chat_read());
+                            return Task::batch(tasks);
                         }
                     }
                 }
@@ -1003,16 +1203,30 @@ impl ZaloApp {
                         {
                             tasks.push(Task::done(Message::FetchPoll(pid)));
                         }
+                        // Someone else's message in the chat on screen is read as it arrives (Android does
+                        // the same); the read reloads the list itself, after the count is cleared.
+                        let in_open_chat = !msg.is_self
+                            && self.active_thread.as_ref().is_some_and(|a| a.key() == key);
                         let list = self.messages_by_thread.entry(key).or_default();
                         if let Some(existing) = list.iter_mut().find(|m| m.id == msg.id) {
                             *existing = msg;
                         } else {
                             list.push(msg);
                         }
-                        tasks.push(self.fetch_threads_task());
+                        match in_open_chat.then(|| self.mark_open_chat_read()).flatten() {
+                            Some(read) => tasks.push(read),
+                            None => tasks.push(self.fetch_threads_task()),
+                        }
                         return Task::batch(tasks);
                     }
                 }
+                self.fetch_threads_task()
+            }
+            // A chat was read, here or on another device: drop its badge now and reload the list.
+            "read" => {
+                let kind = val.get("threadKind").and_then(Value::as_str).unwrap_or("");
+                let id = val.get("threadId").and_then(Value::as_str).unwrap_or("");
+                self.clear_unread_locally(kind, id);
                 self.fetch_threads_task()
             }
             "threads" | "thread" | "reaction" | "recall" | "seen" | "delivered" => {
@@ -1069,26 +1283,10 @@ impl ZaloApp {
             Message::Noop => Task::none(),
             Message::Tick => {
                 self.frame_count = self.frame_count.wrapping_add(1);
-                if !self.settings.reduced_motion {
+                if !self.settings.reduced_motion && self.animating() {
                     self.anim_phase = (self.anim_phase + 0.035) % 1.0;
                 }
-                let now = now_ms();
-                if let Some((_, exp)) = &self.toast {
-                    if now >= *exp {
-                        self.toast = None;
-                    }
-                }
-                // Auto-lock timeout check
-                if self.settings.app_lock_enabled
-                    && !self.settings.app_lock_pin_hash.is_empty()
-                    && !self.app_locked
-                {
-                    let idle_secs = ((now - self.last_activity_ms).max(0) / 1000) as u64;
-                    if idle_secs >= self.settings.app_lock_timeout_secs {
-                        self.app_locked = true;
-                        self.pin_input.clear();
-                    }
-                }
+                self.housekeeping();
                 Task::none()
             }
             Message::WindowIdResolved(id) => {
@@ -1098,17 +1296,36 @@ impl ZaloApp {
             Message::WindowCloseRequested(id) => {
                 self.window_id = Some(id);
                 if self.settings.eco_tray_mode && self._tray.is_some() {
-                    window::change_mode(id, window::Mode::Hidden)
+                    self.hidden_to_tray = true;
+                    Task::batch(vec![
+                        window::change_mode(id, window::Mode::Hidden),
+                        self.release_memory_for_tray(),
+                    ])
                 } else {
-                    self.backend.call_media.stop_call_media();
-                    let _ = self.backend.core.stop();
-                    window::close(id)
+                    self.quit_app()
                 }
             }
             Message::AppEvent(ev) => match ev {
                 Event::Window(window::Event::Resized(size)) => {
                     self.window_width = size.width;
                     self.window_height = size.height;
+                    Task::none()
+                }
+                Event::Window(window::Event::Focused) => {
+                    self.window_focused = true;
+                    self.backend.presence.set_window_focused(true);
+                    // Focus means the window is on screen, however it got there.
+                    let was_hidden = std::mem::take(&mut self.hidden_to_tray);
+                    self.housekeeping();
+                    let mut tasks = vec![self.read_open_chat_if_unread()];
+                    if was_hidden {
+                        tasks.push(self.reload_images_on_screen());
+                    }
+                    Task::batch(tasks)
+                }
+                Event::Window(window::Event::Unfocused) => {
+                    self.window_focused = false;
+                    self.backend.presence.set_window_focused(false);
                     Task::none()
                 }
                 Event::Window(window::Event::FileDropped(path)) => {
@@ -1137,10 +1354,22 @@ impl ZaloApp {
                         }
                     }
                     if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
+                        // Topmost layer first: dialogs, then menus/sheets/overlays, then screens.
                         if self.active_modal.is_some() {
                             self.active_modal = None;
+                        } else if self.list_menu_open {
+                            self.list_menu_open = false;
+                        } else if self.thread_menu_open.is_some() {
+                            self.thread_menu_open = None;
+                        } else if self.expanded_msg_id.is_some() {
+                            self.expanded_msg_id = None;
                         } else if self.settings_open {
-                            self.settings_open = false;
+                            // A subpage goes back to the category list first.
+                            if self.settings_page != SettingsPage::Top {
+                                self.settings_page = SettingsPage::Top;
+                            } else {
+                                self.settings_open = false;
+                            }
                         } else if self.in_chat_search_open {
                             self.in_chat_search_open = false;
                         } else if self.search_open {
@@ -1184,14 +1413,7 @@ impl ZaloApp {
                             peer_camera_on: video,
                         });
                     }
-                    if let Some(id) = self.window_id {
-                        Task::batch(vec![
-                            window::change_mode(id, window::Mode::Windowed),
-                            window::gain_focus(id),
-                        ])
-                    } else {
-                        Task::none()
-                    }
+                    self.show_window_from_tray()
                 }
                 BackendEvent::CallVideoFrame {
                     width,
@@ -1202,16 +1424,7 @@ impl ZaloApp {
                     Task::none()
                 }
                 BackendEvent::TrayAction(cmd) => match cmd {
-                    TrayCommand::ShowWindow => {
-                        if let Some(id) = self.window_id {
-                            Task::batch(vec![
-                                window::change_mode(id, window::Mode::Windowed),
-                                window::gain_focus(id),
-                            ])
-                        } else {
-                            Task::none()
-                        }
-                    }
+                    TrayCommand::ShowWindow => self.show_window_from_tray(),
                     TrayCommand::TogglePause => {
                         if self.status.is_paused() {
                             Task::done(Message::ResumeListener)
@@ -1219,15 +1432,7 @@ impl ZaloApp {
                             Task::done(Message::PauseListener)
                         }
                     }
-                    TrayCommand::Quit => {
-                        self.backend.call_media.stop_call_media();
-                        let _ = self.backend.core.stop();
-                        if let Some(id) = self.window_id {
-                            window::close(id)
-                        } else {
-                            iced::exit()
-                        }
-                    }
+                    TrayCommand::Quit => self.quit_app(),
                 },
                 BackendEvent::Toast(msg) => {
                     self.show_toast(msg);
@@ -1348,6 +1553,7 @@ impl ZaloApp {
                     self.pin_input.clear();
                     self.pin_error = None;
                     self.last_activity_ms = now_ms();
+                    return self.read_open_chat_if_unread();
                 } else {
                     self.pin_error = Some("Incorrect PIN. Try again.".to_string());
                     self.pin_input.clear();
@@ -1426,10 +1632,20 @@ impl ZaloApp {
             }
             Message::ToggleGlobalSearch => {
                 self.search_open = !self.search_open;
+                self.list_menu_open = false;
                 if !self.search_open {
                     self.search_query.clear();
                     self.search_hits.clear();
+                    Task::none()
+                } else {
+                    // Like Android's SearchTopBar, the field takes focus as soon as it opens.
+                    iced::widget::text_input::focus(iced::widget::text_input::Id::new(
+                        thread_list::GLOBAL_SEARCH_INPUT_ID,
+                    ))
                 }
+            }
+            Message::ToggleListMenu => {
+                self.list_menu_open = !self.list_menu_open;
                 Task::none()
             }
             Message::GlobalSearchChanged(q) => {
@@ -1504,23 +1720,18 @@ impl ZaloApp {
                         b_pres
                             .set_presence(&s_pres, Some(tref_pres.kind.clone()), Some(tref_pres.id.clone()))
                             .await;
-                        let _ = b_pres
-                            .request_empty(
-                                &s_pres,
-                                "POST",
-                                &format!("/api/threads/{}/{}/read", tref_pres.kind, tref_pres.id),
-                                None,
-                            )
-                            .await;
                     },
                     |_| Message::Noop,
                 );
 
-                Task::batch(vec![
+                let mut tasks = vec![
                     pres_task,
                     self.fetch_messages_task(tref.clone(), None),
                     self.fetch_thread_info_task(tref),
-                ])
+                ];
+                // Opening a chat reads it: the badge goes at once and the core sends "seen".
+                tasks.extend(self.mark_open_chat_read());
+                Task::batch(tasks)
             }
             Message::CloseActiveThread => {
                 self.active_thread = None;
@@ -1535,12 +1746,16 @@ impl ZaloApp {
                 )
             }
             Message::MarkAllRead => {
+                self.list_menu_open = false;
                 let unread: Vec<ThreadRef> = self
                     .threads
                     .iter()
                     .filter(|t| t.unread > 0)
                     .map(|t| t.thread_ref())
                     .collect();
+                for t in &mut self.threads {
+                    t.unread = 0;
+                }
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 Task::perform(
@@ -1564,6 +1779,7 @@ impl ZaloApp {
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 self.thread_menu_open = None;
+                self.clear_unread_locally(&tref.kind, &tref.id);
                 Task::perform(
                     async move {
                         b.request_empty(
@@ -2148,6 +2364,8 @@ impl ZaloApp {
                 })
             }
             Message::CopyText(txt) => {
+                // Copy from the focused-message overlay closes it, as on Android.
+                self.expanded_msg_id = None;
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     let _ = cb.set_text(txt);
                     self.show_toast("Copied to clipboard.");
@@ -2235,6 +2453,7 @@ impl ZaloApp {
                 Task::none()
             }
             Message::OpenSavedMessages => {
+                self.list_menu_open = false;
                 self.active_modal = Some(ActiveModal::SavedMessages);
                 Task::none()
             }
@@ -2820,6 +3039,7 @@ impl ZaloApp {
                 Task::none()
             }
             Message::OpenContacts(tab) => {
+                self.list_menu_open = false;
                 self.active_modal = Some(ActiveModal::Contacts { tab });
                 Task::batch(vec![
                     self.fetch_friends_task(),
@@ -3384,12 +3604,15 @@ impl ZaloApp {
 
             // ---- Settings ----
             Message::OpenSettings(open) => {
+                self.list_menu_open = false;
                 self.settings_open = open;
                 if open {
+                    // Like Android, Settings opens on its category list.
+                    self.settings_page = SettingsPage::Top;
                     self.relay_status = self.backend.relay.get_status().ok();
                     return self.fetch_core_prefs_task();
                 }
-                Task::none()
+                self.read_open_chat_if_unread()
             }
             Message::SelectSettingsPage(page) => {
                 self.settings_page = page;
@@ -3442,6 +3665,13 @@ impl ZaloApp {
             Message::SetReducedMotion(v) => {
                 self.settings.reduced_motion = v;
                 self.save_settings();
+                Task::none()
+            }
+            Message::SetSoftwareRendering(v) => {
+                self.settings.software_rendering = v;
+                self.save_settings();
+                // The renderer is picked before the window opens (see `main.rs`).
+                self.show_toast("Restart Zalỏ to apply. Quit it from the tray, then open it again.");
                 Task::none()
             }
             Message::SetUltraExpressive(v) => {
@@ -3955,13 +4185,22 @@ impl ZaloApp {
                     Some(t) => view_chat_pane(self, t, chat_palette, false),
                     None => view_no_chat_selected(base_palette),
                 };
-                let mut main_row = row![left, vertical_rule(1), center]
+                // `VerticalDivider`: 1px `outlineVariant` between the panes.
+                let divider = move || {
+                    vertical_rule(1).style(move |_| iced::widget::rule::Style {
+                        color: base_palette.outline_variant,
+                        width: 1,
+                        radius: 0.0.into(),
+                        fill_mode: iced::widget::rule::FillMode::Full,
+                    })
+                };
+                let mut main_row = row![left, divider(), center]
                     .width(Length::Fill)
                     .height(Length::Fill);
                 if self.chat_info_open {
                     if let Some(t) = active_thread_summary {
                         main_row = main_row
-                            .push(vertical_rule(1))
+                            .push(divider())
                             .push(view_chat_info(self, t, chat_palette));
                     }
                 }
@@ -3981,18 +4220,28 @@ impl ZaloApp {
         }
 
         if let Some((toast_msg, _)) = &self.toast {
+            // M3 snackbar (`SnackbarHost` in App.kt), floating above the composer.
             let p = base_palette;
             layers.push(
                 container(
-                    container(text(toast_msg).size(13).color(p.on_primary_container))
-                        .padding([10, 18])
-                        .style(move |_| card_style(p.primary_container, 999.0)),
+                    container(
+                        typography::body_medium(toast_msg.as_str())
+                            .color(theme::inverse_on_surface(&p)),
+                    )
+                    .padding([14, 16])
+                    .max_width(560)
+                    .style(move |_| theme::snackbar_style(&p)),
                 )
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::End)
-                .padding(20)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 16.0,
+                    bottom: 84.0,
+                    left: 16.0,
+                })
                 .into(),
             );
         }
@@ -4023,6 +4272,24 @@ impl ZaloApp {
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+    }
+}
+
+/// Asks Windows to take back the RAM pages the app isn't touching (`SetProcessWorkingSetSize` with
+/// -1/-1, the same as `EmptyWorkingSet`). Nothing is freed from the app's point of view: pages it
+/// touches again come back in, from RAM's standby list or the page file. Used while hidden to the tray.
+fn trim_working_set() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn SetProcessWorkingSetSize(process: isize, minimum: usize, maximum: usize) -> i32;
+        }
+        // SAFETY: Win32 calls on this process's own pseudo-handle; (SIZE_T)-1 for both means "trim".
+        unsafe {
+            SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
     }
 }
 

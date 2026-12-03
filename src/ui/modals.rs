@@ -10,9 +10,10 @@
 //! - App Lock PIN screen
 
 use iced::widget::{
-    button, column, container, horizontal_rule, horizontal_space, image, row, scrollable, text,
+    button, column, container, horizontal_rule, horizontal_space, image, row, scrollable,
     text_input, toggler,
 };
+use crate::ui::typography::text;
 use iced::{Alignment, Element, Length};
 
 use crate::models::ThreadRef;
@@ -21,9 +22,10 @@ use crate::ui::icons::{
 };
 use crate::ui::theme::{
     card_style, danger_pill_button_style, elevated_card_style, icon_button_style,
-    list_row_button_style, m3_scrollable_style, m3_toggler_style, outlined_button_style,
-    pill_button_style, pill_input_style, tonal_button_style, M3Palette,
+    list_row_button_style, m3_scrollable_style, m3_toggler_style, menu_item_button_style,
+    outlined_button_style, pill_button_style, pill_input_style, tonal_button_style, M3Palette,
 };
+use crate::ui::typography as ty;
 use crate::ui::widgets::{
     avatar_widget, connected_button_group, m3_modal_backdrop, wavy_progress_bar,
 };
@@ -107,18 +109,27 @@ pub fn view_active_modal<'a>(
     Some(m3_modal_backdrop(card, Message::CloseModal, p))
 }
 
+/// Dialog title (`headlineSmall`, as in M3 `AlertDialog`) with a close button for mouse users.
 fn modal_header<'a>(title: &'a str, p: M3Palette) -> Element<'a, Message> {
     row![
-        text(title).size(18).color(p.on_surface),
-        horizontal_space(),
-        button(svg_icon(ICON_CLOSE, 18.0, p.on_surface_variant))
-            .padding(6)
+        container(ty::headline_small(title).font(ty::ROBOTO).color(p.on_surface)).width(Length::Fill),
+        button(svg_icon(ICON_CLOSE, 24.0, p.on_surface_variant))
+            .padding(8)
             .on_press(Message::CloseModal)
             .style(icon_button_style(p, None)),
     ]
     .align_y(Alignment::Center)
     .width(Length::Fill)
     .into()
+}
+
+/// M3 `TextButton`: `labelLarge` text in `primary` (or `error`), pill hover.
+fn text_button<'a>(label: &'a str, color: iced::Color, msg: Message, p: M3Palette) -> Element<'a, Message> {
+    button(ty::label_large(label).color(color))
+        .padding([10, 12])
+        .on_press(msg)
+        .style(menu_item_button_style(p, 999.0))
+        .into()
 }
 
 fn view_contacts_modal<'a>(
@@ -440,7 +451,7 @@ fn view_contacts_modal<'a>(
             .spacing(14)
             .width(Length::Fixed(620.0)),
     )
-    .padding(22)
+    .padding(24)
     .style(move |_| elevated_card_style(&p, 28.0))
     .into()
 }
@@ -504,7 +515,7 @@ fn view_forward_modal<'a>(
         .spacing(12)
         .width(Length::Fixed(420.0)),
     )
-    .padding(22)
+    .padding(24)
     .style(move |_| elevated_card_style(&p, 28.0))
     .into()
 }
@@ -574,7 +585,7 @@ fn view_create_poll_modal<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Mes
         .spacing(10)
         .width(Length::Fixed(440.0)),
     )
-    .padding(22)
+    .padding(24)
     .style(move |_| elevated_card_style(&p, 28.0))
     .into()
 }
@@ -655,7 +666,7 @@ fn view_history_sync_modal<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Me
         .spacing(12)
         .width(Length::Fixed(500.0)),
     )
-    .padding(22)
+    .padding(24)
     .style(move |_| elevated_card_style(&p, 28.0))
     .into()
 }
@@ -708,7 +719,7 @@ fn view_saved_messages_modal<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, 
         .spacing(12)
         .width(Length::Fixed(520.0)),
     )
-    .padding(22)
+    .padding(24)
     .style(move |_| elevated_card_style(&p, 28.0))
     .into()
 }
@@ -720,7 +731,7 @@ fn view_lightbox_modal<'a>(
     p: M3Palette,
 ) -> Element<'a, Message> {
     let media_el: Element<'_, Message> = if let Some(bytes) = app.image_cache.get(url) {
-        image::Image::new(image::Handle::from_bytes(bytes.clone()))
+        image::Image::new(crate::ui::widgets::cached_image(bytes))
             .width(Length::Fixed(720.0))
             .height(Length::Fixed(480.0))
             .content_fit(iced::ContentFit::Contain)
@@ -759,7 +770,7 @@ fn view_lightbox_modal<'a>(
         .max_width(780),
     )
     .padding(20)
-    .style(move |_| elevated_card_style(&p, 26.0))
+    .style(move |_| elevated_card_style(&p, 28.0))
     .into()
 }
 
@@ -771,23 +782,30 @@ fn view_mute_modal<'a>(tref: &'a ThreadRef, p: M3Palette) -> Element<'a, Message
         ("Until I turn it back on", "forever"),
         ("Unmute", "off"),
     ];
-    let mut col = column![modal_header("Mute notifications", p)].spacing(8);
+    let mut col = column![modal_header("Mute notifications", p)].spacing(4);
     for (label, code) in options {
         col = col.push(
-            button(text(label).size(14))
+            button(ty::body_large(label).color(p.on_surface))
                 .width(Length::Fill)
-                .padding([10, 14])
+                .padding([12, 12])
                 .on_press(Message::MuteThread {
                     tref: tref.clone(),
                     duration: code.to_string(),
                 })
-                .style(list_row_button_style(p, false, 14.0)),
+                .style(menu_item_button_style(p, 16.0)),
         );
     }
+    col = col.push(
+        row![
+            horizontal_space(),
+            text_button("Cancel", p.primary, Message::CloseModal, p),
+        ]
+        .width(Length::Fill),
+    );
 
     container(col.width(Length::Fixed(340.0)))
-        .padding(22)
-        .style(move |_| elevated_card_style(&p, 26.0))
+        .padding(24)
+        .style(move |_| elevated_card_style(&p, 28.0))
         .into()
 }
 
@@ -795,27 +813,20 @@ fn view_delete_modal<'a>(tref: &'a ThreadRef, p: M3Palette) -> Element<'a, Messa
     container(
         column![
             modal_header("Delete conversation?", p),
-            text("The chat history is deleted for you. Others in the chat still see it.")
-                .size(13)
+            ty::body_medium("The chat history is deleted for you. Others in the chat still see it.")
                 .color(p.on_surface_variant),
             row![
                 horizontal_space(),
-                button(text("Cancel").size(13))
-                    .padding([8, 16])
-                    .on_press(Message::CloseModal)
-                    .style(outlined_button_style(p)),
-                button(text("Delete").size(13))
-                    .padding([8, 18])
-                    .on_press(Message::ConfirmDeleteThread(tref.clone()))
-                    .style(danger_pill_button_style(p)),
+                text_button("Cancel", p.primary, Message::CloseModal, p),
+                text_button("Delete", p.error, Message::ConfirmDeleteThread(tref.clone()), p),
             ]
             .spacing(8),
         ]
-        .spacing(14)
+        .spacing(16)
         .width(Length::Fixed(380.0)),
     )
-    .padding(22)
-    .style(move |_| elevated_card_style(&p, 26.0))
+    .padding(24)
+    .style(move |_| elevated_card_style(&p, 28.0))
     .into()
 }
 
@@ -850,8 +861,8 @@ fn view_schedule_modal<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Messag
         .spacing(12)
         .width(Length::Fixed(380.0)),
     )
-    .padding(22)
-    .style(move |_| elevated_card_style(&p, 26.0))
+    .padding(24)
+    .style(move |_| elevated_card_style(&p, 28.0))
     .into()
 }
 
@@ -896,7 +907,7 @@ fn view_reminder_modal<'a>(
         .spacing(12)
         .width(Length::Fixed(380.0)),
     )
-    .padding(22)
-    .style(move |_| elevated_card_style(&p, 26.0))
+    .padding(24)
+    .style(move |_| elevated_card_style(&p, 28.0))
     .into()
 }

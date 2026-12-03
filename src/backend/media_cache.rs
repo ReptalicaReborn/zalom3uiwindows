@@ -10,8 +10,10 @@ use sha2::{Digest, Sha256};
 
 use crate::backend::settings_store::atomic_write_bytes;
 
-const MAX_RAM_ENTRIES: usize = 256;
-const MAX_RAM_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+// Small on purpose: the UI keeps its own copy of every picture it shows, so this layer mostly
+// duplicated it (it used to allow 64 MiB). It only saves a disk read for pictures asked for again.
+const MAX_RAM_ENTRIES: usize = 64;
+const MAX_RAM_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
 const MAX_SINGLE_OBJECT_BYTES: usize = 25 * 1024 * 1024; // 25 MiB
 
 struct MemoryCache {
@@ -183,6 +185,13 @@ impl MediaCache {
             mem.insert(key, vec.clone());
         }
         Ok(vec)
+    }
+
+    /// Drops the in-memory copies only; the disk cache stays (used while hidden to the tray).
+    pub fn clear_memory(&self) {
+        if let Ok(mut mem) = self.memory.lock() {
+            mem.clear();
+        }
     }
 
     /// Clears both the in-memory and on-disk media cache.

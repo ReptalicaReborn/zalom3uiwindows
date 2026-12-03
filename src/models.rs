@@ -689,6 +689,10 @@ pub struct DesktopSettings {
     pub hide_official_accounts: bool,
     #[serde(default)]
     pub reduced_motion: bool,
+    /// "Low memory mode": draw with the CPU (tiny-skia) instead of the GPU. Read once at startup,
+    /// before the window exists, so a change applies after a restart.
+    #[serde(default)]
+    pub software_rendering: bool,
     #[serde(default = "default_true")]
     pub eco_tray_mode: bool,
     #[serde(default)]
@@ -792,6 +796,7 @@ impl Default for DesktopSettings {
             hidden_chats: HashSet::new(),
             hide_official_accounts: false,
             reduced_motion: false,
+            software_rendering: false,
             eco_tray_mode: true,
             autostart: false,
             notifications_enabled: true,

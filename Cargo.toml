@@ -28,7 +28,6 @@ iced = { version = "0.13.1", features = [
     "advanced",
     "qr_code",
     "auto-detect-theme",
-    "fira-sans",
 ] }
 
 # Async runtime, HTTP/WS (Remote Server + Built-in Android Relay Server)
@@ -75,6 +74,12 @@ winreg = "0.52"
 
 [target.'cfg(windows)'.build-dependencies]
 tauri-winres = "0.3"
+
+# iced_graphics 0.13.0 with a two-line fix: it ignored `Wrapping::None`, so text meant to stay on
+# one line (chat names, previews) wrapped. See the "zalom3ui-windows patch" comments in
+# vendor/iced_graphics/src/text/paragraph.rs. Remove this (and vendor/) once iced is upgraded.
+[patch.crates-io]
+iced_graphics = { path = "vendor/iced_graphics" }
 
 [profile.release]
 opt-level = 3

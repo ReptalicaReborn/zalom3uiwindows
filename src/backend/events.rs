@@ -326,7 +326,8 @@ async fn handle_event_json(
                 }
             }
         }
-        "threads" => {
+        // A read changes the counts too, and the core sends only `read` for it, not `threads`.
+        "threads" | "read" => {
             refresh_unread_count(core_mgr, presence).await;
         }
         "call" => {

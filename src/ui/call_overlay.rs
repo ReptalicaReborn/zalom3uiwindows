@@ -3,7 +3,8 @@
 //! connected call view with live timer, live OpenH264 RGBA remote video frame,
 //! Mute, Toggle Camera, Audio input/output pickers, Call Recording indicator, and Hang up.
 
-use iced::widget::{button, column, container, image, pick_list, row, text};
+use crate::ui::typography::text;
+use iced::widget::{button, column, container, image, pick_list, row};
 use iced::{Alignment, Color, Element, Length, Padding};
 
 use crate::ui::icons::{
@@ -58,7 +59,7 @@ pub fn view_call_overlay<'a>(app: &'a ZaloApp, palette: M3Palette) -> Option<Ele
     // Video frame or large Avatar hero
     if call.video && call.state == "connected" {
         if let Some((w, h, rgba)) = &app.call_video_frame {
-            let handle = image::Handle::from_rgba(*w, *h, rgba.clone());
+            let handle = crate::ui::widgets::video_frame_image(*w, *h, rgba);
             content = content.push(
                 container(
                     image::Image::new(handle)

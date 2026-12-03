@@ -15,9 +15,10 @@
 //! 8. Developer (Perf overlay toggle, Call log, Replay log + Replay mode, Socket log, Startup log)
 
 use iced::widget::{
-    button, column, container, horizontal_rule, horizontal_space, mouse_area, pick_list, row,
-    scrollable, slider, text, text_input, toggler, vertical_rule,
+    button, column, container, horizontal_space, mouse_area, pick_list, row, scrollable, slider,
+    text_input, toggler,
 };
+use crate::ui::typography::text;
 use iced::{Alignment, Element, Length, Padding};
 
 use crate::models::{ChatAccent, ThemeMode};
@@ -28,96 +29,77 @@ use crate::ui::icons::{
 };
 use crate::ui::theme::{
     accent_swatch_color, bordered_card_style, card_style, danger_pill_button_style, hex,
-    icon_button_style, list_row_button_style, m3_pick_list_style, m3_scrollable_style,
-    m3_slider_style, m3_toggler_style, outlined_button_style, pill_button_style, pill_input_style,
-    tonal_button_style, M3Palette,
+    icon_button_style, m3_pick_list_style, m3_scrollable_style,
+    m3_slider_style, m3_toggler_style, menu_item_button_style, outlined_button_style,
+    pill_button_style, pill_input_style, tonal_button_style, M3Palette,
 };
+use crate::ui::typography as ty;
 use crate::ui::widgets::{
-    connected_button_group, expressive_settings_group, four_x_badge, pill_chip, section_header,
+    avatar_widget, connected_button_group, expressive_settings_group, four_x_badge, pill_chip,
 };
 use crate::ui::{Message, SettingsPage, ZaloApp};
 use crate::utils::format_clock;
 
+fn page_title(page: SettingsPage) -> &'static str {
+    match page {
+        SettingsPage::Top => "Settings",
+        SettingsPage::Appearance => "Appearance",
+        SettingsPage::Privacy => "Privacy & security",
+        SettingsPage::Notifications => "Notifications & calls",
+        SettingsPage::Chats => "Chats",
+        SettingsPage::Extras => "Extras",
+        SettingsPage::Connection => "Connection",
+        SettingsPage::Account => "Account",
+        SettingsPage::Developer => "Developer",
+    }
+}
+
+/// Settings, laid out like Android's `SettingsScreen`: a `MediumFlexibleTopAppBar` (back + headline title),
+/// then either the category list (profile card + grouped category rows) or one category's page, in a single
+/// centered column.
 pub fn view_settings<'a>(app: &'a ZaloApp, palette: M3Palette) -> Element<'a, Message> {
     let p = palette;
+    let page = app.settings_page;
 
-    // Top bar
-    let top_bar = row![
-        button(
-            row![
-                svg_icon(ICON_BACK, 19.0, p.on_surface),
-                text("Back to chats").size(14).color(p.on_surface),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding([8, 14])
-        .on_press(Message::OpenSettings(false))
-        .style(icon_button_style(p, Some(p.surface_container_low))),
-        text("Settings").size(20).color(p.on_surface),
+    let back = if page == SettingsPage::Top {
+        Message::OpenSettings(false)
+    } else {
+        Message::SelectSettingsPage(SettingsPage::Top)
+    };
+    let mut action_row = row![
+        button(svg_icon(ICON_BACK, 24.0, p.on_surface))
+            .padding(8)
+            .on_press(back)
+            .style(icon_button_style(p, None)),
         horizontal_space(),
-        if p.ultra_expressive {
-            four_x_badge(42.0, true)
-        } else {
-            text("").into()
-        }
     ]
-    .spacing(12)
     .align_y(Alignment::Center)
-    .padding(Padding::from([12, 20]));
-
-    // Sidebar navigation for the 8 subpages
-    let nav_items: [(SettingsPage, &'static str, &'static str); 8] = [
-        (SettingsPage::Appearance, "Appearance", ICON_PALETTE),
-        (SettingsPage::Privacy, "Privacy & Security", ICON_LOCK),
-        (SettingsPage::Notifications, "Notifications & Calls", ICON_UNMUTE),
-        (SettingsPage::Chats, "Chats", ICON_CHAT),
-        (SettingsPage::Extras, "Extras", ICON_EXTRAS),
-        (SettingsPage::Connection, "Connection & Relay", ICON_CLOUD),
-        (SettingsPage::Account, "Account", ICON_PEOPLE),
-        (SettingsPage::Developer, "Developer", ICON_CODE),
+    .height(Length::Fixed(64.0))
+    .padding([0, 4]);
+    if p.ultra_expressive {
+        action_row = action_row.push(container(four_x_badge(42.0, true)).padding([0, 12]));
+    }
+    // The headline sits in the same centered 720px column as the page, so on a wide window it lines up
+    // with the cards below it instead of hugging the window edge.
+    let top_bar = column![
+        action_row,
+        container(
+            container(ty::headline_medium(page_title(page)).color(p.on_surface))
+                .max_width(720)
+                .width(Length::Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 16.0,
+                    bottom: 12.0,
+                    left: 16.0,
+                }),
+        )
+        .width(Length::Fill)
+        .align_x(Alignment::Center),
     ];
 
-    let mut nav_col = column![].spacing(4).padding(12);
-    for (page, label, icon) in nav_items {
-        let active = app.settings_page == page;
-        nav_col = nav_col.push(
-            button(
-                row![
-                    svg_icon(
-                        icon,
-                        18.0,
-                        if active {
-                            p.on_secondary_container
-                        } else {
-                            p.on_surface_variant
-                        }
-                    ),
-                    text(label).size(13),
-                    horizontal_space(),
-                    svg_icon(ICON_CHEVRON_RIGHT, 15.0, p.on_surface_variant),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .padding([10, 14])
-            .on_press(Message::SelectSettingsPage(page))
-            .style(list_row_button_style(p, active, 18.0)),
-        );
-    }
-
-    let sidebar = container(
-        scrollable(nav_col)
-            .height(Length::Fill)
-            .style(m3_scrollable_style(p)),
-    )
-    .width(Length::Fixed(248.0))
-    .height(Length::Fill)
-    .style(move |_| card_style(p.surface, 0.0));
-
-    let page_body: Element<'_, Message> = match app.settings_page {
+    let page_body: Element<'_, Message> = match page {
+        SettingsPage::Top => view_top_page(app, p),
         SettingsPage::Appearance => view_appearance_page(app, p),
         SettingsPage::Privacy => view_privacy_page(app, p),
         SettingsPage::Notifications => view_notifications_page(app, p),
@@ -128,62 +110,226 @@ pub fn view_settings<'a>(app: &'a ZaloApp, palette: M3Palette) -> Element<'a, Me
         SettingsPage::Developer => view_developer_page(app, p),
     };
 
-    let content_pane = container(
-        scrollable(
+    let content = scrollable(
+        container(
             container(page_body)
                 .max_width(720)
                 .width(Length::Fill)
-                .padding(Padding::from([16, 24])),
+                .padding(Padding {
+                    top: 8.0,
+                    right: 16.0,
+                    bottom: 32.0,
+                    left: 16.0,
+                }),
         )
-        .height(Length::Fill)
         .width(Length::Fill)
-        .style(m3_scrollable_style(p)),
+        .align_x(Alignment::Center),
     )
-    .width(Length::Fill)
     .height(Length::Fill)
-    .style(move |_| card_style(p.background, 0.0));
+    .width(Length::Fill)
+    .style(m3_scrollable_style(p));
 
-    container(
-        column![
-            top_bar,
-            horizontal_rule(1),
-            row![sidebar, vertical_rule(1), content_pane]
-                .width(Length::Fill)
-                .height(Length::Fill),
-        ]
+    container(column![top_bar, content].width(Length::Fill).height(Length::Fill))
         .width(Length::Fill)
-        .height(Length::Fill),
+        .height(Length::Fill)
+        .style(move |_| card_style(p.background, 0.0))
+        .into()
+}
+
+/// `SettingsPage.TOP`: profile card, the categories, and Developer on its own.
+fn view_top_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Message> {
+    let ap = &app.settings.appearance;
+    let mut col = column![].spacing(16).width(Length::Fill);
+
+    if app.status.is_logged_in() {
+        let name = app.status.own_name.as_deref().unwrap_or("Zalo account");
+        let avatar = app
+            .status
+            .own_avatar
+            .as_deref()
+            .and_then(|u| app.image_cache.get(u).map(Vec::as_slice));
+        let key = app.status.own_id.clone().unwrap_or_else(|| "me".to_string());
+        col = col.push(
+            container(
+                row![
+                    avatar_widget(name, avatar, &key, false, 64.0, app.settings.hide_avatars, &p),
+                    column![
+                        ty::title_large(name).color(p.on_surface),
+                        ty::body_medium("Logged in to Zalo").color(p.on_surface_variant),
+                    ]
+                    .spacing(2),
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(16)
+            .style(move |_| card_style(p.surface_container_low, 24.0)),
+        );
+    }
+
+    let appearance_summary = {
+        let mut parts = vec![ap.theme_mode.label().to_string()];
+        parts.push(if ap.dynamic_color {
+            "Windows accent".to_string()
+        } else {
+            ap.accent.label().to_string()
+        });
+        if ap.amoled_black {
+            parts.push("Pure black".to_string());
+        }
+        parts.join(" · ")
+    };
+    let categories = vec![
+        category_row(ICON_PALETTE, "Appearance", appearance_summary, SettingsPage::Appearance, p),
+        category_row(
+            ICON_LOCK,
+            "Privacy & security",
+            if app.settings.app_lock_enabled {
+                "App lock on"
+            } else {
+                "App lock off"
+            }
+            .to_string(),
+            SettingsPage::Privacy,
+            p,
+        ),
+        category_row(
+            ICON_UNMUTE,
+            "Notifications & calls",
+            if app.settings.notifications_enabled {
+                "Desktop notifications, audio devices"
+            } else {
+                "Desktop notifications off"
+            }
+            .to_string(),
+            SettingsPage::Notifications,
+            p,
+        ),
+        category_row(
+            ICON_CHAT,
+            "Chats",
+            if app.settings.hide_official_accounts {
+                "Official accounts hidden"
+            } else {
+                "Official accounts shown"
+            }
+            .to_string(),
+            SettingsPage::Chats,
+            p,
+        ),
+        category_row(
+            ICON_EXTRAS,
+            "Extras",
+            "Optional features, all off at first".to_string(),
+            SettingsPage::Extras,
+            p,
+        ),
+        category_row(
+            ICON_CLOUD,
+            "Connection",
+            "This PC, remote server, relay to Android".to_string(),
+            SettingsPage::Connection,
+            p,
+        ),
+        category_row(
+            ICON_PEOPLE,
+            "Account",
+            "Sync, restart, log out".to_string(),
+            SettingsPage::Account,
+            p,
+        ),
+    ];
+    col = col.push(expressive_settings_group(categories, p));
+    col = col.push(expressive_settings_group(
+        vec![category_row(
+            ICON_CODE,
+            "Developer",
+            "Logs and debugging".to_string(),
+            SettingsPage::Developer,
+            p,
+        )],
+        p,
+    ));
+    col.into()
+}
+
+/// `SettingsCategoryRow`: a `ListItem` with a leading icon, title, one-line summary and a chevron.
+fn category_row<'a>(
+    icon: &'static str,
+    title: &'a str,
+    summary: String,
+    page: SettingsPage,
+    p: M3Palette,
+) -> Element<'a, Message> {
+    button(
+        row![
+            svg_icon(icon, 24.0, p.on_surface_variant),
+            column![
+                ty::body_large(title).color(p.on_surface),
+                ty::one_line(ty::body_medium(summary).color(p.on_surface_variant)),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            svg_icon(ICON_CHEVRON_RIGHT, 24.0, p.on_surface_variant),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| card_style(p.background, 0.0))
+    .padding([12, 16])
+    .on_press(Message::SelectSettingsPage(page))
+    // 24px hover so it never pokes past the grouped card's rounded corners.
+    .style(menu_item_button_style(p, 24.0))
     .into()
 }
 
+/// `SectionHeader` on a settings page: `titleSmall` SemiBold, lined up with the grouped cards' edge.
+fn settings_header<'a>(title: &'a str, p: &M3Palette) -> Element<'a, Message> {
+    container(
+        ty::title_small(title)
+            .font(ty::SEMIBOLD)
+            .color(p.on_surface),
+    )
+    .padding(Padding {
+        top: 16.0,
+        right: 0.0,
+        bottom: 8.0,
+        left: 0.0,
+    })
+    .into()
+}
+
+/// M3 `ListItem` with a trailing `Switch`; clicking anywhere on the row toggles it.
 fn toggle_row<'a>(
     title: &'a str,
-    subtitle: &'a str,
+    subtitle: impl iced::widget::text::IntoFragment<'a>,
     checked: bool,
     on_toggle: impl Fn(bool) -> Message + 'a,
     p: M3Palette,
 ) -> Element<'a, Message> {
-    container(
+    let row_msg = on_toggle(!checked);
+    button(
         row![
             column![
-                text(title).size(14).color(p.on_surface),
-                text(subtitle).size(12).color(p.on_surface_variant),
+                ty::body_large(title).color(p.on_surface),
+                ty::body_medium(subtitle).color(p.on_surface_variant),
             ]
             .spacing(2)
             .width(Length::Fill),
             toggler(checked)
                 .on_toggle(on_toggle)
+                .size(28)
                 .style(m3_toggler_style(p)),
         ]
-        .spacing(12)
+        .spacing(16)
         .align_y(Alignment::Center)
         .width(Length::Fill),
     )
-    .padding([13, 16])
+    .width(Length::Fill)
+    .padding([12, 16])
+    .on_press(row_msg)
+    .style(menu_item_button_style(p, 24.0))
     .into()
 }
 
@@ -314,23 +460,13 @@ fn view_appearance_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Messa
 
     let mut items = vec![
         accent_card.into(),
-        container(
-            row![
-                column![
-                    text("Windows System Accent").size(14).color(p.on_surface),
-                    text(sys_accent_sub).size(12).color(p.on_surface_variant),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                toggler(ap.dynamic_color)
-                    .on_toggle(Message::SetDynamicColor)
-                    .style(m3_toggler_style(p)),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        )
-        .padding([13, 16])
-        .into(),
+        toggle_row(
+            "Windows System Accent",
+            sys_accent_sub,
+            ap.dynamic_color,
+            Message::SetDynamicColor,
+            p,
+        ),
         mode_card.into(),
         toggle_row(
             "Tinted chat background",
@@ -353,6 +489,14 @@ fn view_appearance_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Messa
             Message::SetReducedMotion,
             p,
         ),
+        toggle_row(
+            "Low memory mode",
+            "Draw without the graphics card: about 70 MB less memory, a bit more CPU while \
+             scrolling. Applies after a restart.",
+            app.settings.software_rendering,
+            Message::SetSoftwareRendering,
+            p,
+        ),
     ];
 
     if ap.ultra_expressive {
@@ -366,7 +510,6 @@ fn view_appearance_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Messa
     }
 
     column![
-        section_header("Appearance", &p),
         preview_card,
         expressive_settings_group(items, p),
     ]
@@ -468,9 +611,9 @@ fn view_privacy_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Message>
     ];
 
     column![
-        section_header("App Lock", &p),
+        settings_header("App Lock", &p),
         expressive_settings_group(lock_items, p),
-        section_header("Screen Privacy", &p),
+        settings_header("Screen Privacy", &p),
         expressive_settings_group(screen_privacy_items, p),
     ]
     .spacing(8)
@@ -563,9 +706,9 @@ fn view_notifications_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Me
     ];
 
     column![
-        section_header("Notifications", &p),
+        settings_header("Notifications", &p),
         expressive_settings_group(notif_items, p),
-        section_header("Calls & Audio Devices", &p),
+        settings_header("Calls & Audio Devices", &p),
         expressive_settings_group(call_items, p),
     ]
     .spacing(8)
@@ -585,7 +728,6 @@ fn view_chats_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Message> {
     )];
 
     column![
-        section_header("Chats", &p),
         expressive_settings_group(items, p),
     ]
     .spacing(8)
@@ -1031,29 +1173,29 @@ fn view_extras_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Message> 
     );
 
     column![
-        section_header("Privacy (Core)", &p),
+        settings_header("Privacy (Core)", &p),
         core_privacy,
-        section_header("Hide on screen", &p),
+        settings_header("Hide on screen", &p),
         hide_on_screen,
-        section_header("Messages", &p),
+        settings_header("Messages", &p),
         messages_group,
-        section_header("Labels", &p),
+        settings_header("Labels", &p),
         labels_group,
-        section_header("Quick replies", &p),
+        settings_header("Quick replies", &p),
         quick_replies_group,
-        section_header("Notes & Reminders", &p),
+        settings_header("Notes & Reminders", &p),
         notes_group,
-        section_header("Translation", &p),
+        settings_header("Translation", &p),
         translation_group,
-        section_header("Keyword Alerts", &p),
+        settings_header("Keyword Alerts", &p),
         alerts_group,
-        section_header("Quiet Hours & Message Requests", &p),
+        settings_header("Quiet Hours & Message Requests", &p),
         quiet_group,
-        section_header("Stickers & Scheduled Messages", &p),
+        settings_header("Stickers & Scheduled Messages", &p),
         stickers_and_sched,
-        section_header("Calls, Wallpaper & Data Saver", &p),
+        settings_header("Calls, Wallpaper & Data Saver", &p),
         media_and_calls,
-        section_header("Encrypted Backup & Restore", &p),
+        settings_header("Encrypted Backup & Restore", &p),
         backup_group,
     ]
     .spacing(8)
@@ -1159,6 +1301,7 @@ fn view_connection_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Messa
             .width(Length::Fill),
             toggler(relay_enabled)
                 .on_toggle(Message::ToggleRelay)
+                .size(28)
                 .style(m3_toggler_style(p)),
         ]
         .spacing(10)
@@ -1313,11 +1456,11 @@ fn view_connection_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Messa
     ];
 
     column![
-        section_header("Server Connection", &p),
+        settings_header("Server Connection", &p),
         expressive_settings_group(conn_items, p),
-        section_header("Android Relay Server", &p),
+        settings_header("Android Relay Server", &p),
         expressive_settings_group(vec![container(relay_body).padding([14, 16]).into()], p),
-        section_header("Desktop Integration", &p),
+        settings_header("Desktop Integration", &p),
         expressive_settings_group(desktop_items, p),
     ]
     .spacing(8)
@@ -1410,7 +1553,7 @@ fn view_account_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Message>
     ];
 
     column![
-        section_header("Account", &p),
+        settings_header("Account", &p),
         expressive_settings_group(items, p),
     ]
     .spacing(8)
@@ -1490,7 +1633,7 @@ fn view_developer_page<'a>(app: &'a ZaloApp, p: M3Palette) -> Element<'a, Messag
     ];
 
     let mut col = column![
-        section_header("Developer & Diagnostics", &p),
+        settings_header("Developer & Diagnostics", &p),
         expressive_settings_group(items, p),
     ]
     .spacing(10);
