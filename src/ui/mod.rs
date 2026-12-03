@@ -628,7 +628,7 @@ impl ZaloApp {
         let reminder_items: Vec<ReminderItem> =
             serde_json::from_value(backend.scheduler.reminders_list()).unwrap_or_default();
 
-        cx.set_reduce_motion(settings.reduced_motion);
+        apply_motion_preference(settings.reduced_motion, cx);
 
         let chat_list = ListState::new(0, ListAlignment::Bottom, px(1200.0));
         chat_list.set_follow_mode(gpui_kit::FollowMode::Tail);
@@ -813,7 +813,7 @@ impl ZaloApp {
         let reduced_before = self.settings.reduced_motion;
         let task = self.update(message);
         if self.settings.reduced_motion != reduced_before {
-            cx.set_reduce_motion(self.settings.reduced_motion);
+            apply_motion_preference(self.settings.reduced_motion, cx);
         }
         self.run_task(task, cx);
         cx.notify();
@@ -951,6 +951,18 @@ impl ZaloApp {
         c.link = p.primary.into();
         c.overlay = theme::SCRIM.into();
     }
+}
+
+/// Settings → Reduced motion on: always reduce. Off: follow the system, like Android's animation
+/// scale (Windows: Accessibility → Visual effects → Animation effects).
+fn apply_motion_preference(reduced: bool, cx: &mut App) {
+    use gpui_kit::base::{set_reduce_motion_preference, ReduceMotionPreference};
+    let preference = if reduced {
+        ReduceMotionPreference::Reduce
+    } else {
+        ReduceMotionPreference::System
+    };
+    set_reduce_motion_preference(preference, cx);
 }
 
 /// Opens (or re-opens, after the tray) the main window with `app` as its root view.
