@@ -2,7 +2,7 @@
 
 **Zalỏ for Windows** is a **100% pure-Rust, zero-WebView2** native Windows desktop client for a **personal Zalo account** with the same **Material 3 Expressive (M3E)** UI as [Zalỏ for Android](https://github.com/ReptalicaReborn/zalom3ui).
 
-It embeds the exact same Rust core (`zalo-proto`, `zalo-media`, `zalo-server`) from [`ReptalicaReborn/zalom3ui`](https://github.com/ReptalicaReborn/zalom3ui) directly **in-process** inside a single native [GPUI](https://gpui.rs) executable (Zed's GPU UI framework: Direct3D 11 + DirectWrite on Windows) — **no WebView2, no Electron, no Node.js, no JVM, and no local HTTP port**.
+It embeds the exact same Rust core (`zalo-proto`, `zalo-media`, `zalo-server`) from [`ReptalicaReborn/zalom3ui`](https://github.com/ReptalicaReborn/zalom3ui) inside a single native [GPUI](https://gpui.rs) executable (Direct3D 11 + DirectWrite on Windows) running in a **2-process Eco Tray architecture** (headless background tray daemon + on-demand GPUI window) — **no WebView2, no Electron, no Node.js, and no JVM**.
 
 > [!WARNING]
 > This is **unofficial**. It is not affiliated with or endorsed by Zalo/VNG, and using it is against Zalo's Terms of Service. Use a secondary account if you can, and expect it to break if Zalo changes its web protocol.
@@ -10,37 +10,37 @@ It embeds the exact same Rust core (`zalo-proto`, `zalo-media`, `zalo-server`) f
 ## Architecture & Ultra-Low Resource Usage
 
 ```
- ┌────────────────────── zalom3ui-windows.exe (Single Native Process) ─────────────────────┐
- │                                                                                         │
- │  Native GPUI M3E UI (Direct3D 11 + DirectWrite, spring-based M3 Expressive motion)      │
- │    └─ Zero WebView2 processes; closing to the tray releases the window and its GPU memory │
- │                                                                                         │
- │  In-Process Rust Backend                                                                │
- │    ├─ EmbeddedCore (zalo-server git dep) ──────────────► Zalo Web HTTPS / WS / zrtc     │
- │    ├─ Native Call Media (cpal WASAPI + pure-Rust mousiki Opus + OpenH264 Annex B)       │
- │    ├─ Native Windows Toast Notifier + OTP Copy + Quiet Hours + Alerts                   │
- │    ├─ Background Scheduler (Scheduled Messages & Reminders)                             │
- │    ├─ Bounded Media Cache (avatars, photos, GIFs, WebP stickers)                        │
- │    └─ Optional Android Relay Server (/api/*, /ws, /ws/call-audio + Scannable QR)        │
- │                                         ▲                                               │
- └─────────────────────────────────────────┼───────────────────────────────────────────────┘
-                                           │ LAN / Tailscale (Bearer token)
-                                   Zalỏ Android App
-                             (Scan QR or Settings → Remote server)
+ ┌─────────── zalom3ui-windows.exe --daemon (Headless Tray Resident, < 15 MB Commit) ──────────┐
+ │  Zero GPUI · Zero D3D11 · Zero DirectWrite (/DELAYLOAD:d3d11,dxgi,dcomp,dwrite)             │
+ │  ├─ EmbeddedCore (zalo-server) ─────────────────────────► Zalo Web HTTPS / WS / zrtc        │
+ │  ├─ System Tray + Dynamic Unread Badge + Native Toasts + Pure-Rust Chime                    │
+ │  ├─ Background Scheduler (Scheduled Messages & Reminders) + Encrypted Backup / Export       │
+ │  ├─ Optional Android Relay Server (/api/*, /ws, /ws/call-audio + Scannable QR) ◄── Android  │
+ │  └─ Authenticated Loopback IPC (127.0.0.1:0 + 256-bit Bearer Token + Origin CSRF Guard)     │
+ └────────────────────────────────────────────▲────────────────────────────────────────────────┘
+                                              │ Local HTTP/1.1 + WS (exits to 0 MB when closed!)
+ ┌─────────────────── zalom3ui-windows.exe --ui (Spawnable GPUI Window) ───────────────────────┐
+ │  Native GPUI M3E UI (Direct3D 11 + DirectWrite, spring-based M3 Expressive motion)          │
+ │  ├─ 32 MiB GPU PictureStore + Shared Disk MediaCache                                        │
+ │  ├─ Inline Voice Player (symphonia + cpal, 1×/1.5×/2× + seek + auto-play next)              │
+ │  ├─ Native Call Media (cpal WASAPI + pure-Rust mousiki Opus + OpenH264 over /ws/call-audio) │
+ │  └─ Windows Hello Prompt, Lightbox (Copy/Zoom/Gallery), Clipboard & Win32 File Dialogs      │
+ └─────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-## Measured Windows 11 Footprint (GPUI `--release`)
+## Windows 11 Footprint (GPUI `--release`)
 
-| Metric | Official Zalo PC (Electron) | **Zalỏ for Windows (GPUI)** |
+| Metric | Official Zalo PC (Electron) | **Zalỏ for Windows (2-Process GPUI)** |
 | :--- | :--- | :--- |
-| **Active browsing RAM** | ~1,800 – 1,975 MB | **~100 – 130 MB** *(32 MiB GPU picture budget)* |
-| **Eco Tray Working Set** | ~1,000+ MB (background Chromium) | **~2 MB** *(window destroyed, heaps compacted)* |
-| **Processes** | 7 Chromium/Electron processes | **1 single native `.exe`** |
+| **Active browsing Working Set** | ~1,800 – 1,975 MB | **~105 – 138 MB** *(32 MiB GPU picture budget)* |
+| **Eco Tray Working Set** | ~1,000+ MB (background Chromium) | **~2 – 5 MB** *(GUI exits completely; daemon trimmed)* |
+| **Eco Tray Commit Size** | ~1,100+ MB | **~7 – 13 MB** *(zero D3D11/DirectWrite in daemon via `/DELAYLOAD`)* |
+| **Processes (Tray / Active)** | 7 / 7 Chromium processes | **1 (Daemon) / 2 (Daemon + GUI)** from one `.exe` |
 | **Runtime dependencies** | Chromium + Node.js | **Zero** *(no WebView2, no VC++ Redistributable DLLs)* |
 
 - **Android-like motion**: Material 3 Expressive springs (GPUI's spring physics keep velocity when interrupted): ripples and state layers on every surface, buttons and chips that morph shape while pressed, spring switches, dialogs/sheets/menus that animate in *and* out, shared-axis page transitions, a growing chat-info drawer, rising new messages, M3E loading indicator and wavy progress. *Settings → Appearance → Ultra expressive* switches to the bouncier expressive spring scheme; *Reduced motion* (or Windows' "Animation effects" off) turns motion off.
 - **Fast on long chats**: the conversation is a virtualized list (only visible rows are laid out and drawn), and nothing redraws on plain mouse moves.
-- **Zero WebView2**: Single native `.exe` process — zero `msedgewebview2.exe` background processes ever spawned.
+- **Zero WebView2**: Single multi-mode `.exe` (`--daemon`, `--minimized`, `--ui`, `--quit-daemon`, `--single-process`) — zero `msedgewebview2.exe` background processes ever spawned.
 - **Built-in Android Relay with Scannable QR**: Zalo only allows one web login per account. Enable *Settings → Connection → Relay to Android* to share your Windows app's live Zalo session with **Zalỏ Android** simultaneously over LAN or Tailscale — scan the pairing QR code (`zalom3ui://connect?url=...&token=...`) with your phone's camera to connect in one tap.
 
 ## Features
@@ -50,9 +50,9 @@ It embeds the exact same Rust core (`zalo-proto`, `zalo-media`, `zalo-server`) f
   - All 7 built-in M3E accents (**Ultramarine**, **ReptDoc Gold** dark warm theme with `GoldShapes`, **Crimson**, **Forest**, **Plum**, **Teal**, **Slate**) + **Windows System Accent** dynamic color (reads Windows DWM `AccentColor`), Light/Dark/System, **Pure Black (AMOLED)**, tinted chat backgrounds, per-chat accent overrides, Reduced Motion, and the 5-click **4x faster mode** Easter egg.
   - Grouped expressive message bubbles (`20px`/`4px` corners in 5-min runs), SVG `DeliveryIcon` checkmarks, `ExpressiveSettingsGroup` stacked cards (`24px`/`6px`), connected pill filter bar, `ContainedLoadingIndicator`, `LinearWavyProgressIndicator`, and `Cookie9Sided` login hero.
 - **Full Messaging & Native Desktop Ergonomics**:
-  - QR login, pinned/muted/unread chats, Vietnamese diacritics-folding search (`"duc"` finds `"Đức"`), global & in-chat search (`Ctrl+K`, `Ctrl+F`), replies, reactions (standard + custom emoji/text), recalls, forwards (single & multi-select), `@mentions`, group polls, OA/ZNS cards with one-click OTP copy, stickers, emoji, **inline voice note playback** (pure-Rust `symphonia` AAC/M4A/MP3/WAV/OGG + `cpal`) & voice recording, 2–9 photo album grids, drag-and-drop uploads, `Ctrl+V` clipboard image paste (`arboard`), native Win32 file dialogs (`rfd`), fullscreen media lightbox, and **Windows Hello** + PIN App Lock.
+  - QR login, pinned/muted/unread chats, Vietnamese diacritics-folding search (`"duc"` finds `"Đức"`), global & in-chat search (`Ctrl+K`, `Ctrl+F`), replies, reactions (standard + custom emoji/text), recalls, forwards (single & multi-select), `@mentions`, group polls, OA/ZNS cards with one-click OTP copy, stickers, emoji, **inline voice note playback** (pure-Rust `symphonia` AAC/M4A/MP3/WAV/OGG + `cpal`, `1×`/`1.5×`/`2×` speed, click-to-seek, auto-play next) & voice recording, 2–9 photo album grids, drag-and-drop uploads, `Ctrl+V` clipboard image paste (`arboard`), native Win32 file dialogs (`rfd`), upgraded fullscreen media lightbox (**Copy image**, `←`/`→` gallery navigation, `1×`–`3×` zoom), `--minimized` startup to Eco Tray, pure-Rust notification chime, Win32 taskbar flash, and **Windows Hello** + PIN App Lock.
 - **Native 1:1 Voice & Video Calls**:
-  - Native Windows WASAPI microphone/speaker (`cpal`) + pure-Rust Opus VOIP (`mousiki`, 16 kHz / Wideband, 16-bit wrapping `JitterBuffer` + PLC) + bundled OpenH264 Annex B video decode/encode (`openh264`) over `EmbeddedCore`'s zrtc/SRTP UDP media engine, with inline 1:1 Call-back buttons, device pickers, and optional local WAV call recording.
+  - Native Windows WASAPI microphone/speaker (`cpal`) + pure-Rust Opus VOIP (`mousiki`, 16 kHz / Wideband, 16-bit wrapping `JitterBuffer` + PLC) + bundled OpenH264 Annex B video decode/encode (`openh264`) over `EmbeddedCore`'s zrtc/SRTP UDP media engine (and over `/ws/call-audio` in 2-process & Remote Server modes), with inline 1:1 Call-back buttons, device pickers, and optional local WAV call recording.
 - **Friends, Groups, History Sync & Updates**:
   - Friend requests (received & sent), find by phone, aliases, block/unblock, create/rename/leave groups, role-aware member locks, members & deputies, invite links, group board notes, **Sync messages from phone**, and an **in-app GitHub Releases updater** with SHA-256 checksum verification (*Settings → Account*).
 - **Settings → Extras (all off by default)**:

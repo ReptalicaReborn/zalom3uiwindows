@@ -1000,6 +1000,22 @@ impl ZaloApp {
                 BackendEvent::DaemonDisconnected => {
                     self.daemon_disconnected = true;
                     self.show_toast("Reconnecting to background service…");
+                    if self.backend.is_daemon_mode() {
+                        let root_dir = self.backend.core.root_dir().to_path_buf();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            if crate::backend::daemon::probe_running_daemon(&root_dir)
+                                .await
+                                .is_none()
+                            {
+                                if let Err(err) = crate::backend::daemon::spawn_daemon_process() {
+                                    tracing::warn!(
+                                        "Failed to auto-respawn background daemon: {err}"
+                                    );
+                                }
+                            }
+                        });
+                    }
                     Task::none()
                 }
                 BackendEvent::DaemonReconnected => {
@@ -4175,8 +4191,14 @@ impl ZaloApp {
                     ..
                 } = &self.update_state
                 {
-                    match crate::backend::updater::launch_downloaded_update(path, *is_portable) {
-                        Ok(msg) => self.show_toast(msg),
+                    let portable = *is_portable;
+                    match crate::backend::updater::launch_downloaded_update(path, portable) {
+                        Ok(msg) => {
+                            self.show_toast(msg);
+                            if !portable && self.backend.is_daemon_mode() {
+                                return self.quit_app();
+                            }
+                        }
                         Err(err) => self.show_toast(err),
                     }
                 }

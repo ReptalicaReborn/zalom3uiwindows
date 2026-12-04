@@ -16,5 +16,16 @@ fn main() {
         if let Err(e) = res.compile() {
             println!("cargo:warning=Failed to embed Windows resource/manifest: {e}");
         }
+
+        // Phase 4 (2-process daemon commit-size optimization):
+        // Delay-load GPU & DirectWrite DLLs on the main binary so the headless `--daemon`
+        // process never maps d3d11/dxgi/dcomp/dwrite or initializes vendor GPU driver heaps.
+        let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+        if target_env == "msvc" {
+            println!("cargo:rustc-link-arg-bin=zalom3ui-windows=delayimp.lib");
+            for dll in ["d3d11.dll", "dxgi.dll", "dcomp.dll", "dwrite.dll"] {
+                println!("cargo:rustc-link-arg-bin=zalom3ui-windows=/DELAYLOAD:{dll}");
+            }
+        }
     }
 }
