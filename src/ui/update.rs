@@ -4412,6 +4412,12 @@ fn trim_working_set() {
             SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         }
     }
+    // glibc: return freed heap pages (top of heap and free chunks) to the kernel, lowering RSS.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim has no preconditions; it only releases unused allocator memory.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 fn guess_content_type(filename: &str) -> &'static str {

@@ -226,7 +226,9 @@ impl CoreManager {
         Ok(path)
     }
 
-    /// Reads the Windows DWM accent color (`#RRGGBB`) on Windows, or returns `None` elsewhere.
+    /// Reads the OS accent color (`#RRGGBB`): Windows DWM `AccentColor`; on Linux the XDG Desktop
+    /// Portal `org.freedesktop.appearance accent-color`, falling back to GNOME's named accent.
+    /// Returns `None` when unavailable.
     pub fn get_system_accent() -> Option<String> {
         #[cfg(windows)]
         {
@@ -242,11 +244,75 @@ impl CoreManager {
             let b = ((abgr >> 16) & 0xFF) as u8;
             Some(format!("#{r:02X}{g:02X}{b:02X}"))
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            fn run(cmd: &str, args: &[&str]) -> Option<String> {
+                let out = std::process::Command::new(cmd)
+                    .args(args)
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .ok()?;
+                out.status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+            }
+            run(
+                "gdbus",
+                &[
+                    "call", "--session", "--timeout", "2",
+                    "--dest", "org.freedesktop.portal.Desktop",
+                    "--object-path", "/org/freedesktop/portal/desktop",
+                    "--method", "org.freedesktop.portal.Settings.ReadOne",
+                    "org.freedesktop.appearance", "accent-color",
+                ],
+            )
+            .and_then(|o| parse_portal_accent(&o))
+            .or_else(|| {
+                run("gsettings", &["get", "org.gnome.desktop.interface", "accent-color"])
+                    .and_then(|o| gnome_named_accent_hex(&o))
+            })
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             None
         }
     }
+}
+
+/// Parses `gdbus` output of the portal's `accent-color`, e.g. `(<(0.2078, 0.5176, 0.8941)>,)`,
+/// into `#RRGGBB`. Out-of-range components (the spec's "unset" value) yield `None`.
+pub fn parse_portal_accent(output: &str) -> Option<String> {
+    let nums: Vec<f64> = output
+        .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e'))
+        .filter(|t| !t.is_empty() && t.chars().any(|c| c.is_ascii_digit()))
+        .filter_map(|t| t.parse().ok())
+        .collect();
+    let [r, g, b] = nums.as_slice() else {
+        return None;
+    };
+    let to_u8 = |v: f64| -> Option<u8> {
+        (0.0..=1.0).contains(&v).then(|| (v * 255.0).round() as u8)
+    };
+    Some(format!("#{:02X}{:02X}{:02X}", to_u8(*r)?, to_u8(*g)?, to_u8(*b)?))
+}
+
+/// Maps GNOME's named accent (`gsettings get org.gnome.desktop.interface accent-color`, e.g.
+/// `'blue'`) to libadwaita's hex value.
+pub fn gnome_named_accent_hex(output: &str) -> Option<String> {
+    let hex = match output.trim().trim_matches('\'') {
+        "blue" => "#3584E4",
+        "teal" => "#2190A4",
+        "green" => "#3A944A",
+        "yellow" => "#C88800",
+        "orange" => "#ED5B00",
+        "red" => "#E62D42",
+        "pink" => "#D56199",
+        "purple" => "#9141AC",
+        "slate" => "#6F8396",
+        _ => return None,
+    };
+    Some(hex.to_string())
 }
 
 /// Sanitizes a user-provided filename to a safe basename without path traversal characters.
@@ -276,6 +342,18 @@ pub fn sanitize_filename(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_portal_and_gnome_accent_colors() {
+        assert_eq!(
+            parse_portal_accent("(<(0.20784313976764679, 0.51764708757400513, 0.89411765336990356)>,)\n"),
+            Some("#3584E4".to_string())
+        );
+        assert_eq!(parse_portal_accent("(<(-1.0, -1.0, -1.0)>,)"), None);
+        assert_eq!(parse_portal_accent("garbage"), None);
+        assert_eq!(gnome_named_accent_hex("'blue'\n"), Some("#3584E4".to_string()));
+        assert_eq!(gnome_named_accent_hex("'magenta'"), None);
+    }
 
     fn temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

@@ -31,6 +31,32 @@ use crate::ui::widgets::{
 use crate::ui::{Message, SettingsPage, ZaloApp};
 use crate::utils::{format_bytes, format_clock};
 
+
+// Platform wording for OS-integration settings.
+#[cfg(windows)]
+mod os_text {
+    pub const SYSTEM_ACCENT_SHORT: &str = "Windows accent";
+    pub const SYSTEM_ACCENT_TITLE: &str = "Windows System Accent";
+    pub const SYSTEM_ACCENT_USE: &str = "Use your Windows DWM accent color";
+    pub const SYSTEM_ACCENT_MATCH: &str = "Match your Windows system accent color";
+    pub const NOTIFICATIONS_SUB: &str =
+        "Show native Windows toast notifications for incoming messages & calls";
+    pub const AUTOSTART_TITLE: &str = "Start with Windows";
+    pub const AUTOSTART_SUB: &str = "Launch Zalỏ automatically when you sign in to Windows";
+}
+#[cfg(not(windows))]
+mod os_text {
+    pub const SYSTEM_ACCENT_SHORT: &str = "System accent";
+    pub const SYSTEM_ACCENT_TITLE: &str = "System Accent Color";
+    pub const SYSTEM_ACCENT_USE: &str = "Use your desktop's accent color";
+    pub const SYSTEM_ACCENT_MATCH: &str = "Match your desktop's accent color (when it provides one)";
+    pub const NOTIFICATIONS_SUB: &str =
+        "Show native desktop notifications for incoming messages & calls";
+    pub const AUTOSTART_TITLE: &str = "Start at login";
+    pub const AUTOSTART_SUB: &str = "Launch Zalỏ automatically when you log in";
+}
+use os_text::*;
+
 fn page_title(page: SettingsPage) -> &'static str {
     match page {
         SettingsPage::Top => "Settings",
@@ -337,7 +363,7 @@ fn view_top_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> Any
     }
 
     let mut parts = vec![ap.theme_mode.label().to_string()];
-    parts.push(if ap.dynamic_color { "Windows accent".to_string() } else { ap.accent.label().to_string() });
+    parts.push(if ap.dynamic_color { SYSTEM_ACCENT_SHORT.to_string() } else { ap.accent.label().to_string() });
     if ap.amoled_black {
         parts.push("Pure black".to_string());
     }
@@ -521,8 +547,8 @@ fn view_appearance_page(
     );
 
     let sys_sub = match &app.system_accent_hex {
-        Some(h) => format!("Use your Windows DWM accent color ({h})"),
-        None => "Match your Windows system accent color".to_string(),
+        Some(h) => format!("{SYSTEM_ACCENT_USE} ({h})"),
+        None => SYSTEM_ACCENT_MATCH.to_string(),
     };
 
     let mut items = vec![
@@ -533,7 +559,7 @@ fn view_appearance_page(
                 .child(swatches)
                 .into_any_element(),
         ),
-        toggle("dynamic", "Windows System Accent", sys_sub, ap.dynamic_color, Message::SetDynamicColor),
+        toggle("dynamic", SYSTEM_ACCENT_TITLE, sys_sub, ap.dynamic_color, Message::SetDynamicColor),
         Item::Body(
             body(14.0)
                 .gap(px(10.0))
@@ -636,24 +662,29 @@ fn view_privacy_page(
         }
         None => "Checking Windows Hello…",
     };
-    let lock_items = vec![
-        toggle(
-            "applock",
-            "App lock",
-            "Require a PIN or Windows Hello when opening or returning to Zalỏ",
-            s.app_lock_enabled,
-            Message::ToggleAppLock,
-        ),
-        toggle(
+    let mut lock_items = vec![toggle(
+        "applock",
+        "App lock",
+        if cfg!(windows) {
+            "Require a PIN or Windows Hello when opening or returning to Zalỏ"
+        } else {
+            "Require a PIN when opening or returning to Zalỏ"
+        },
+        s.app_lock_enabled,
+        Message::ToggleAppLock,
+    )];
+    // Windows Hello only exists on Windows; elsewhere the lock is PIN-only.
+    if cfg!(windows) {
+        lock_items.push(toggle(
             "applock-hello",
             "Unlock with Windows Hello",
             hello_sub,
             s.app_lock_windows_hello,
             Message::SetAppLockWindowsHello,
-        ),
-        Item::Body(body(12.0).child(pin_row).into_any_element()),
-        Item::Body(slider.into_any_element()),
-    ];
+        ));
+    }
+    lock_items.push(Item::Body(body(12.0).child(pin_row).into_any_element()));
+    lock_items.push(Item::Body(slider.into_any_element()));
     let privacy_items = vec![
         toggle("prev", "Hide chat previews", "Mask message snippets in the conversation list", s.hide_previews, Message::SetHidePreviews),
         toggle("msgs", "Obscure messages", "Blur/mask message bubbles until you click to peek", s.hide_messages, Message::SetHideMessages),
@@ -709,7 +740,7 @@ fn view_notifications_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloAp
         toggle(
             "notif",
             "Desktop notifications",
-            "Show native Windows toast notifications for incoming messages & calls",
+            NOTIFICATIONS_SUB,
             s.notifications_enabled,
             Message::SetNotificationsEnabled,
         ),
@@ -1335,8 +1366,8 @@ fn view_connection_page(
         ),
         toggle(
             "autostart",
-            "Start with Windows",
-            "Launch Zalỏ automatically when you sign in to Windows",
+            AUTOSTART_TITLE,
+            AUTOSTART_SUB,
             app.settings.autostart,
             Message::SetAutostart,
         ),

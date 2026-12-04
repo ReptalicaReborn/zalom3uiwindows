@@ -195,6 +195,21 @@ pub fn spawn_daemon_process() -> Result<(), String> {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
     }
+    #[cfg(target_os = "linux")]
+    {
+        // New session: the daemon outlives the launching terminal / GUI (no SIGHUP, no
+        // shared process group for Ctrl+C).
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid() is async-signal-safe and only touches the child process.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("Failed to spawn background daemon process: {e}"))
@@ -320,6 +335,12 @@ pub(crate) fn trim_daemon_memory() {
             }
             SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         }
+    }
+    // glibc: return freed heap pages (top of heap and free chunks) to the kernel, lowering RSS.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim has no preconditions; it only releases unused allocator memory.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 

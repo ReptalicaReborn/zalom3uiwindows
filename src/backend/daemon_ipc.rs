@@ -37,7 +37,7 @@ use crate::backend::relay::{self, RelayManager, RelayStatusDto};
 use crate::backend::scheduler::SchedulerStore;
 use crate::backend::settings_store::{atomic_write_bytes, SettingsStore};
 use crate::backend::{
-    apply_windows_autostart, backup, compute_storage_breakdown, export,
+    apply_autostart, backup, compute_storage_breakdown, export,
     maybe_append_image_dimensions, BackendEvent, StorageBreakdown,
 };
 use crate::models::{DesktopSettings, ServerSettings};
@@ -805,7 +805,7 @@ async fn handle_put_settings(
             .into_response();
     }
     if prev.autostart != incoming.autostart || prev.start_minimized != incoming.start_minimized {
-        let _ = apply_windows_autostart(incoming.autostart, incoming.start_minimized);
+        let _ = apply_autostart(incoming.autostart, incoming.start_minimized);
     }
     state.push_to_gui(DaemonPush::SettingsChanged {
         settings: incoming.clone(),

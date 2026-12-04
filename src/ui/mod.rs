@@ -20,6 +20,7 @@ pub mod runtime;
 pub mod settings;
 pub mod theme;
 pub mod thread_list;
+pub mod titlebar;
 pub mod typography;
 pub mod update;
 pub mod widgets;
@@ -1227,7 +1228,8 @@ pub fn open_main_window(app: Entity<ZaloApp>, cx: &mut App) {
             title: Some("Zalỏ".into()),
             ..Default::default()
         }),
-        app_id: Some("com.zalom3ui.windows".into()),
+        // Matches packaging/linux/zalom3ui.desktop so GNOME/KDE pair the window with its launcher.
+        app_id: Some(if cfg!(target_os = "linux") { "zalom3ui" } else { "com.zalom3ui.windows" }.into()),
         ..Default::default()
     };
     let view = app.clone();
@@ -1380,6 +1382,9 @@ impl Render for ZaloApp {
         } else {
             root_layers(app, &p, active_thread_summary.as_ref(), window, cx)
         };
+        // Linux compositors without server-side decorations (GNOME): draw our own title bar.
+        let window_title = self.last_title.clone();
+        let content = titlebar::wrap(content, &window_title, &p, window, cx);
 
         div()
             .id("zalo-root")

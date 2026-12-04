@@ -300,12 +300,12 @@ impl DesktopBackend {
         self.settings.save(val)
     }
 
-    /// Enables or disables launch-at-login (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows).
+    /// Enables or disables launch-at-login (`HKCU\...\Run` on Windows, XDG autostart on Linux).
     pub fn set_autostart(&self, enabled: bool, start_minimized: bool) -> Result<(), String> {
-        apply_windows_autostart(enabled, start_minimized)
+        apply_autostart(enabled, start_minimized)
     }
 
-    /// Reads the OS accent color (`#RRGGBB`) on Windows DWM, or `None` elsewhere.
+    /// Reads the OS accent color (`#RRGGBB`): Windows DWM, or the XDG portal / GNOME on Linux.
     pub fn system_accent_hex(&self) -> Option<String> {
         core_manager::CoreManager::get_system_accent()
     }
@@ -905,8 +905,9 @@ impl DesktopBackend {
     }
 }
 
-/// Applies launch-at-login (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows).
-pub(crate) fn apply_windows_autostart(enabled: bool, start_minimized: bool) -> Result<(), String> {
+/// Applies launch-at-login (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows,
+/// `$XDG_CONFIG_HOME/autostart/zalom3ui.desktop` on Linux).
+pub(crate) fn apply_autostart(enabled: bool, start_minimized: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
         use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
@@ -934,11 +935,68 @@ pub(crate) fn apply_windows_autostart(enabled: bool, start_minimized: bool) -> R
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let dir = dirs::config_dir()
+            .ok_or_else(|| "Failed to locate the XDG config directory".to_string())?
+            .join("autostart");
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Failed to locate current executable: {e}"))?;
+        apply_xdg_autostart(&dir, &exe, enabled, start_minimized)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (enabled, start_minimized);
         Ok(())
     }
+}
+
+/// File name of the XDG autostart entry written by [`apply_autostart`] on Linux.
+pub const XDG_AUTOSTART_FILE: &str = "zalom3ui.desktop";
+
+/// Writes or removes `<autostart_dir>/zalom3ui.desktop` launching `exe`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn apply_xdg_autostart(
+    autostart_dir: &Path,
+    exe: &Path,
+    enabled: bool,
+    start_minimized: bool,
+) -> Result<(), String> {
+    let path = autostart_dir.join(XDG_AUTOSTART_FILE);
+    if !enabled {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("Failed to remove autostart entry {}: {e}", path.display())),
+        };
+    }
+    std::fs::create_dir_all(autostart_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", autostart_dir.display()))?;
+    std::fs::write(&path, format_xdg_autostart_entry(exe, start_minimized))
+        .map_err(|e| format!("Failed to write autostart entry {}: {e}", path.display()))
+}
+
+/// Builds the XDG `.desktop` autostart entry, quoting `Exec` per the Desktop Entry spec.
+pub fn format_xdg_autostart_entry(exe: &Path, start_minimized: bool) -> String {
+    let raw = exe.display().to_string();
+    let mut quoted = String::with_capacity(raw.len() + 2);
+    quoted.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                quoted.push('\\');
+                quoted.push(ch);
+            }
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    let args = if start_minimized { " --minimized" } else { "" };
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Zalỏ\nComment=Zalo desktop client\n\
+         Exec={quoted}{args}\nIcon=zalom3ui\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    )
 }
 
 /// Computes an on-disk storage breakdown across the app root directory.
@@ -1218,6 +1276,23 @@ mod tests {
             format_autostart_command(exe, true),
             r#""C:\Program Files\Zalo\zalom3ui-windows.exe" --minimized"#
         );
+    }
+
+    #[test]
+    fn xdg_autostart_entry_quotes_exec_and_toggles_file() {
+        let exe = Path::new("/opt/My Apps/zalo$1%x");
+        let entry = format_xdg_autostart_entry(exe, true);
+        assert!(entry.contains("Exec=\"/opt/My Apps/zalo\\$1%%x\" --minimized\n"), "{entry}");
+        assert!(entry.starts_with("[Desktop Entry]\n"));
+
+        let dir = temp_dir("zalo-xdg-autostart");
+        apply_xdg_autostart(&dir, exe, true, false).unwrap();
+        let written = std::fs::read_to_string(dir.join(XDG_AUTOSTART_FILE)).unwrap();
+        assert!(written.contains("Exec=\"/opt/My Apps/zalo\\$1%%x\"\n"), "{written}");
+        apply_xdg_autostart(&dir, exe, false, false).unwrap();
+        assert!(!dir.join(XDG_AUTOSTART_FILE).exists());
+        apply_xdg_autostart(&dir, exe, false, false).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
