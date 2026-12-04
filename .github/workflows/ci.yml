@@ -132,6 +132,8 @@ jobs:
 
           Section "Zalỏ Desktop" SecMain
             SetOutPath "$INSTDIR"
+            IfFileExists "$INSTDIR\zalom3ui-windows.exe" 0 +2
+              ExecWait '"$INSTDIR\zalom3ui-windows.exe" --quit-daemon'
             File "target\release\zalom3ui-windows.exe"
             WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -150,6 +152,8 @@ jobs:
           SectionEnd
 
           Section "Uninstall"
+            IfFileExists "$INSTDIR\zalom3ui-windows.exe" 0 +2
+              ExecWait '"$INSTDIR\zalom3ui-windows.exe" --quit-daemon'
             Delete "$DESKTOP\Zalỏ.lnk"
             Delete "$SMPROGRAMS\Zalỏ\Zalỏ.lnk"
             Delete "$SMPROGRAMS\Zalỏ\Uninstall Zalỏ.lnk"

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::backend::core_manager::CoreManager;
@@ -29,6 +30,66 @@ use crate::backend::BackendEvent;
 
 /// Timeout used when probing an existing daemon over `127.0.0.1`.
 const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_millis(350);
+
+/// Operating mode selected by CLI flags on `zalom3ui-windows.exe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliMode {
+    /// Default desktop launch (ensures daemon is running, focuses existing GUI or opens GUI).
+    Default,
+    /// Headless resident background tray daemon (`--daemon`); never initializes GPUI/D3D11.
+    Daemon,
+    /// Boot straight into headless tray daemon and exit launcher (`--minimized` / `-m` / `--tray`).
+    Minimized,
+    /// Spawned by the daemon to open the GPUI window (`--ui [--wake-call=<id>]`).
+    Ui { wake_call_id: Option<String> },
+    /// Ask any running daemon for this data directory to shut down cleanly (`--quit-daemon`).
+    QuitDaemon,
+    /// Legacy single-process mode escape hatch (`--single-process [--minimized]`).
+    SingleProcess { start_minimized: bool },
+}
+
+/// Parses CLI arguments (excluding argv[0]) into a [`CliMode`].
+pub fn parse_cli_mode<I, S>(args: I) -> CliMode
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let list: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    if list.iter().any(|a| a == "--quit-daemon") {
+        return CliMode::QuitDaemon;
+    }
+    if list.iter().any(|a| a == "--daemon") {
+        return CliMode::Daemon;
+    }
+    let start_minimized = list
+        .iter()
+        .any(|a| matches!(a.as_str(), "--minimized" | "-m" | "--tray"));
+    if list.iter().any(|a| a == "--single-process") {
+        return CliMode::SingleProcess { start_minimized };
+    }
+    if list.iter().any(|a| a == "--ui") {
+        let wake_call_id = list
+            .iter()
+            .find_map(|a| a.strip_prefix("--wake-call="))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return CliMode::Ui { wake_call_id };
+    }
+    if start_minimized {
+        return CliMode::Minimized;
+    }
+    CliMode::Default
+}
+
+/// Builds a deterministic single-instance lock name scoped to `(role, root_dir)` so installed
+/// and portable copies never collide on OS mutexes.
+pub fn scoped_instance_name(role: &str, root_dir: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(root_dir.to_string_lossy().as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("com.zalom3ui.windows.{role}.{}", &digest[..16])
+}
 
 /// Probes `<root_dir>/daemon.lock` and verifies that the daemon is alive and speaks the
 /// matching protocol version. Returns `None` if no healthy daemon is listening.
@@ -118,6 +179,101 @@ pub fn allow_set_foreground_window(pid: u32) {
     }
 }
 
+/// Spawns the detached headless background daemon (`current_exe() --daemon`).
+pub fn spawn_daemon_process() -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Failed to locate current executable: {e}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--daemon")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to spawn background daemon process: {e}"))
+}
+
+/// Ensures the headless daemon is running for `root_dir`, spawning `--daemon` if needed and
+/// polling until `/daemon/health` responds or `wait_timeout` elapses.
+pub fn ensure_daemon_running(root_dir: &Path, wait_timeout: Duration) -> Result<DaemonLock, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Failed to build Tokio runtime for daemon bootstrap: {e}"))?;
+
+    rt.block_on(async {
+        if let Some(lock) = probe_running_daemon(root_dir).await {
+            return Ok(lock);
+        }
+        spawn_daemon_process()?;
+        let deadline = tokio::time::Instant::now() + wait_timeout;
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if let Some(lock) = probe_running_daemon(root_dir).await {
+                return Ok(lock);
+            }
+        }
+        Err(format!(
+            "Timed out waiting {wait_timeout:?} for background daemon to become ready"
+        ))
+    })
+}
+
+/// Calls `POST /daemon/open-window` on a running daemon and grants foreground privilege to any
+/// already-attached GUI PID before returning it.
+pub fn request_open_window_on_daemon(
+    lock: &DaemonLock,
+    wake_call_id: Option<String>,
+) -> Result<Option<u32>, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Failed to build Tokio runtime for open-window: {e}"))?;
+
+    rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+        // Read current guiPid first so we can grant AllowSetForegroundWindow BEFORE the WS push arrives.
+        if let Ok(resp) = client
+            .get(format!("{}/daemon/health", lock.http_base_url()))
+            .bearer_auth(&lock.token)
+            .send()
+            .await
+        {
+            if let Ok(health) = resp.json::<DaemonHealthDto>().await {
+                if let Some(pid) = health.gui_pid {
+                    allow_set_foreground_window(pid);
+                }
+            }
+        }
+
+        let resp = client
+            .post(format!("{}/daemon/open-window", lock.http_base_url()))
+            .bearer_auth(&lock.token)
+            .json(&serde_json::json!({ "wakeCallId": wake_call_id }))
+            .send()
+            .await
+            .map_err(|e| format!("Failed to reach daemon /daemon/open-window: {e}"))?;
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        let gui_pid = body.get("guiPid").and_then(|v| v.as_u64()).map(|n| n as u32);
+        if let Some(pid) = gui_pid {
+            allow_set_foreground_window(pid);
+        }
+        Ok(gui_pid)
+    })
+}
+
 /// Spawns a fresh GUI window process (`current_exe() --ui [--wake-call=<id>]`).
 pub fn spawn_gui_process(wake_call_id: Option<&str>) -> Result<(), String> {
     let exe = std::env::current_exe()
@@ -130,6 +286,41 @@ pub fn spawn_gui_process(wake_call_id: Option<&str>) -> Result<(), String> {
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("Failed to spawn GUI window process: {e}"))
+}
+
+/// Compacts process heaps and trims the Windows working set of the headless daemon so idle
+/// tray Working Set stays ~2–5 MB and Commit Size stays minimal.
+pub(crate) fn trim_daemon_memory() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn GetProcessHeap() -> isize;
+            fn GetProcessHeaps(number_of_heaps: u32, process_heaps: *mut isize) -> u32;
+            fn HeapCompact(h_heap: isize, dw_flags: u32) -> usize;
+            fn SetProcessWorkingSetSize(process: isize, minimum: usize, maximum: usize) -> i32;
+        }
+        // SAFETY: Standard Win32 kernel32 calls on our own process heaps & pseudo-handle.
+        unsafe {
+            let count = GetProcessHeaps(0, std::ptr::null_mut());
+            if count > 0 && count <= 256 {
+                let mut heaps = vec![0isize; count as usize];
+                let got = GetProcessHeaps(count, heaps.as_mut_ptr());
+                for &h in heaps.iter().take(got as usize) {
+                    if h != 0 {
+                        HeapCompact(h, 0);
+                    }
+                }
+            } else {
+                let h = GetProcessHeap();
+                if h != 0 {
+                    HeapCompact(h, 0);
+                }
+            }
+            SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
 }
 
 /// Runs the headless resident tray daemon (`zalom3ui-windows.exe --daemon`).
@@ -221,9 +412,16 @@ pub fn run_daemon_main(root_dir: Option<PathBuf>) -> Result<(), String> {
     let ipc_state_sup = ipc_state.clone();
 
     rt.spawn(async move {
+        // Trim daemon heaps/working set 10s after boot once initial core sync settles.
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            trim_daemon_memory();
+        });
+
         let mut badge_tick = tokio::time::interval(Duration::from_secs(2));
         badge_tick.tick().await;
 
+        let mut gui_was_attached = ipc_state_sup.attached_gui_pid().is_some();
         let mut shutdown_requested = false;
         while !shutdown_requested {
             tokio::select! {
@@ -264,6 +462,11 @@ pub fn run_daemon_main(root_dir: Option<PathBuf>) -> Result<(), String> {
                 }
                 _ = badge_tick.tick() => {
                     notify_tray_update(&tray_update_tx, main_thread_id, &presence_sup);
+                    let attached = ipc_state_sup.attached_gui_pid().is_some();
+                    if gui_was_attached && !attached {
+                        trim_daemon_memory();
+                    }
+                    gui_was_attached = attached;
                 }
             }
         }
@@ -559,5 +762,49 @@ mod tests {
         assert!(probe_running_daemon(&dir).await.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_cli_mode_covers_all_flags() {
+        assert_eq!(parse_cli_mode::<_, &str>([]), CliMode::Default);
+        assert_eq!(parse_cli_mode(["--daemon"]), CliMode::Daemon);
+        assert_eq!(parse_cli_mode(["--quit-daemon"]), CliMode::QuitDaemon);
+        assert_eq!(parse_cli_mode(["--minimized"]), CliMode::Minimized);
+        assert_eq!(parse_cli_mode(["-m"]), CliMode::Minimized);
+        assert_eq!(parse_cli_mode(["--tray"]), CliMode::Minimized);
+        assert_eq!(
+            parse_cli_mode(["--ui"]),
+            CliMode::Ui { wake_call_id: None }
+        );
+        assert_eq!(
+            parse_cli_mode(["--ui", "--wake-call=call-99"]),
+            CliMode::Ui {
+                wake_call_id: Some("call-99".to_string())
+            }
+        );
+        assert_eq!(
+            parse_cli_mode(["--single-process", "--minimized"]),
+            CliMode::SingleProcess {
+                start_minimized: true
+            }
+        );
+        // --quit-daemon takes precedence over other flags.
+        assert_eq!(
+            parse_cli_mode(["--daemon", "--quit-daemon"]),
+            CliMode::QuitDaemon
+        );
+    }
+
+    #[test]
+    fn scoped_instance_name_separates_roles_and_dirs() {
+        let a = Path::new("/tmp/zalo-installed");
+        let b = Path::new("/tmp/zalo-portable");
+        let daemon_a = scoped_instance_name("daemon", a);
+        let gui_a = scoped_instance_name("gui", a);
+        let daemon_b = scoped_instance_name("daemon", b);
+        assert_eq!(daemon_a, scoped_instance_name("daemon", a));
+        assert_ne!(daemon_a, gui_a);
+        assert_ne!(daemon_a, daemon_b);
+        assert!(daemon_a.starts_with("com.zalom3ui.windows.daemon."));
     }
 }
