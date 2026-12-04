@@ -66,7 +66,7 @@ It embeds the exact same Rust core (`zalo-proto`, `zalo-media`, `zalo-server`) f
 - [Rust](https://rustup.rs/) (stable) — **no Node.js, npm, or WebView2 required**
 - On Windows: Microsoft C++ Build Tools (MSVC)
 - On Windows: release builds compile GPUI's HLSL shaders with `fxc.exe` from the Windows SDK (installed with the C++ Build Tools)
-- On Linux (for development/tests): `libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libx11-xcb-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev pkg-config`
+- On Linux: see [Linux](#linux) below (no GTK needed)
 
 ### Build & Test
 
@@ -91,7 +91,49 @@ layout and `ZALO_DEMO_DARK=1` the dark theme.
 ### Portable Mode
 Create an empty file named `portable.flag` next to `zalom3ui-windows.exe` to store all session data, cache, and settings in a `data/` folder beside the executable instead of `%LOCALAPPDATA%\Zalom3UI`.
 
+## Linux
+
+The same code base runs natively on Linux (x86_64 / aarch64): GPUI renders through Vulkan on
+Wayland or X11. The platform features work like this:
+
+| Feature | Linux implementation |
+| :--- | :--- |
+| System tray + unread badge | `ksni` StatusNotifierItem over D-Bus (no GTK / libappindicator). KDE, XFCE, Cinnamon, etc. show it as-is; **GNOME needs the AppIndicator extension** (`gnome-shell-extension-appindicator` on Fedora, `gnome-shell-extension-appindicator` / "AppIndicator and KStatusNotifierItem Support" elsewhere). Without a tray host the app runs normally, just without the icon. |
+| Start at login | `~/.config/autostart/zalom3ui.desktop` |
+| System accent color | XDG Desktop Portal `org.freedesktop.appearance accent-color`, falling back to GNOME's `accent-color` |
+| Notifications | freedesktop notifications (`notify-rust`) |
+| File dialogs | XDG Desktop Portal (`rfd`) |
+| App lock | PIN only (Windows Hello isn't available) |
+| Data folder | `~/.local/share/Zalom3UI` (or `data/` beside the binary with `portable.flag`) |
+| Daemon memory trim | `malloc_trim` |
+| Updater | checks GitHub Releases for a `*linux*.tar.gz` / `.AppImage` asset, verifies its SHA-256 and opens its folder (no self-replace) |
+
+### Build dependencies
+
+```bash
+# Fedora
+sudo dnf install gcc gcc-c++ pkgconf alsa-lib-devel libxkbcommon-devel libxkbcommon-x11-devel \
+    wayland-devel fontconfig-devel freetype-devel libX11-devel libxcb-devel dbus-devel vulkan-loader-devel
+# Debian / Ubuntu
+sudo apt install build-essential pkg-config libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev \
+    libwayland-dev libfontconfig-dev libx11-xcb-dev libdbus-1-dev libvulkan1
+```
+
+Rust ≥ 1.98 is required. On Fedora Silverblue, or to keep your system clean, build inside a
+`toolbox create zalo-dev` container instead.
+
+### Build & install (per user, no root)
+
+```bash
+cargo build --release
+packaging/linux/install.sh          # → ~/.local/bin/zalom3ui + app launcher + icons
+packaging/linux/install.sh --uninstall
+```
+
+Then start **Zalỏ** from your app launcher, or run `zalom3ui`. The CLI flags are the same as on
+Windows (`--minimized`, `--daemon`, `--quit-daemon`, `--single-process`, `--ui`).
+
 ## CI / Releases
-GitHub Actions (`.github/workflows/ci.yml`) runs both Linux test verification (`cargo test --lib` + `cargo check --bins`) and a native `windows-latest` release build uploading:
+GitHub Actions (`.github/workflows/ci.yml`) runs the Linux tests (`cargo test --lib` + `cargo check --bins`), uploads a `zalom3ui-linux-x86_64.tar.gz` bundle (binary + `install.sh` + launcher + icons), and runs a native `windows-latest` release build uploading:
 - `zalom3ui-windows-nsis` (`Zalo-Windows-Setup.exe` NSIS installer)
 - `zalom3ui-windows-portable` (`zalom3ui-windows-portable.zip` standalone portable bundle with `portable.flag`)

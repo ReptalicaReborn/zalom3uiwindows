@@ -37,7 +37,6 @@ openh264 = "0.9"
 symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mp3", "pcm", "wav", "ogg", "vorbis"] }
 
 # Native desktop OS integration (System tray, file dialogs, clipboard text/image, toast notifications, links, single-instance)
-tray-icon = "0.19"
 rfd = "0.15"
 arboard = "3.4"
 notify-rust = "4"
@@ -62,6 +61,15 @@ url = "2.5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+# System tray: tray-icon (Win32 / macOS). Linux uses ksni (pure-Rust StatusNotifierItem over
+# D-Bus) instead, so the Linux build needs no GTK / libappindicator.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = "0.19"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"

@@ -5,6 +5,9 @@
 //! `zalom3ui-windows-portable.zip` when `portable.flag` is present), downloads to a temporary
 //! update folder, and enforces SHA-256 verification whenever a digest or `SHA256SUMS.txt` is
 //! published alongside the release.
+//!
+//! On Linux it selects a `*linux*.tar.gz` / `*.AppImage` asset instead and, once verified,
+//! opens its folder (no self-replacement); without one the UI links to the release page.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -171,8 +174,34 @@ pub fn parse_sha256_sums(text: &str, asset_name: &str) -> Option<String> {
     None
 }
 
-/// Selects the best Windows release asset for installer vs. portable mode.
+/// Selects the release asset for the current OS (see [`select_windows_release_asset`] and
+/// [`select_linux_release_asset`]).
 pub fn select_release_asset(assets: &[GitHubAsset], portable: bool) -> Option<&GitHubAsset> {
+    if cfg!(target_os = "linux") {
+        select_linux_release_asset(assets)
+    } else {
+        select_windows_release_asset(assets, portable)
+    }
+}
+
+/// Selects a Linux x86_64/aarch64 bundle: `*linux*<arch>*.tar.gz` or `.AppImage`, preferring
+/// the current architecture and falling back to any `*linux*` bundle.
+pub fn select_linux_release_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
+    let is_bundle = |n: &str| {
+        n.contains("linux") && (n.ends_with(".tar.gz") || n.ends_with(".appimage"))
+    };
+    let arch = std::env::consts::ARCH;
+    assets
+        .iter()
+        .find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            is_bundle(&n) && n.contains(arch)
+        })
+        .or_else(|| assets.iter().find(|a| is_bundle(&a.name.to_ascii_lowercase())))
+}
+
+/// Selects the best Windows release asset for installer vs. portable mode.
+pub fn select_windows_release_asset(assets: &[GitHubAsset], portable: bool) -> Option<&GitHubAsset> {
     if portable {
         assets
             .iter()
@@ -348,7 +377,7 @@ pub async fn download_and_verify_release(
     let url_str = info
         .download_url
         .as_deref()
-        .ok_or_else(|| "Release has no downloadable Windows asset".to_string())?;
+        .ok_or_else(|| "Release has no downloadable asset for this platform".to_string())?;
     let parsed = validate_release_download_url(url_str)?;
 
     let resp = client
@@ -399,7 +428,7 @@ pub fn launch_downloaded_update(path: &Path, is_portable: bool) -> Result<String
     if !path.exists() {
         return Err("Downloaded update file no longer exists".to_string());
     }
-    if is_portable {
+    if is_portable || cfg!(target_os = "linux") {
         let dir = path.parent().unwrap_or(path);
         open::that(dir).map_err(|e| format!("Failed to open update folder: {e}"))?;
         Ok(format!("Opened update folder: {}", dir.display()))
@@ -448,6 +477,28 @@ mod tests {
     }
 
     #[test]
+    fn selects_linux_bundle_for_current_arch_or_none() {
+        let asset = |name: &str| GitHubAsset {
+            name: name.into(),
+            browser_download_url: format!("https://github.com/x/y/releases/download/v1/{name}"),
+            size: 1,
+            digest: None,
+        };
+        let arch = std::env::consts::ARCH;
+        let other = if arch == "x86_64" { "aarch64" } else { "x86_64" };
+        let assets = vec![
+            asset("Zalo-Windows-Setup.exe"),
+            asset(&format!("zalom3ui-linux-{other}.tar.gz")),
+            asset(&format!("zalom3ui-linux-{arch}.tar.gz")),
+        ];
+        assert_eq!(
+            select_linux_release_asset(&assets).map(|a| a.name.clone()),
+            Some(format!("zalom3ui-linux-{arch}.tar.gz"))
+        );
+        assert!(select_linux_release_asset(&assets[..1]).is_none());
+    }
+
+    #[test]
     fn selects_portable_zip_or_installer_exe_and_verifies_sha256() {
         let assets = vec![
             GitHubAsset {
@@ -465,11 +516,11 @@ mod tests {
         ];
 
         assert_eq!(
-            select_release_asset(&assets, false).map(|a| a.name.as_str()),
+            select_windows_release_asset(&assets, false).map(|a| a.name.as_str()),
             Some("Zalo-Windows-Setup.exe")
         );
         assert_eq!(
-            select_release_asset(&assets, true).map(|a| a.name.as_str()),
+            select_windows_release_asset(&assets, true).map(|a| a.name.as_str()),
             Some("zalom3ui-windows-portable.zip")
         );
 

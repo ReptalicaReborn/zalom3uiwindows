@@ -11,7 +11,7 @@ env:
 
 jobs:
   test-linux:
-    name: Pure-Rust Test & Check (Linux)
+    name: Test, Build & Package (Linux x86_64)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -27,9 +27,7 @@ jobs:
             libwayland-dev \
             libfontconfig-dev \
             libx11-xcb-dev \
-            libgtk-3-dev \
-            libxdo-dev \
-            libayatana-appindicator3-dev \
+            libdbus-1-dev \
             pkg-config
 
       - name: Setup Rust toolchain
@@ -43,6 +41,28 @@ jobs:
 
       - name: Check Rust binaries
         run: cargo check --bins
+
+      - name: Build Linux release binary
+        run: cargo build --release --bin zalom3ui-windows
+
+      - name: Package Linux tarball
+        run: |
+          pkg=zalom3ui-linux-x86_64
+          mkdir -p "$pkg/icons"
+          cp target/release/zalom3ui-windows "$pkg/"
+          cp packaging/linux/install.sh packaging/linux/zalom3ui.desktop "$pkg/"
+          cp icons/32x32.png icons/128x128.png icons/128x128@2x.png "$pkg/icons/"
+          cp README.md "$pkg/"
+          tar czf "$pkg.tar.gz" "$pkg"
+          sha256sum "$pkg.tar.gz" > "$pkg.tar.gz.sha256"
+
+      - name: Upload Linux tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: zalom3ui-linux-x86_64
+          path: |
+            zalom3ui-linux-x86_64.tar.gz
+            zalom3ui-linux-x86_64.tar.gz.sha256
 
   build-windows:
     name: Build, Test & Package (Windows x64)

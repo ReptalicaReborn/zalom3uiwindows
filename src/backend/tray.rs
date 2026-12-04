@@ -1,23 +1,33 @@
-//! Native OS system tray integration via `tray-icon` (Zero WebView2 / Zero Tauri).
+//! Native OS system tray integration via `tray-icon` on Windows/macOS and `ksni`
+//! (StatusNotifierItem over D-Bus, no GTK) on Linux (Zero WebView2 / Zero Tauri).
 //!
 //! Renders a dynamic unread badge (Material Red circle/pill with crisp pixel digits) directly
 //! onto the 32×32 RGBA tray icon and updates the tooltip whenever unread counts or connection
 //! state change, deduplicating OS icon updates so idle ticks allocate nothing.
 
+#[cfg(not(target_os = "linux"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(not(target_os = "linux"))]
 use std::sync::Mutex;
 use std::time::Duration;
 
+#[cfg(not(target_os = "linux"))]
 use tokio::sync::broadcast;
+#[cfg(not(target_os = "linux"))]
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+#[cfg(not(target_os = "linux"))]
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+#[cfg(not(target_os = "linux"))]
 use crate::backend::BackendEvent;
 
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../../icons/32x32.png");
 
+#[cfg(not(target_os = "linux"))]
 const MENU_ID_OPEN: &str = "zalo-tray-open";
+#[cfg(not(target_os = "linux"))]
 const MENU_ID_PAUSE: &str = "zalo-tray-pause";
+#[cfg(not(target_os = "linux"))]
 const MENU_ID_QUIT: &str = "zalo-tray-quit";
 
 /// Backstop for tray Quit. The UI's normal quit (flush core, exit event loop) finishes well
@@ -47,6 +57,7 @@ pub enum TrayCommand {
 
 /// Handle keeping the OS system tray icon alive until dropped, with cached base RGBA pixels
 /// and deduplicated badge/tooltip updates.
+#[cfg(not(target_os = "linux"))]
 pub struct TrayHandle {
     icon: TrayIcon,
     base_rgba: Vec<u8>,
@@ -57,6 +68,7 @@ pub struct TrayHandle {
     last_tooltip: Mutex<String>,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl TrayHandle {
     /// Updates the system tray tooltip (supported on Windows / macOS).
     pub fn set_tooltip(&self, tooltip: &str) {
@@ -273,15 +285,8 @@ fn glyph_3x5(ch: char) -> [u8; 5] {
 ///
 /// Gracefully returns `None` on headless Linux / CI environments where no display server
 /// or AppIndicator runtime is available.
+#[cfg(not(target_os = "linux"))]
 pub fn spawn_system_tray(event_tx: broadcast::Sender<BackendEvent>) -> Option<TrayHandle> {
-    #[cfg(target_os = "linux")]
-    {
-        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            tracing::info!("Headless Linux detected; skipping system tray initialization");
-            return None;
-        }
-    }
-
     let (base_rgba, width, height) = match load_base_tray_rgba() {
         Ok(v) => v,
         Err(err) => {
@@ -374,6 +379,244 @@ pub fn spawn_system_tray(event_tx: broadcast::Sender<BackendEvent>) -> Option<Tr
     })
 }
 
+#[cfg(target_os = "linux")]
+pub use linux::{spawn_system_tray, TrayHandle};
+
+#[cfg(target_os = "linux")]
+mod linux {
+    //! Linux tray: a `ksni` StatusNotifierItem served from a dedicated thread with its own
+    //! single-threaded Tokio runtime. `TrayHandle` is a cheap `Send` channel sender, so it can
+    //! be driven from any thread or async task (unlike GTK-based `tray-icon`, which needs a GTK
+    //! main loop that neither the daemon nor GPUI runs on Linux). Shows natively on KDE,
+    //! XFCE, Cinnamon, etc., and on GNOME with the AppIndicator extension.
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use ksni::menu::{MenuItem, StandardItem};
+    use ksni::TrayMethods;
+    use tokio::sync::{broadcast, mpsc};
+
+    use super::{
+        format_tray_tooltip, load_base_tray_rgba, render_badged_tray_rgba, spawn_exit_watchdog,
+        TrayCommand, TRAY_QUIT_DEADLINE,
+    };
+    use crate::backend::BackendEvent;
+
+    enum TrayUpdate {
+        Tooltip(String),
+        Icon(Vec<u8>),
+    }
+
+    /// Handle keeping the StatusNotifierItem alive until dropped (dropping closes the channel,
+    /// which shuts the tray service down), with deduplicated badge/tooltip updates.
+    pub struct TrayHandle {
+        tx: mpsc::UnboundedSender<TrayUpdate>,
+        base_rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+        last_badge: AtomicUsize,
+        last_tooltip: Mutex<String>,
+    }
+
+    impl TrayHandle {
+        /// Updates the tray tooltip.
+        pub fn set_tooltip(&self, tooltip: &str) {
+            if let Ok(mut prev) = self.last_tooltip.lock() {
+                if prev.as_str() == tooltip {
+                    return;
+                }
+                *prev = tooltip.to_string();
+            }
+            let _ = self.tx.send(TrayUpdate::Tooltip(tooltip.to_string()));
+        }
+
+        /// Updates both the tray icon's unread badge and tooltip, skipping updates when unchanged.
+        pub fn update_status(&self, unread: usize, state_note: Option<&str>) {
+            let tooltip = format_tray_tooltip(unread, state_note);
+            self.set_tooltip(&tooltip);
+
+            let bucket = unread.min(100);
+            if self.last_badge.swap(bucket, Ordering::Relaxed) == bucket {
+                return;
+            }
+            let rgba = render_badged_tray_rgba(&self.base_rgba, self.width, self.height, unread);
+            let _ = self.tx.send(TrayUpdate::Icon(rgba_to_argb(&rgba)));
+        }
+    }
+
+    /// Converts straight RGBA8 pixels to the ARGB32 (network byte order) the SNI spec expects.
+    pub(super) fn rgba_to_argb(rgba: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(rgba.len());
+        for px in rgba.chunks_exact(4) {
+            out.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
+        }
+        out
+    }
+
+    struct ZaloTray {
+        argb: Vec<u8>,
+        width: i32,
+        height: i32,
+        tooltip: String,
+        events: broadcast::Sender<BackendEvent>,
+    }
+
+    impl ZaloTray {
+        fn send(&self, cmd: TrayCommand) {
+            if cmd == TrayCommand::Quit {
+                spawn_exit_watchdog(TRAY_QUIT_DEADLINE);
+            }
+            let _ = self.events.send(BackendEvent::TrayAction(cmd));
+        }
+    }
+
+    impl ksni::Tray for ZaloTray {
+        fn id(&self) -> String {
+            "zalom3ui".into()
+        }
+
+        fn title(&self) -> String {
+            "Zalỏ".into()
+        }
+
+        fn category(&self) -> ksni::Category {
+            ksni::Category::Communications
+        }
+
+        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+            vec![ksni::Icon {
+                width: self.width,
+                height: self.height,
+                data: self.argb.clone(),
+            }]
+        }
+
+        fn tool_tip(&self) -> ksni::ToolTip {
+            ksni::ToolTip {
+                title: self.tooltip.clone(),
+                ..Default::default()
+            }
+        }
+
+        fn activate(&mut self, _x: i32, _y: i32) {
+            self.send(TrayCommand::ShowWindow);
+        }
+
+        fn menu(&self) -> Vec<MenuItem<Self>> {
+            vec![
+                StandardItem {
+                    label: "Open Zalỏ".into(),
+                    activate: Box::new(|t: &mut Self| t.send(TrayCommand::ShowWindow)),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Pause / Resume".into(),
+                    activate: Box::new(|t: &mut Self| t.send(TrayCommand::TogglePause)),
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+                StandardItem {
+                    label: "Quit".into(),
+                    icon_name: "application-exit".into(),
+                    activate: Box::new(|t: &mut Self| t.send(TrayCommand::Quit)),
+                    ..Default::default()
+                }
+                .into(),
+            ]
+        }
+    }
+
+    /// Registers the StatusNotifierItem and forwards menu/click actions into `event_tx`.
+    ///
+    /// Returns `None` on headless sessions, without a D-Bus session bus, or when no
+    /// StatusNotifierWatcher (tray host) is running.
+    pub fn spawn_system_tray(event_tx: broadcast::Sender<BackendEvent>) -> Option<TrayHandle> {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            tracing::info!("Headless Linux detected; skipping system tray initialization");
+            return None;
+        }
+        let (base_rgba, width, height) = match load_base_tray_rgba() {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!("{err}");
+                return None;
+            }
+        };
+        let tray = ZaloTray {
+            argb: rgba_to_argb(&base_rgba),
+            width: width as i32,
+            height: height as i32,
+            tooltip: "Zalỏ".into(),
+            events: event_tx,
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<TrayUpdate>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let spawned = std::thread::Builder::new()
+            .name("zalo-tray".to_string())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("tray runtime: {e}")));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let handle = match tray.spawn().await {
+                        Ok(h) => h,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(()));
+                    while let Some(update) = rx.recv().await {
+                        let applied = handle
+                            .update(|t| match update {
+                                TrayUpdate::Tooltip(tip) => t.tooltip = tip,
+                                TrayUpdate::Icon(argb) => t.argb = argb,
+                            })
+                            .await;
+                        if applied.is_none() {
+                            break;
+                        }
+                    }
+                    handle.shutdown().await;
+                });
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("Failed to start tray thread: {e}");
+            return None;
+        }
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Some(TrayHandle {
+                tx,
+                base_rgba,
+                width,
+                height,
+                last_badge: AtomicUsize::new(0),
+                last_tooltip: Mutex::new("Zalỏ".to_string()),
+            }),
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    "System tray unavailable ({err}). On GNOME, install/enable the AppIndicator \
+                     extension (gnome-shell-extension-appindicator); continuing without tray"
+                );
+                None
+            }
+            Err(_) => {
+                tracing::warn!("System tray registration timed out; continuing without tray");
+                None
+            }
+        }
+    }
+}
+
 #[repr(C)]
 #[allow(dead_code)]
 struct FlashWInfo {
@@ -426,6 +669,8 @@ mod tests {
     fn embedded_tray_icon_decodes_cleanly() {
         let (rgba, w, h) = load_base_tray_rgba().expect("embedded icon decodes");
         assert_eq!((w, h), (32, 32));
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        #[cfg(not(target_os = "linux"))]
         assert!(Icon::from_rgba(rgba, w, h).is_ok());
     }
 
@@ -455,8 +700,17 @@ mod tests {
                 });
             assert!(has_red, "unread={count} missing red badge");
             assert!(has_white_glyph, "unread={count} missing white digit pixels");
+            assert_eq!(badged.len(), (w * h * 4) as usize);
+            #[cfg(not(target_os = "linux"))]
             assert!(Icon::from_rgba(badged, w, h).is_ok());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rgba_is_converted_to_sni_argb() {
+        let argb = super::linux::rgba_to_argb(&[0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(argb, vec![0x44, 0x11, 0x22, 0x33, 0xDD, 0xAA, 0xBB, 0xCC]);
     }
 
     #[test]
