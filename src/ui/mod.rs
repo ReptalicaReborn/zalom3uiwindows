@@ -1520,8 +1520,8 @@ fn root_layers(
         root = root.child(
             div()
                 .absolute()
-                .top(px(10.0))
-                .right(px(10.0))
+                .top(px(68.0))
+                .right(px(12.0))
                 .px(px(10.0))
                 .py(px(4.0))
                 .rounded_full()

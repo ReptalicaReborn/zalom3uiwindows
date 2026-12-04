@@ -85,11 +85,85 @@ pub enum MessageDisplayItem {
     Album(Vec<usize>),
 }
 
+/// Returns the user-authored caption for a frameless photo/GIF/video message, stripping synthetic
+/// `zalo-server` placeholders like `"[Photo]"`, `"[Video]"`, `"[GIF]"`, or local device URIs.
+pub fn effective_media_caption(msg: &ChatMessage) -> Option<String> {
+    if let Some(clean) = zalo_server::types::sanitize_caption(&msg.text) {
+        if !clean.starts_with("[Photo] ")
+            && !clean.starts_with("[Video] ")
+            && !clean.starts_with("[GIF] ")
+        {
+            return Some(clean);
+        }
+    }
+    msg.attachment
+        .as_ref()
+        .filter(|a| matches!(a.kind.as_deref(), Some("photo" | "gif" | "video")))
+        .and_then(|a| a.title.as_deref())
+        .and_then(zalo_server::types::sanitize_caption)
+}
+
+/// Returns the body text to render below a regular (non-frameless) attachment card, suppressing
+/// synthetic `zalo-server` preview labels (`"[Voice message]"`, `"[File]"`, `"[Poll] ..."`,
+/// `"[Link] ..."`, `"[Call] ..."`, etc.) when the rich card itself is already displayed.
+pub fn effective_attachment_body_text(msg: &ChatMessage) -> Option<String> {
+    let trimmed = msg.text.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Some(att) = msg.attachment.as_ref() else {
+        return Some(trimmed.to_string());
+    };
+    let kind = att.kind.as_deref().unwrap_or("");
+    let is_rich_card = matches!(
+        kind,
+        "photo"
+            | "gif"
+            | "video"
+            | "sticker"
+            | "voice"
+            | "file"
+            | "link"
+            | "embed"
+            | "contact"
+            | "location"
+            | "call"
+            | "poll"
+    );
+    if !is_rich_card {
+        return Some(trimmed.to_string());
+    }
+    let clean = zalo_server::types::sanitize_caption(trimmed)?;
+    let synthetic_prefix = match kind {
+        "poll" => clean.starts_with("[Poll] "),
+        "link" | "embed" => clean.starts_with("[Link] "),
+        "file" => clean.starts_with("[File] "),
+        "call" => clean.starts_with("[Call] "),
+        "voice" => clean.starts_with("[Voice"),
+        "location" => clean.starts_with("[Location] "),
+        "contact" => clean.starts_with("[Contact] "),
+        "photo" => clean.starts_with("[Photo] "),
+        "video" => clean.starts_with("[Video] "),
+        "gif" => clean.starts_with("[GIF] "),
+        _ => false,
+    };
+    if synthetic_prefix {
+        return None;
+    }
+    if att.title.as_deref().is_some_and(|t| t.trim() == clean)
+        || att.href.as_deref().is_some_and(|h| h.trim() == clean)
+    {
+        return None;
+    }
+    Some(clean)
+}
+
 /// Returns true when a message is eligible to be merged into a multi-photo album grid bubble:
-/// non-recalled, no caption text, no reply quote, and a `kind == "photo"` attachment with an image URL.
+/// non-recalled, no real caption text (synthetic `"[Photo]"` placeholders are ignored), no reply
+/// quote, and a `kind == "photo"` attachment with an image URL.
 pub fn is_album_photo_candidate(msg: &ChatMessage) -> bool {
     !msg.recalled
-        && msg.text.trim().is_empty()
+        && effective_media_caption(msg).is_none()
         && msg.quote.is_none()
         && msg.attachment.as_ref().is_some_and(|a| {
             a.kind.as_deref() == Some("photo") && a.display_image_url().is_some()
@@ -1854,7 +1928,8 @@ fn bubble(
             c = c.child(header);
         }
 
-        let caption = msg.text.trim();
+        let caption_opt = effective_media_caption(msg);
+        let caption = caption_opt.as_deref().unwrap_or("");
         let has_caption = !caption.is_empty();
         let img_radius = Radius {
             top_left: if has_header { 0.0 } else { radius.top_left },
@@ -1992,7 +2067,8 @@ fn bubble(
                 )),
             );
         }
-        let body_text = msg.text.trim_end();
+        let body_opt = effective_attachment_body_text(msg);
+        let body_text = body_opt.as_deref().unwrap_or("");
         if body_text.is_empty() {
             inner = inner.child(div().w_full().flex().justify_end().child(footer));
         } else {
@@ -3341,5 +3417,64 @@ mod tests {
         assert!((compute_anchor_bottom_relative_y(0, 10) - 1.0).abs() < 1e-5);
         assert!((compute_anchor_bottom_relative_y(5, 11) - 0.5).abs() < 1e-5);
         assert!((compute_anchor_bottom_relative_y(0, 1) - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn placeholder_captions_strip_and_allow_album_grouping() {
+        let base = 1_700_000_000_000i64;
+        let mut p1 = photo_msg("p1", "u1", false, base);
+        p1.text = "[Photo]".to_string();
+        p1.attachment.as_mut().unwrap().title = None;
+        let mut p2 = photo_msg("p2", "u1", false, base + 1_000);
+        p2.text = "[Photo]".to_string();
+        p2.attachment.as_mut().unwrap().title = None;
+        let mut p3 = photo_msg("p3", "u1", false, base + 2_000);
+        p3.text = "10,900 ip15 zin all ạ".to_string();
+
+        assert_eq!(effective_media_caption(&p1), None);
+        assert_eq!(effective_media_caption(&p2), None);
+        assert_eq!(
+            effective_media_caption(&p3).as_deref(),
+            Some("10,900 ip15 zin all ạ")
+        );
+
+        let msgs = vec![p1, p2, p3];
+        let flags = compute_bubble_grouping(&msgs);
+        let items = group_messages_for_display(&msgs, &flags, true);
+        assert_eq!(
+            items,
+            vec![
+                MessageDisplayItem::Album(vec![0, 1]),
+                MessageDisplayItem::Single(2),
+            ]
+        );
+
+        // Synthetic labels under rendered rich cards are suppressed, while real text stays.
+        let mut voice = text_msg("v1", "[Voice message]", base + 3_000);
+        voice.attachment = Some(Attachment {
+            kind: Some("voice".to_string()),
+            href: Some("https://cdn.example/v.m4a".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(effective_attachment_body_text(&voice), None);
+
+        let mut poll = text_msg("pl1", "[Poll] Ăn trưa gì?", base + 4_000);
+        poll.attachment = Some(Attachment {
+            kind: Some("poll".to_string()),
+            title: Some("Ăn trưa gì?".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(effective_attachment_body_text(&poll), None);
+
+        let mut link = text_msg("l1", "Check this out!", base + 5_000);
+        link.attachment = Some(Attachment {
+            kind: Some("link".to_string()),
+            href: Some("https://example.com".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            effective_attachment_body_text(&link).as_deref(),
+            Some("Check this out!")
+        );
     }
 }
