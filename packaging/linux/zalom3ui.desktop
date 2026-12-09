@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Zalỏ
+GenericName=Zalo Messenger
+Comment=Native Material 3 Expressive Zalo desktop client (unofficial)
+Exec=zalom3ui %U
+Icon=zalom3ui
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=zalo;chat;messenger;
+StartupWMClass=zalom3ui
+SingleMainWindow=true
