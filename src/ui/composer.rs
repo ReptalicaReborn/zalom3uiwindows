@@ -23,7 +23,7 @@ use crate::ui::icons::{
 };
 use crate::ui::motion::{self, Motion};
 use crate::ui::runtime::InputOptions;
-use crate::ui::theme::{Color, M3Palette};
+use crate::ui::theme::{elevation_shadow, Color, M3Palette};
 use crate::ui::typography as ty;
 use crate::ui::widgets::{self, col, hscroll_area, pressable, row, scroll_area};
 use crate::ui::{ComposerPanel, Message, ZaloApp};
@@ -244,6 +244,49 @@ pub fn view_composer(
             .into_any_element();
     }
 
+    // Live upload progress bar driven by `upload_progress` WebSocket events.
+    if let Some(up) = app.upload_progress_by_thread.get(&key) {
+        let frac = if up.total > 0 {
+            (up.sent as f32 / up.total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let pct = (frac * 100.0).round() as u32;
+        let label = if up.total > 0 {
+            format!(
+                "Uploading… {} / {} ({pct}%)",
+                crate::utils::format_bytes(up.sent.min(i64::MAX as u64) as i64),
+                crate::utils::format_bytes(up.total.min(i64::MAX as u64) as i64)
+            )
+        } else {
+            "Uploading…".to_string()
+        };
+        stack = stack.child(
+            col()
+                .w_full()
+                .px(px(16.0))
+                .pt(px(8.0))
+                .pb(px(4.0))
+                .gap(px(4.0))
+                .child(ty::label_small(label).text_color(p.on_surface_variant))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(p.surface_container_highest)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui_kit::relative(frac))
+                                .rounded_full()
+                                .bg(p.primary),
+                        ),
+                ),
+        );
+    }
+
     // `@mention` suggestions in groups.
     if is_group {
         if let Some(at_pos) = app.composer_text.rfind('@') {
@@ -265,7 +308,10 @@ pub fn view_composer(
                                     format!("mention-{}", m.id),
                                     p,
                                     motion,
-                                    Message::InsertMention { name: m.name.clone() },
+                                    Message::InsertMention {
+                                        uid: m.id.clone(),
+                                        name: m.name.clone(),
+                                    },
                                     cx,
                                 )
                                 .flex()
@@ -445,7 +491,16 @@ pub fn view_composer(
             window,
             cx,
         );
-        let mut pill = col().flex_1().min_w(px(0.0)).rounded(px(24.0)).bg(p.surface_container_high);
+        let mut pill = col()
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .rounded(px(24.0))
+            .bg(p.surface_container_high);
+        if !p.dark {
+            // Light theme: a hairline lift so the pill separates from the chat background.
+            pill = pill.shadow(elevation_shadow(p, 1));
+        }
         if reply_presence.should_render() {
             let shown = app.reply_to.clone().or_else(|| reply_snapshot.read(cx).clone());
             if let Some(reply) = shown {
@@ -778,7 +833,7 @@ fn drawer_panel(
                     .items_center()
                     .justify_center()
                     .on_click_msg(Message::AppendEmoji(em.to_string()), cx)
-                    .child(div().text_size(px(24.0)).child(*em));
+                    .child(ty::styled(*em, 24.0, ty::REGULAR, 30.0));
                 grid = grid.child(rise_staggered(cell, format!("emoji-in-{i}"), i, motion));
             }
             composer_drawer(

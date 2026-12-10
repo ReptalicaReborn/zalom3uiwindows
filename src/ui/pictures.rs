@@ -20,7 +20,11 @@ use std::time::{Duration, Instant};
 use gpui_kit::{RenderImage, Window};
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
-use image::{AnimationDecoder, DynamicImage, Frame, Frames, ImageFormat, RgbaImage};
+use image::metadata::Orientation;
+use image::{
+    AnimationDecoder, DynamicImage, Frame, Frames, ImageDecoder, ImageFormat, ImageReader,
+    RgbaImage,
+};
 
 /// A decoded picture, ready for `img(ImageSource::Render(..))`.
 pub type Picture = Arc<RenderImage>;
@@ -99,17 +103,40 @@ fn decode_with(bytes: &[u8], max_side: u32, limits: AnimationLimits) -> Option<D
 }
 
 fn decode_still(bytes: &[u8], format: ImageFormat, max_side: u32) -> Option<Decoded> {
-    let image = image::load_from_memory_with_format(bytes, format).ok()?;
+    // Decode via `ImageReader::into_decoder` so EXIF orientation (e.g. phone portrait photos
+    // stored sideways with Orientation 6/8) is respected instead of showing rotated/wrong-aspect.
+    let mut image = if let Ok(mut decoder) =
+        ImageReader::with_format(Cursor::new(bytes), format).into_decoder()
+    {
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let mut img = DynamicImage::from_decoder(decoder).ok()?;
+        img.apply_orientation(orientation);
+        img
+    } else {
+        image::load_from_memory_with_format(bytes, format).ok()?
+    };
     let source_size = (image.width(), image.height());
     let scaled = source_size.0.max(source_size.1) > max_side;
-    let image: DynamicImage = if scaled {
+    if scaled {
         // Box-filtered integer downscale: fast, and sharp enough for large reductions.
-        image.thumbnail(max_side, max_side)
-    } else {
-        image
-    };
+        image = image.thumbnail(max_side, max_side);
+    }
     let buffer = to_bgra(image.into_rgba8());
     Some(finish(vec![Frame::new(buffer)], source_size, max_side, scaled))
+}
+
+/// Scales `(src_w, src_h)` to fit completely inside `(max_w, max_h)` without cropping or
+/// stretching, preserving the exact aspect ratio.
+pub fn fit_in_box(src_w: u32, src_h: u32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let max_w = max_w.max(1.0);
+    let max_h = max_h.max(1.0);
+    if src_w == 0 || src_h == 0 {
+        return (max_w, max_h);
+    }
+    let sw = src_w as f32;
+    let sh = src_h as f32;
+    let scale = (max_w / sw).min(max_h / sh);
+    ((sw * scale).max(1.0), (sh * scale).max(1.0))
 }
 
 /// The frames of an animation, scaled down; `None` for a single frame (decode it as a still), a
@@ -510,5 +537,26 @@ mod tests {
         assert_eq!(store.bytes(), 1000);
         assert_eq!(store.to_release.len(), 1);
         assert!(!store.needs_fetch("a", VIEWER_MAX_SIDE));
+    }
+
+    #[test]
+    fn fit_in_box_preserves_aspect_without_overflow_for_16_9_and_9_16() {
+        // 16:9 photo in a wide 1120x500 lightbox stage: constrained by height (500px), not width.
+        let (w, h) = fit_in_box(1920, 1080, 1120.0, 500.0);
+        assert!(w <= 1120.01 && h <= 500.01);
+        assert!((h - 500.0).abs() < 0.5);
+        assert!(((w / h) - (16.0 / 9.0)).abs() < 0.01);
+
+        // 9:16 portrait photo in a wide 1120x500 stage: height = 500, width ≈ 281.25 (never cropped).
+        let (pw, ph) = fit_in_box(1080, 1920, 1120.0, 500.0);
+        assert!(pw <= 1120.01 && ph <= 500.01);
+        assert!((ph - 500.0).abs() < 0.5);
+        assert!(((pw / ph) - (9.0 / 16.0)).abs() < 0.01);
+
+        // 16:9 photo in a narrow 380x600 stage: constrained by width (380px).
+        let (nw, nh) = fit_in_box(1920, 1080, 380.0, 600.0);
+        assert!((nw - 380.0).abs() < 0.5);
+        assert!(nh <= 600.01);
+        assert!(((nw / nh) - (16.0 / 9.0)).abs() < 0.01);
     }
 }

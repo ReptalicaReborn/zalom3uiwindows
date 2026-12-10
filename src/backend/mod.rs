@@ -6,6 +6,7 @@
 
 pub mod backup;
 pub mod call_media;
+pub mod camera;
 pub mod core_manager;
 pub mod daemon;
 pub mod daemon_client;

@@ -73,9 +73,9 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
-# Windows Hello for the app lock (UserConsentVerifier), parented to the app window. The same
-# `windows` / `raw-window-handle` versions GPUI already builds.
-windows = { version = "0.62", features = ["Foundation", "Security_Credentials_UI", "Win32_Foundation", "Win32_System_WinRT"] }
+# Windows Hello for the app lock (UserConsentVerifier) + Media Foundation webcam capture for
+# video calls. The same `windows` / `raw-window-handle` versions GPUI already builds.
+windows = { version = "0.62", features = ["Foundation", "Security_Credentials_UI", "Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_WinRT"] }
 windows-future = "0.3"
 
 [target.'cfg(windows)'.build-dependencies]

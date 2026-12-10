@@ -122,18 +122,24 @@ pub fn view_call_overlay(
     if want_video {
         if let Some((w, h, rgba)) = app.call_video_frame.as_ref() {
             if let Some(image) = video_image(window, *w, *h, rgba) {
+                let (fit_w, fit_h) = crate::ui::pictures::fit_in_box(*w, *h, 480.0, 320.0);
                 content = content.child(
                     div()
                         .w_full()
                         .max_w(px(480.0))
                         .h(px(320.0))
                         .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .rounded(px(22.0))
                         .overflow_hidden()
                         .bg(hex(0x0B0B0D))
                         .child(
                             img(ImageSource::Render(image))
-                                .size_full()
+                                .w(px(fit_w.round()))
+                                .h(px(fit_h.round()))
+                                .flex_none()
                                 .object_fit(ObjectFit::Contain),
                         ),
                 );
@@ -260,7 +266,7 @@ pub fn view_call_overlay(
                 .child(answer_button)
                 .with_animation(
                     "call-answer-bob",
-                    Animation::new(Duration::from_millis(1100)).repeat(),
+                    Animation::new(Duration::from_millis(1100)).repeat().with_max_fps(30.0),
                     |el, t| {
                         let wave = (t * std::f32::consts::TAU).sin();
                         el.relative().top(px(-4.0 * wave))
@@ -451,34 +457,34 @@ fn pulse_hero(avatar_el: AnyElement, strong: bool, p: &M3Palette, motion: Motion
         .items_center()
         .justify_center();
     if !motion.reduced {
+        // One animation draws all three rings so they share a single (capped) frame timer;
+        // separate capped animations each wake the window on their own unaligned schedule.
         let cycle = if strong { 2400 } else { 3200 };
-        for k in 0..3 {
-            let color = p.primary;
-            hero = hero.child(
-                div()
-                    .absolute()
-                    .inset(px(0.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .rounded_full()
-                            .bg(color.alpha(0.0))
-                            .with_animation(
-                                SharedString::from(format!("call-ring-{k}")),
-                                Animation::new(Duration::from_millis(cycle)).repeat(),
-                                move |el, t| {
-                                    let ph = (t + k as f32 / 3.0).fract();
-                                    let e = 1.0 - (1.0 - ph).powi(2);
-                                    let size = AVATAR + (PULSE_BOX - AVATAR) * e;
-                                    let alpha = (1.0 - ph) * if strong { 0.30 } else { 0.18 };
-                                    el.size(px(size)).bg(color.alpha(alpha))
-                                },
-                            ),
-                    ),
-            );
-        }
+        let color = p.primary;
+        hero = hero.child(
+            div()
+                .absolute()
+                .inset(px(0.0))
+                .with_animation(
+                    "call-rings",
+                    Animation::new(Duration::from_millis(cycle)).repeat().with_max_fps(30.0),
+                    move |el, t| {
+                        el.children((0..3).map(|k| {
+                            let ph = (t + k as f32 / 3.0).fract();
+                            let e = 1.0 - (1.0 - ph).powi(2);
+                            let size = AVATAR + (PULSE_BOX - AVATAR) * e;
+                            let alpha = (1.0 - ph) * if strong { 0.30 } else { 0.18 };
+                            div()
+                                .absolute()
+                                .inset(px(0.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(div().rounded_full().size(px(size)).bg(color.alpha(alpha)))
+                        }))
+                    },
+                ),
+        );
     }
     hero.child(avatar_el)
 }

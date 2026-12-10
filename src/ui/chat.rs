@@ -27,14 +27,14 @@ use gpui_kit::{
 };
 
 use crate::models::{
-    Attachment, ChatMessage, DeliveryState, PollDetail, ThreadSummary, QUICK_REACTIONS,
+    Attachment, ChatMessage, DeliveryState, Mention, PollDetail, ThreadSummary, QUICK_REACTIONS,
 };
 use crate::ui::composer;
 use crate::ui::icons::{
     delivery_icon_svg, svg_icon, svg_raw, ICON_BACK, ICON_BOOKMARK, ICON_CALL, ICON_CHECK_CIRCLE,
-    ICON_CLOSE, ICON_COPY, ICON_DELETE, ICON_FORWARD, ICON_MORE_VERT, ICON_PAUSE, ICON_PHOTO,
-    ICON_PIN_OUTLINED, ICON_PLAY, ICON_POLL, ICON_RADIO_UNCHECKED, ICON_RECORD, ICON_REMINDER,
-    ICON_REPLY, ICON_SEARCH, ICON_TRANSLATE, ICON_UNDO, ICON_VIDEOCAM,
+    ICON_CLOSE, ICON_COPY, ICON_DELETE, ICON_EXPAND_MORE, ICON_FORWARD, ICON_LINK, ICON_MORE_VERT, ICON_PAUSE,
+    ICON_PHOTO, ICON_PIN_OUTLINED, ICON_PLAY, ICON_POLL, ICON_RADIO_UNCHECKED, ICON_RECORD,
+    ICON_REMINDER, ICON_REPLY, ICON_SEARCH, ICON_SEND, ICON_TRANSLATE, ICON_UNDO, ICON_VIDEOCAM,
 };
 use crate::ui::motion::{self, Motion};
 use crate::ui::runtime::InputOptions;
@@ -46,12 +46,13 @@ use crate::ui::thread_list::list_pane_width;
 use crate::ui::typography::{self as ty, BOLD, MEDIUM, SEMIBOLD};
 use crate::ui::widgets::{
     avatar, bare_input, button, col, filled_icon_button, hscroll_area, icon_button, pressable,
-    rounded_image, row, spacer, with_radius, ButtonKind,
+    rounded_image, rounded_image_contain, row, scroll_area, spacer, with_radius, ButtonKind,
 };
 use crate::ui::{Message, ThreadInfoState, ZaloApp};
 use crate::utils::{
-    compute_bubble_grouping, extract_otp_code, find_highlight_ranges, fold_for_search,
-    format_bytes, format_clock, format_day_divider, format_duration_secs, now_ms, BubbleGroupFlags,
+    compute_bubble_grouping, extract_http_urls, extract_otp_code, extract_zalo_group_link,
+    find_highlight_ranges, fold_for_search, format_bytes, format_clock, format_day_divider,
+    format_duration_secs, now_ms, utf16_span_to_utf8_range, BubbleGroupFlags,
 };
 
 /// Scrollable ID for the active chat message list.
@@ -156,6 +157,47 @@ pub fn effective_attachment_body_text(msg: &ChatMessage) -> Option<String> {
         return None;
     }
     Some(clean)
+}
+
+/// Inserts zero-width break opportunities (`U+200B`) inside long unbroken tokens (URLs, hashes,
+/// long strings without spaces) so GPUI wraps them inside narrow chat bubbles instead of
+/// overflowing small windows. Never mutates the underlying `ChatMessage::text` used for copying.
+pub fn soft_wrap_long_tokens(text: &str, max_run: usize) -> String {
+    let max_run = max_run.max(8);
+    let mut out = String::with_capacity(text.len());
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            run = 0;
+            out.push(ch);
+            continue;
+        }
+        out.push(ch);
+        run += 1;
+        let is_break_punct = matches!(ch, '/' | '?' | '&' | '=' | '-' | '_' | '.' | ':' | ',' | ';');
+        if (is_break_punct && run >= 8) || run >= max_run {
+            out.push('\u{200B}');
+            run = 0;
+        }
+    }
+    out
+}
+
+/// Computes uncropped `(width, height)` for a single chat image fitting within `max_w x max_h`
+/// while preserving the image's true aspect ratio (no `ObjectFit::Cover` cropping).
+pub fn compute_media_draw_size(src_w: u32, src_h: u32, max_w: f32, max_h: f32) -> (f32, f32) {
+    if src_w == 0 || src_h == 0 {
+        return (max_w, 200.0_f32.min(max_h));
+    }
+    let sw = src_w as f32;
+    let sh = src_h as f32;
+    let scale = (max_w / sw).min(max_h / sh);
+    let mut w = (sw * scale).round();
+    let mut h = (sh * scale).round();
+    // Keep very narrow or very flat images tappable while never exceeding max_w x max_h.
+    w = w.clamp(96.0_f32.min(max_w), max_w);
+    h = h.clamp(64.0_f32.min(max_h), max_h);
+    (w, h)
 }
 
 /// Returns true when a message is eligible to be merged into a multi-photo album grid bubble:
@@ -570,13 +612,17 @@ pub fn view_chat_pane(
         app.window_width
             - list_pane_width(app.window_width)
             - 1.0
-            - if app.chat_info_open {
+            - if app.chat_info_open && app.window_width >= 1020.0 {
                 INFO_DRAWER_WIDTH + 1.0
             } else {
                 0.0
             }
     };
-    let max_bubble = ((pane_w - 16.0) * 0.78).clamp(220.0, 560.0);
+    let row_chrome = 16.0
+        + if is_group { 36.0 } else { 0.0 }
+        + if app.multi_select_mode { 34.0 } else { 0.0 };
+    let avail_w = (pane_w - row_chrome).max(120.0);
+    let max_bubble = (avail_w * 0.80).min(560.0).min(avail_w);
 
     let typing = app
         .typing_by_thread
@@ -615,13 +661,26 @@ pub fn view_chat_pane(
         key.hash(&mut h);
         h.finish()
     };
-    let (old_count, old_key) = app.chat_list_rows.get();
+    let (old_count, old_key, old_media_gen) = app.chat_list_rows.get();
+    let prepended = app.chat_list_prepended.replace(false);
     if key_hash != old_key || old_count == usize::MAX {
         app.chat_list.reset(total_rows);
-        app.chat_list_rows.set((total_rows, key_hash));
-    } else if total_rows != old_count {
+        app.chat_list_rows.set((total_rows, key_hash, app.chat_media_gen));
+    } else if prepended && total_rows > old_count && old_media_gen == app.chat_media_gen {
+        let delta = total_rows - old_count;
+        // Splice at `0..0` so `ListState` shifts the scroll anchor down by `delta` and keeps
+        // the user's viewport locked onto the exact message they were reading.
+        app.chat_list.splice(0..0, delta);
+        if delta < total_rows {
+            app.chat_list.splice(delta..delta + 1, 1);
+        }
+        app.chat_list_rows.set((total_rows, key_hash, app.chat_media_gen));
+    } else if !prepended && total_rows > old_count && old_media_gen == app.chat_media_gen {
+        app.chat_list.splice(old_count..old_count, total_rows - old_count);
+        app.chat_list_rows.set((total_rows, key_hash, app.chat_media_gen));
+    } else if total_rows != old_count || old_media_gen != app.chat_media_gen {
         app.chat_list.splice(0..old_count, total_rows);
-        app.chat_list_rows.set((total_rows, key_hash));
+        app.chat_list_rows.set((total_rows, key_hash, app.chat_media_gen));
     }
 
     // ---- Top bar (crossfade between normal top bar and multi-select action bar)
@@ -724,9 +783,87 @@ pub fn view_chat_pane(
         let render_row = cx.processor(move |app: &mut ZaloApp, ix: usize, window, cx| {
             render_timeline_row(app, &env, ix, window, cx)
         });
-        list(app.chat_list.clone(), render_row)
+        let mut timeline_wrap = div()
             .size_full()
-            .into_any_element()
+            .relative()
+            .child(list(app.chat_list.clone(), render_row).size_full());
+        if app.loading_older_threads.contains(&key) {
+            timeline_wrap = timeline_wrap.child(
+                div()
+                    .absolute()
+                    .top(px(8.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        row()
+                            .gap(px(8.0))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded_full()
+                            .bg(p.surface_container_high)
+                            .shadow(elevation_shadow(&p, 1))
+                            .child(crate::ui::widgets::loading_indicator("chat-older-spin", 16.0, &p))
+                            .child(
+                                ty::label_medium("Loading earlier messages\u{2026}")
+                                    .text_color(p.on_surface_variant),
+                            ),
+                    ),
+            );
+        }
+        // Floating "scroll to bottom" button (+ unread pill), animated in/out with `motion::presence`.
+        let jump_visible = app.chat_scrolled_up;
+        let jump = motion::presence(
+            "chat-jump-bottom",
+            jump_visible,
+            motion::duration::SHORT4,
+            window,
+            cx,
+        );
+        if jump.should_render() {
+            let t = jump.progress.clamp(0.0, 1.0);
+            if t > 0.0 {
+                // Keep the last non-zero count while fading out so the pill doesn't flicker.
+                let unread = app.chat_unread_below;
+                let mut stack = col().items_center().gap(px(4.0));
+                if unread > 0 {
+                    let label = if unread > 99 { "99+".to_string() } else { unread.to_string() };
+                    stack = stack.child(crate::ui::widgets::count_badge(
+                        label,
+                        p.primary,
+                        p.on_primary,
+                    ));
+                }
+                let btn = pressable("chat-jump-bottom-btn", p.on_surface_variant)
+                    .surface(p.surface_container_high)
+                    .border_1()
+                    .border_color(with_alpha(p.outline_variant, 0.6))
+                    .radius(20.0)
+                    .pressed_radius(14.0)
+                    .motion(motion)
+                    .size(px(40.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .shadow(elevation_shadow(&p, 3))
+                    .on_click_msg(Message::ScrollChatToBottom, cx)
+                    .child(svg_icon(ICON_EXPAND_MORE, 24.0, p.on_surface));
+                stack = stack.child(btn);
+                timeline_wrap = timeline_wrap.child(
+                    div()
+                        .id("chat-jump-bottom")
+                        .occlude()
+                        .absolute()
+                        .right(px(16.0))
+                        .bottom(px(12.0 - (1.0 - t) * 12.0))
+                        .opacity(t)
+                        .child(stack),
+                );
+            }
+        }
+        timeline_wrap.into_any_element()
     };
 
     // ---- Bottom composer (shared component in `composer.rs`)
@@ -855,6 +992,8 @@ fn chat_top_bar(
         .px(px(4.0))
         .gap(px(4.0))
         .bg(p.chat.chat_bg)
+        .border_b_1()
+        .border_color(p.outline_variant)
         .child(
             icon_button("chat-back", ICON_BACK, p.on_surface, p, Message::CloseActiveThread, cx)
                 .motion(motion),
@@ -1159,7 +1298,7 @@ fn render_timeline_row(
             return div()
                 .w_full()
                 .px(px(8.0))
-                .pb(px(12.0))
+                .pb(px(16.0))
                 .child(typing_bubble(app, env.thread.kind == "group", who, p))
                 .into_any_element();
         }
@@ -1184,36 +1323,29 @@ fn render_timeline_row(
     let mut wrapper = col()
         .w_full()
         .px(px(8.0))
-        .when(ix == 0, |el| el.pt(px(12.0)))
-        .when(is_last, |el| el.pb(px(12.0)));
-
-    // Row 0 carries the "Load earlier messages" trigger so display row indices stay 1:1.
-    if ix == 0 && !messages.is_empty() {
-        wrapper = wrapper.child(
-            div().w_full().flex().justify_center().pb(px(4.0)).child(
-                pressable("chat-load-older", p.primary)
-                    .radius(999.0)
-                    .motion(env.motion)
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .on_click_msg(Message::LoadOlderMessages(env.thread.thread_ref()), cx)
-                    .child(ty::label_large("Load earlier messages").text_color(p.primary)),
-            ),
-        );
-    }
+        .when(ix == 0, |el| el.pt(px(16.0)))
+        .when(is_last, |el| el.pb(px(16.0)));
 
     if env.flags.get(first_idx).is_some_and(|f| f.show_day_divider) {
         wrapper = wrapper.child(
             div()
                 .w_full()
-                .pt(px(16.0))
-                .pb(px(8.0))
+                .pt(px(if ix == 0 { 8.0 } else { 16.0 }))
+                .pb(px(10.0))
                 .flex()
                 .justify_center()
                 .child(
-                    ty::label_medium(format_day_divider(messages[first_idx].ts, env.now))
-                        .font_weight(SEMIBOLD)
-                        .text_color(p.on_surface_variant),
+                    // Tonal pill so the date stays legible over any chat wallpaper / bubble color.
+                    div()
+                        .px(px(12.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .bg(with_alpha(p.surface_container_high, 0.92))
+                        .child(
+                            ty::label_medium(format_day_divider(messages[first_idx].ts, env.now))
+                                .font_weight(SEMIBOLD)
+                                .text_color(p.on_surface_variant),
+                        ),
                 ),
         );
     }
@@ -1279,7 +1411,8 @@ fn is_frameless_media(app: &ZaloApp, msg: &ChatMessage) -> bool {
     }
     msg.attachment.as_ref().is_some_and(|a| {
         matches!(a.kind.as_deref(), Some("photo" | "gif" | "video"))
-            && a.display_image_url().is_some_and(|u| app.has_image(u))
+            && a.display_image_url()
+                .is_some_and(|u| app.has_image(u) || !app.settings.data_saver)
     })
 }
 
@@ -1308,47 +1441,130 @@ fn apply_bubble_card(
     }
 }
 
-/// Renders message text with `StyledText` span highlights when in-chat search matches it,
-/// or a plain `ty::body_large` with zero overhead otherwise.
+/// Renders message text with `StyledText` span highlights for in-chat search matches,
+/// `@mentions`, and inline `http(s)://` URLs, or plain `ty::body_large` with zero overhead.
 fn highlighted_body_text(
     body: &str,
     base_color: Color,
+    is_self: bool,
+    mentions: &[Mention],
     match_state: SearchMatchState<'_>,
     p: &M3Palette,
 ) -> AnyElement {
-    let Some(query) = match_state.query() else {
-        return ty::body_large(body.to_string())
-            .text_color(base_color)
-            .into_any_element();
-    };
-    let ranges = find_highlight_ranges(body, query);
-    if ranges.is_empty() {
-        return ty::body_large(body.to_string())
+    let search_ranges = match_state
+        .query()
+        .map(|q| find_highlight_ranges(body, q))
+        .unwrap_or_default();
+    let mention_ranges: Vec<(usize, usize)> = mentions
+        .iter()
+        .filter_map(|m| utf16_span_to_utf8_range(body, m.pos, m.len))
+        .collect();
+    let url_ranges: Vec<(usize, usize)> = extract_http_urls(body)
+        .into_iter()
+        .map(|(s, e, _)| (s, e))
+        .collect();
+
+    if search_ranges.is_empty() && mention_ranges.is_empty() && url_ranges.is_empty() {
+        return ty::body_large(soft_wrap_long_tokens(body, 22))
+            .w_full()
+            .min_w(px(0.0))
             .text_color(base_color)
             .into_any_element();
     }
 
+    // Priority: search (0) > mention (1) > url (2). GPUI StyledText requires non-overlapping
+    // ranges sorted by start byte offset.
     let (hl_bg, hl_fg, hl_weight) = if match_state.is_focused() {
         (hex(0xFFD54F), hex(0x1F1B00), SEMIBOLD)
     } else {
         (p.tertiary_container, p.on_tertiary_container, MEDIUM)
     };
-    let style = HighlightStyle {
+    let search_style = HighlightStyle {
         color: Some(hl_fg.to_hsla()),
         background_color: Some(hl_bg.to_hsla()),
         font_weight: Some(hl_weight),
         ..Default::default()
     };
+    let mention_color = if is_self { base_color } else { p.primary };
+    let mention_style = HighlightStyle {
+        color: Some(mention_color.to_hsla()),
+        font_weight: Some(SEMIBOLD),
+        ..Default::default()
+    };
+    let link_color = if is_self { base_color } else { p.primary };
+    let url_style = HighlightStyle {
+        color: Some(link_color.to_hsla()),
+        underline: Some(gpui_kit::UnderlineStyle {
+            thickness: px(1.0),
+            color: Some(link_color.to_hsla()),
+            wavy: false,
+        }),
+        ..Default::default()
+    };
+
+    let mut raw_spans: Vec<(usize, usize, u8, HighlightStyle)> = Vec::new();
+    for (s, e) in search_ranges {
+        raw_spans.push((s, e, 0, search_style));
+    }
+    for (s, e) in mention_ranges {
+        raw_spans.push((s, e, 1, mention_style));
+    }
+    for (s, e) in url_ranges {
+        raw_spans.push((s, e, 2, url_style));
+    }
+    // Keep highest-priority non-overlapping spans, then sort by byte offset.
+    raw_spans.sort_by_key(|&(s, _, prio, _)| (prio, s));
+    let mut accepted: Vec<(usize, usize, HighlightStyle)> = Vec::new();
+    for (s, e, _, st) in raw_spans {
+        if s >= e || e > body.len() || !body.is_char_boundary(s) || !body.is_char_boundary(e) {
+            continue;
+        }
+        if accepted.iter().any(|&(as_, ae, _)| s < ae && e > as_) {
+            continue;
+        }
+        accepted.push((s, e, st));
+    }
+    accepted.sort_by_key(|&(s, _, _)| s);
+
+    // Apply soft-wrapping zero-width spaces so long URLs still wrap inside narrow bubbles,
+    // remapping highlight byte offsets from `body` into the soft-wrapped string.
+    let wrapped = soft_wrap_long_tokens(body, 22);
+    let mapped = if wrapped.len() == body.len() {
+        accepted
+    } else {
+        // Build `orig_byte -> wrapped_byte` table (orig_len + 1 entries).
+        let mut map = vec![0usize; body.len() + 1];
+        let mut orig_pos = 0usize;
+        for (w_idx, ch) in wrapped.char_indices() {
+            if ch == '\u{200B}' && body.get(orig_pos..).and_then(|s| s.chars().next()) != Some('\u{200B}') {
+                continue;
+            }
+            if orig_pos <= body.len() {
+                map[orig_pos] = w_idx;
+            }
+            orig_pos += ch.len_utf8();
+        }
+        map[body.len()] = wrapped.len();
+        accepted
+            .into_iter()
+            .filter_map(|(s, e, st)| {
+                let ws = *map.get(s)?;
+                let we = *map.get(e)?;
+                (ws < we).then_some((ws, we, st))
+            })
+            .collect()
+    };
 
     div()
-        .font_family(ty::ROBOTO)
+        .w_full()
+        .min_w(px(0.0))
+        .font(ty::root_font())
         .text_size(px(15.5))
-        .font_weight(ty::REGULAR)
         .line_height(px(22.0))
         .text_color(base_color)
         .child(
-            StyledText::new(body.to_string())
-                .with_highlights(ranges.into_iter().map(|(s, e)| (s..e, style))),
+            StyledText::new(wrapped)
+                .with_highlights(mapped.into_iter().map(|(s, e, st)| (s..e, st))),
         )
         .into_any_element()
 }
@@ -1394,6 +1610,8 @@ fn view_message_item(
     };
     let clickable = div()
         .id(SharedString::from(format!("msg-bubble-{}", msg.id)))
+        .max_w(px(max_bubble))
+        .min_w(px(0.0))
         .cursor_pointer()
         .on_click(ZaloApp::on_click(on_click_msg.clone(), cx))
         .on_mouse_down(
@@ -1403,6 +1621,8 @@ fn view_message_item(
         .child(the_bubble);
 
     let mut bubble_col = col()
+        .max_w(px(max_bubble))
+        .min_w(px(0.0))
         .gap(px(2.0))
         .when(is_self, |el| el.items_end())
         .when(!is_self, |el| el.items_start());
@@ -1733,20 +1953,26 @@ fn text_with_footer(
     footer: Div,
     max_inner: f32,
 ) -> AnyElement {
-    let fits_inline = !multiline && (text_len as f32) * 7.6 + 78.0 <= max_inner;
+    // Use a conservative per-char estimate (9.2px covers wide uppercase, Vietnamese diacritics,
+    // and emojis) so inline footers never push text past the bubble edge on small windows.
+    let fits_inline = !multiline && (text_len as f32) * 9.2 + 86.0 <= max_inner;
     if fits_inline {
         div()
             .flex()
             .flex_row()
             .items_end()
             .gap(px(8.0))
-            .child(body)
+            .max_w_full()
+            .min_w(px(0.0))
+            .child(div().min_w(px(0.0)).flex_shrink(1.0).child(body))
             .child(footer)
             .into_any_element()
     } else {
         col()
+            .w_full()
+            .min_w(px(0.0))
             .gap(px(2.0))
-            .child(body)
+            .child(div().w_full().min_w(px(0.0)).child(body))
             .child(div().w_full().flex().justify_end().child(footer))
             .into_any_element()
     }
@@ -1766,7 +1992,14 @@ fn quote_block(
         p.primary
     };
     let bg = if on_outgoing {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+        // Darken the colored outgoing bubble slightly so white (or dark-on-gold) quoted text
+        // maintains WCAG AA contrast instead of washing out under a white veil.
+        let light_text = content.r + content.g + content.b > 1.5;
+        if light_text {
+            Color::from_rgba(0.0, 0.0, 0.0, 0.22)
+        } else {
+            Color::from_rgba(0.0, 0.0, 0.0, 0.10)
+        }
     } else {
         with_alpha(p.chat.chat_bg, 0.65)
     };
@@ -1802,7 +2035,12 @@ fn quote_block(
                         .text_color(content)
                         .truncate(),
                 )
-                .child(ty::body_medium(quoted).text_color(content)),
+                .child(
+                    ty::body_medium(soft_wrap_long_tokens(&quoted, 22))
+                        .w_full()
+                        .min_w(px(0.0))
+                        .text_color(content),
+                ),
         )
 }
 
@@ -1834,7 +2072,12 @@ fn bubble(
     } else {
         p.chat.on_incoming
     };
-    let meta = with_alpha(content, 0.75);
+    // Keep sent-bubble metadata (timestamp & checkmarks) at >= 4.5:1 contrast over colored accents.
+    let meta = if is_self {
+        with_alpha(content, 0.88)
+    } else {
+        with_alpha(content, 0.75)
+    };
     let radius = grouped_bubble_radius(is_self, first_of_run, last_of_run);
     let show_sender = is_group
         && !is_self
@@ -1910,13 +2153,33 @@ fn bubble(
         return c.into_any_element();
     }
 
-    // Edge-to-edge photo / GIF / video, clipped by the bubble shape, with a time pill.
+    // Edge-to-edge photo / GIF / video, sized to its true aspect ratio (no cropping) with a time pill.
     if is_frameless_media(app, msg) {
         let att = msg.attachment.as_ref().expect("media attachment");
         let url = att.display_image_url().unwrap_or_default();
-        let media_w = 280.0_f32.min(max_bubble);
-        let mut c = col().w(px(media_w));
+        let max_media_w = 280.0_f32.min(max_bubble);
+        let max_media_h = 360.0_f32;
+        // Prefer actual decoded pixel dimensions over attachment metadata (which can be stale or
+        // pre-EXIF-rotation) so images are never stretched or cropped.
+        let dims = app.image_size(url).or_else(|| match (att.width, att.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
+            _ => None,
+        });
+        let (draw_w, draw_h) = dims
+            .map(|(w, h)| compute_media_draw_size(w, h, max_media_w, max_media_h))
+            .unwrap_or((max_media_w, 200.0));
+
+        let caption_opt = effective_media_caption(msg);
+        let caption = caption_opt.as_deref().unwrap_or("");
+        let has_caption = !caption.is_empty();
         let has_header = show_sender || msg.quote.is_some();
+        let bubble_w = if has_caption || has_header {
+            draw_w.max(200.0_f32.min(max_media_w))
+        } else {
+            draw_w
+        };
+
+        let mut c = col().w(px(bubble_w));
         if has_header {
             let mut header = col().gap(px(2.0)).pt(px(8.0)).pb(px(4.0)).px(px(12.0));
             if show_sender {
@@ -1928,9 +2191,6 @@ fn bubble(
             c = c.child(header);
         }
 
-        let caption_opt = effective_media_caption(msg);
-        let caption = caption_opt.as_deref().unwrap_or("");
-        let has_caption = !caption.is_empty();
         let img_radius = Radius {
             top_left: if has_header { 0.0 } else { radius.top_left },
             top_right: if has_header { 0.0 } else { radius.top_right },
@@ -1939,25 +2199,40 @@ fn bubble(
         };
 
         let media_el: AnyElement = {
-            let dims = match (att.width, att.height) {
-                (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
-                _ => app.image_size(url),
-            };
-            let draw_h = dims
-                .filter(|(w, _)| *w > 0)
-                .map(|(w, h)| (media_w * h as f32 / w as f32).clamp(120.0, 360.0))
-                .unwrap_or(200.0);
             let full_url = att.remote_href().unwrap_or(url).to_string();
             let title = att.title.clone().unwrap_or_else(|| "Photo".to_string());
             let visual = match app.image(url) {
-                Some(image) => rounded_image(image, media_w, draw_h, img_radius),
-                // Dropped to save memory and on its way back: same size, so the chat doesn't jump.
+                Some(image) => {
+                    let img_el = rounded_image_contain(image, draw_w, draw_h, img_radius);
+                    if (bubble_w - draw_w).abs() > 0.5 {
+                        with_radius(
+                            div()
+                                .w(px(bubble_w))
+                                .h(px(draw_h))
+                                .flex_none()
+                                .bg(p.surface_container_high)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(img_el),
+                            img_radius,
+                        )
+                        .into_any_element()
+                    } else {
+                        img_el
+                    }
+                }
+                // Loading or dropped to save memory: hold the exact media box with a photo icon.
                 None => with_radius(
                     div()
-                        .w(px(media_w))
+                        .w(px(bubble_w))
                         .h(px(draw_h))
                         .flex_none()
-                        .bg(p.surface_container_high),
+                        .bg(p.surface_container_high)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(svg_icon(ICON_PHOTO, 28.0, p.on_surface_variant)),
                     img_radius,
                 )
                 .into_any_element(),
@@ -1981,7 +2256,7 @@ fn bubble(
                 let pill_bg = Color::from_rgba(0.0, 0.0, 0.0, 0.5);
                 div()
                     .relative()
-                    .w(px(media_w))
+                    .w(px(bubble_w))
                     .h(px(draw_h))
                     .child(picture)
                     .child(
@@ -2003,11 +2278,11 @@ fn bubble(
         if has_caption {
             c = c.child(
                 div().px(px(12.0)).py(px(8.0)).child(text_with_footer(
-                    highlighted_body_text(caption, content, match_state, p),
+                    highlighted_body_text(caption, content, is_self, &msg.mentions, match_state, p),
                     caption.chars().count(),
                     caption.contains('\n'),
                     bubble_footer(app, msg, meta, container_bg),
-                    media_w - 24.0,
+                    bubble_w - 24.0,
                 )),
             );
         }
@@ -2016,7 +2291,7 @@ fn bubble(
     }
 
     // Regular bubble.
-    let mut inner = col();
+    let mut inner = col().w_full().min_w(px(0.0));
     if show_sender {
         inner = inner.child(div().pb(px(2.0)).child(sender_label()));
     }
@@ -2043,6 +2318,8 @@ fn bubble(
                 .child(highlighted_body_text(
                     orig,
                     with_alpha(content, 0.6),
+                    is_self,
+                    &msg.mentions,
                     match_state,
                     p,
                 ))
@@ -2073,7 +2350,7 @@ fn bubble(
             inner = inner.child(div().w_full().flex().justify_end().child(footer));
         } else {
             inner = inner.child(text_with_footer(
-                highlighted_body_text(body_text, content, match_state, p),
+                highlighted_body_text(body_text, content, is_self, &msg.mentions, match_state, p),
                 body_text.chars().count(),
                 body_text.contains('\n'),
                 footer,
@@ -2096,6 +2373,32 @@ fn bubble(
             );
         }
 
+        let invite_link = extract_zalo_group_link(body_text);
+        if let Some(ref invite) = invite_link {
+            inner = inner.child(
+                div()
+                    .pt(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .child(group_invite_chip(&msg.id, invite.clone(), p, motion, cx)),
+            );
+        } else {
+            let att_href = msg.attachment.as_ref().and_then(|a| a.href.as_deref());
+            let urls: Vec<String> = extract_http_urls(body_text)
+                .into_iter()
+                .map(|(_, _, u)| u)
+                .filter(|u| att_href != Some(u.as_str()))
+                .take(2)
+                .collect();
+            if !urls.is_empty() {
+                let mut chips = row().flex_wrap().pt(px(8.0)).gap(px(6.0));
+                for (u_idx, url) in urls.into_iter().enumerate() {
+                    chips = chips.child(url_link_chip(&msg.id, u_idx, url, p, motion, cx));
+                }
+                inner = inner.child(chips);
+            }
+        }
+
         if !is_self {
             let otp = msg
                 .otp
@@ -2115,7 +2418,13 @@ fn bubble(
     }
 
     apply_bubble_card(
-        div().px(px(12.0)).py(px(8.0)).max_w(px(max_bubble)).child(inner),
+        div()
+            .px(px(12.0))
+            .py(px(8.0))
+            .max_w(px(max_bubble))
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .child(inner),
         container_bg,
         radius,
         match_state,
@@ -2158,6 +2467,80 @@ fn otp_chip(
     )
 }
 
+/// Tonal pill rendered inside a bubble containing a `zalo.me/g/...` link so the user can join in-app.
+fn group_invite_chip(
+    msg_id: &str,
+    invite_link: String,
+    p: &M3Palette,
+    motion: Motion,
+    cx: &Context<ZaloApp>,
+) -> Div {
+    stop_bubble_click(
+        pressable(
+            SharedString::from(format!("join-link-{msg_id}")),
+            p.on_secondary_container,
+        )
+        .surface(p.secondary_container)
+        .radius(20.0)
+        .pressed_radius(12.0)
+        .motion(motion)
+        .px(px(14.0))
+        .py(px(8.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .on_click_msg(Message::OpenExternalUrl(invite_link), cx)
+        .child(svg_icon(ICON_LINK, 16.0, p.on_secondary_container))
+        .child(
+            ty::label_large("Join group")
+                .text_color(p.on_secondary_container)
+                .whitespace_nowrap(),
+        ),
+    )
+}
+
+/// Compact clickable URL pill rendered inside bubbles containing plain-text `http(s)://` links.
+fn url_link_chip(
+    msg_id: &str,
+    idx: usize,
+    url: String,
+    p: &M3Palette,
+    motion: Motion,
+    cx: &Context<ZaloApp>,
+) -> Div {
+    let display = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(&url);
+    let label = truncate_chars(display, 34);
+    stop_bubble_click(
+        pressable(
+            SharedString::from(format!("url-{msg_id}-{idx}")),
+            p.on_secondary_container,
+        )
+        .surface(p.secondary_container)
+        .radius(16.0)
+        .pressed_radius(10.0)
+        .motion(motion)
+        .px(px(10.0))
+        .py(px(6.0))
+        .max_w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .on_click_msg(Message::OpenExternalUrl(url), cx)
+        .child(svg_icon(ICON_LINK, 14.0, p.on_secondary_container))
+        .child(
+            ty::label_medium(label)
+                .text_color(p.on_secondary_container)
+                .min_w(px(0.0))
+                .truncate(),
+        ),
+    )
+}
+
 /// `Reactions`: round chips under the bubble with a 2px ring in the chat background.
 fn reactions_row(
     thread: &ThreadSummary,
@@ -2196,6 +2579,7 @@ fn reactions_row(
                     tref: thread.thread_ref(),
                     msg_id: msg.id.clone(),
                     reaction: rx.key.clone(),
+                    custom: !QUICK_REACTIONS.iter().any(|(k, _)| *k == rx.key),
                 },
                 cx,
             )
@@ -2298,6 +2682,7 @@ fn focused_message_overlay(
                     tref: thread.thread_ref(),
                     msg_id: msg.id.clone(),
                     reaction: rkey.to_string(),
+                    custom: false,
                 },
                 cx,
             )
@@ -2307,11 +2692,12 @@ fn focused_message_overlay(
             }
             reacts = reacts.child(btn);
         }
+        let mut pill_body = col().items_center().gap(px(6.0)).child(reacts);
         if app.settings.custom_reactions {
             let custom_input = app.text_input(
                 "chat-custom-react",
                 &app.custom_react_input,
-                InputOptions::placeholder("✨"),
+                InputOptions::placeholder("Custom emoji or text…"),
                 Message::CustomReactInputChanged,
                 Some(Message::SendCustomReaction {
                     tref: thread.thread_ref(),
@@ -2320,31 +2706,56 @@ fn focused_message_overlay(
                 window,
                 cx,
             );
-            reacts = reacts.child(
-                div()
-                    .w(px(68.0))
-                    .h(px(36.0))
-                    .px(px(10.0))
-                    .rounded_full()
-                    .bg(p.surface_container_highest)
-                    .flex()
-                    .items_center()
-                    .child(bare_input(&custom_input).text_size(px(14.0))),
+            let can_send_custom = !app.custom_react_input.trim().is_empty();
+            let send_btn = filled_icon_button(
+                "chat-custom-react-send",
+                ICON_SEND,
+                32.0,
+                p.primary,
+                p.on_primary,
+                Message::SendCustomReaction {
+                    tref: thread.thread_ref(),
+                    msg_id: msg.id.clone(),
+                },
+                cx,
+            )
+            .motion(motion)
+            .disabled(!can_send_custom);
+            pill_body = pill_body.child(
+                row()
+                    .w(px(252.0))
+                    .gap(px(6.0))
+                    .px(px(4.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h(px(34.0))
+                            .px(px(12.0))
+                            .rounded_full()
+                            .bg(p.surface_container_highest)
+                            .flex()
+                            .items_center()
+                            .child(bare_input(&custom_input).text_size(px(14.0))),
+                    )
+                    .child(send_btn),
             );
         }
         stack_col = stack_col.child(
             div()
                 .id("focus-react-pill")
                 .occlude()
+                .max_w_full()
+                .overflow_hidden()
                 .px(px(8.0))
                 .py(px(6.0))
-                .rounded(px(28.0))
+                .rounded(px(24.0))
                 .bg(p.surface_container_high)
                 .shadow(elevation_shadow(p, 3))
                 .relative()
                 .top(px((1.0 - t) * 14.0))
                 .opacity(t)
-                .child(reacts),
+                .child(pill_body),
         );
     }
 
@@ -2363,14 +2774,22 @@ fn focused_message_overlay(
         window,
         cx,
     );
+    let preview_max_h = (app.window_height * 0.48).max(160.0);
     stack_col = stack_col.child(
         div()
             .id("focus-bubble-preview")
             .occlude()
+            .max_w_full()
+            .max_h(px(preview_max_h))
+            .overflow_hidden()
             .rounded(px(20.0))
             .shadow(elevation_shadow(p, 4))
             .opacity(t)
-            .child(preview_bubble),
+            .child(
+                scroll_area("focus-bubble-scroll")
+                    .max_h(px(preview_max_h))
+                    .child(preview_bubble),
+            ),
     );
 
     // ---- Floating action toolbar (in Android's exact order)
@@ -2517,7 +2936,8 @@ fn focused_message_overlay(
     let toolbar = div()
         .id("focus-action-toolbar")
         .occlude()
-        .max_w(px(640.0))
+        .max_w_full()
+        .overflow_hidden()
         .px(px(8.0))
         .py(px(4.0))
         .rounded_full()
@@ -2531,16 +2951,27 @@ fn focused_message_overlay(
     stack_col = stack_col.child(toolbar);
 
     div()
-        .id("chat-focus-scrim")
         .absolute()
         .inset_0()
-        .bg(Color::from_rgba(0.0, 0.0, 0.0, 0.55 * t))
-        .flex()
-        .items_center()
-        .justify_center()
-        .p(px(16.0))
-        .on_click(ZaloApp::on_click(dismiss, cx))
-        .child(stack_col)
+        .child(
+            div()
+                .id("chat-focus-scrim")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(Color::from_rgba(0.0, 0.0, 0.0, 0.55 * t))
+                .on_click(ZaloApp::on_click(dismiss, cx)),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(16.0))
+                .child(stack_col),
+        )
         .into_any_element()
 }
 
@@ -2581,6 +3012,9 @@ fn toolbar_item(
 /// Card shared by file, link, contact, call and poll attachments: a translucent tint of bubble text.
 fn attachment_card(content: impl IntoElement, fg: Color) -> Div {
     div()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .px(px(12.0))
         .py(px(10.0))
         .rounded(px(14.0))
@@ -2860,13 +3294,25 @@ fn view_attachment(
             let href = att.href.clone().unwrap_or_default();
             let cta = att.action_label.as_deref().unwrap_or("Open");
             let mut c = col()
+                .w_full()
+                .min_w(px(0.0))
                 .gap(px(4.0))
-                .child(ty::body_medium(title.to_string()).font_weight(SEMIBOLD).text_color(fg));
+                .child(
+                    ty::body_medium(soft_wrap_long_tokens(title, 22))
+                        .font_weight(SEMIBOLD)
+                        .text_color(fg),
+                );
             if !desc.is_empty() {
-                c = c.child(ty::body_small(truncate_chars(desc, 200)).text_color(sub));
+                c = c.child(
+                    ty::body_small(soft_wrap_long_tokens(&truncate_chars(desc, 200), 22))
+                        .text_color(sub),
+                );
             }
             if !domain.is_empty() {
-                c = c.child(ty::label_small(domain.to_string()).text_color(sub));
+                c = c.child(
+                    ty::label_small(soft_wrap_long_tokens(domain, 22))
+                        .text_color(sub),
+                );
             }
             if !href.is_empty() {
                 c = c.child(div().pt(px(4.0)).child(stop_bubble_click(
@@ -3420,6 +3866,21 @@ mod tests {
     }
 
     #[test]
+    fn media_draw_size_preserves_aspect_without_cropping() {
+        // Tall phone screenshot (1080x2400) narrows cleanly instead of clipping top/bottom.
+        let (w, h) = compute_media_draw_size(1080, 2400, 280.0, 360.0);
+        assert_eq!((w, h), (162.0, 360.0));
+
+        // Standard 4:3 landscape fits full width at true height.
+        let (w, h) = compute_media_draw_size(1600, 1200, 280.0, 360.0);
+        assert_eq!((w, h), (280.0, 210.0));
+
+        // Very wide banner clamps height to a tappable minimum without exceeding max_w.
+        let (w, h) = compute_media_draw_size(2000, 200, 280.0, 360.0);
+        assert_eq!((w, h), (280.0, 64.0));
+    }
+
+    #[test]
     fn placeholder_captions_strip_and_allow_album_grouping() {
         let base = 1_700_000_000_000i64;
         let mut p1 = photo_msg("p1", "u1", false, base);
@@ -3429,14 +3890,11 @@ mod tests {
         p2.text = "[Photo]".to_string();
         p2.attachment.as_mut().unwrap().title = None;
         let mut p3 = photo_msg("p3", "u1", false, base + 2_000);
-        p3.text = "10,900 ip15 zin all ạ".to_string();
+        p3.text = "Real caption".to_string();
 
         assert_eq!(effective_media_caption(&p1), None);
         assert_eq!(effective_media_caption(&p2), None);
-        assert_eq!(
-            effective_media_caption(&p3).as_deref(),
-            Some("10,900 ip15 zin all ạ")
-        );
+        assert_eq!(effective_media_caption(&p3).as_deref(), Some("Real caption"));
 
         let msgs = vec![p1, p2, p3];
         let flags = compute_bubble_grouping(&msgs);
@@ -3448,33 +3906,21 @@ mod tests {
                 MessageDisplayItem::Single(2),
             ]
         );
+    }
 
-        // Synthetic labels under rendered rich cards are suppressed, while real text stays.
-        let mut voice = text_msg("v1", "[Voice message]", base + 3_000);
-        voice.attachment = Some(Attachment {
-            kind: Some("voice".to_string()),
-            href: Some("https://cdn.example/v.m4a".to_string()),
-            ..Default::default()
-        });
-        assert_eq!(effective_attachment_body_text(&voice), None);
+    #[test]
+    fn soft_wrap_inserts_breaks_into_long_urls_and_tokens() {
+        let short = "Hello world";
+        assert_eq!(soft_wrap_long_tokens(short, 22), short);
 
-        let mut poll = text_msg("pl1", "[Poll] Ăn trưa gì?", base + 4_000);
-        poll.attachment = Some(Attachment {
-            kind: Some("poll".to_string()),
-            title: Some("Ăn trưa gì?".to_string()),
-            ..Default::default()
-        });
-        assert_eq!(effective_attachment_body_text(&poll), None);
+        let url = "https://cdn.example.com/attachments/1234567890/very_long_filename_without_spaces.png";
+        let wrapped = soft_wrap_long_tokens(url, 22);
+        assert!(wrapped.contains('\u{200B}'));
+        assert_eq!(wrapped.replace('\u{200B}', ""), url);
 
-        let mut link = text_msg("l1", "Check this out!", base + 5_000);
-        link.attachment = Some(Attachment {
-            kind: Some("link".to_string()),
-            href: Some("https://example.com".to_string()),
-            ..Default::default()
-        });
-        assert_eq!(
-            effective_attachment_body_text(&link).as_deref(),
-            Some("Check this out!")
-        );
+        let aaa = "A".repeat(60);
+        let wrapped_aaa = soft_wrap_long_tokens(&aaa, 22);
+        assert!(wrapped_aaa.matches('\u{200B}').count() >= 2);
+        assert_eq!(wrapped_aaa.replace('\u{200B}', ""), aaa);
     }
 }

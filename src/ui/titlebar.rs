@@ -22,6 +22,8 @@ use super::{Message, ZaloApp};
 pub const TITLEBAR_HEIGHT: f32 = 36.0;
 /// Width of the invisible resize grips along free window edges.
 const GRIP: f32 = 6.0;
+/// Thinner top grip so the 36px titlebar drag zone and 24px control buttons stay unobstructed.
+const TOP_GRIP: f32 = 4.0;
 
 const ICON_MINIMIZE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M6 17h12v2H6z"/></svg>"##;
 const ICON_MAXIMIZE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M5 5h14v14H5V5zm2 2v10h10V7H7z"/></svg>"##;
@@ -109,6 +111,7 @@ pub fn wrap(
         let grip = |id: &'static str, edge: ResizeEdge, cursor: CursorStyle| {
             div()
                 .id(id)
+                .occlude()
                 .absolute()
                 .cursor(cursor)
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -117,23 +120,30 @@ pub fn wrap(
                 })
         };
         let g = px(GRIP);
+        let tg = px(TOP_GRIP);
         if top {
-            root = root.child(grip("csd-n", ResizeEdge::Top, CursorStyle::ResizeUpDown).top_0().left(g).right(g).h(g));
+            root = root.child(
+                grip("csd-n", ResizeEdge::Top, CursorStyle::ResizeUpDown)
+                    .top_0()
+                    .left(g)
+                    .right(g)
+                    .h(tg),
+            );
         }
         if bottom {
             root = root.child(grip("csd-s", ResizeEdge::Bottom, CursorStyle::ResizeUpDown).bottom_0().left(g).right(g).h(g));
         }
         if left {
-            root = root.child(grip("csd-w", ResizeEdge::Left, CursorStyle::ResizeLeftRight).left_0().top(g).bottom(g).w(g));
+            root = root.child(grip("csd-w", ResizeEdge::Left, CursorStyle::ResizeLeftRight).left_0().top(tg).bottom(g).w(g));
         }
         if right {
-            root = root.child(grip("csd-e", ResizeEdge::Right, CursorStyle::ResizeLeftRight).right_0().top(g).bottom(g).w(g));
+            root = root.child(grip("csd-e", ResizeEdge::Right, CursorStyle::ResizeLeftRight).right_0().top(tg).bottom(g).w(g));
         }
         if top && left {
-            root = root.child(grip("csd-nw", ResizeEdge::TopLeft, CursorStyle::ResizeUpLeftDownRight).top_0().left_0().size(g));
+            root = root.child(grip("csd-nw", ResizeEdge::TopLeft, CursorStyle::ResizeUpLeftDownRight).top_0().left_0().w(g).h(tg));
         }
         if top && right {
-            root = root.child(grip("csd-ne", ResizeEdge::TopRight, CursorStyle::ResizeUpRightDownLeft).top_0().right_0().size(g));
+            root = root.child(grip("csd-ne", ResizeEdge::TopRight, CursorStyle::ResizeUpRightDownLeft).top_0().right_0().w(g).h(tg));
         }
         if bottom && left {
             root = root.child(grip("csd-sw", ResizeEdge::BottomLeft, CursorStyle::ResizeUpRightDownLeft).bottom_0().left_0().size(g));

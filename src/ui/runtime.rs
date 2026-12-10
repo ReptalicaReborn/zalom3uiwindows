@@ -217,7 +217,9 @@ struct Slot<E> {
 pub struct Inputs {
     single: RefCell<HashMap<SharedString, Slot<Entity<InputState>>>>,
     multi: RefCell<HashMap<SharedString, Slot<Entity<TextareaState>>>>,
-    focus_requests: RefCell<Vec<SharedString>>,
+    /// `(key, remaining_frames)`: retried across a few frames so freshly mounted fields focus,
+    /// then dropped if the target modal/panel closed before drawing.
+    focus_requests: RefCell<Vec<(SharedString, u8)>>,
 }
 
 impl Inputs {
@@ -225,23 +227,26 @@ impl Inputs {
     pub fn clear(&self) {
         self.single.borrow_mut().clear();
         self.multi.borrow_mut().clear();
+        self.focus_requests.borrow_mut().clear();
     }
 
     pub(crate) fn request_focus(&self, key: SharedString) {
-        self.focus_requests.borrow_mut().push(key);
+        let mut reqs = self.focus_requests.borrow_mut();
+        reqs.retain(|(k, _)| k != &key);
+        reqs.push((key, 4));
     }
 
     /// Applies pending focus requests. Called from `render`, where a `Window` is available.
     pub(crate) fn apply_focus_requests(&self, window: &mut Window, cx: &mut Context<ZaloApp>) {
-        let keys: Vec<SharedString> = self.focus_requests.borrow_mut().drain(..).collect();
-        for key in keys {
+        let pending: Vec<(SharedString, u8)> = self.focus_requests.borrow_mut().drain(..).collect();
+        for (key, remaining) in pending {
             if let Some(e) = self.single.borrow().get(&key).map(|s| s.entity.clone()) {
                 e.update(cx, |s, cx| s.focus(window, cx));
             } else if let Some(e) = self.multi.borrow().get(&key).map(|s| s.entity.clone()) {
                 e.update(cx, |s, cx| s.focus(window, cx));
-            } else {
-                // Not drawn yet: try again next frame.
-                self.focus_requests.borrow_mut().push(key);
+            } else if remaining > 1 {
+                // Not drawn yet: retry for a few frames, then drop stale requests.
+                self.focus_requests.borrow_mut().push((key, remaining - 1));
             }
         }
     }

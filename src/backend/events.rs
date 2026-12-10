@@ -529,7 +529,11 @@ async fn handle_event_json(
             handle_message_event(core_mgr, presence, &val);
         }
         "messages" => {
-            if let Some(items) = val.get("messages").and_then(Value::as_array) {
+            if let Some(items) = val
+                .get("events")
+                .or_else(|| val.get("messages"))
+                .and_then(Value::as_array)
+            {
                 for item in items {
                     handle_message_event(core_mgr, presence, item);
                 }

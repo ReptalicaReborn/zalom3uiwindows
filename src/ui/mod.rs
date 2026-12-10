@@ -108,6 +108,18 @@ pub enum ActiveModal {
         thread_name: String,
         text: String,
     },
+    AddGroupMembers {
+        group_id: String,
+        group_name: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UploadProgressState {
+    pub upload_id: String,
+    pub sent: u64,
+    pub total: u64,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -116,6 +128,7 @@ pub struct ThreadInfoState {
     pub deputies: Vec<String>,
     pub creator_id: Option<String>,
     pub last_online: Option<i64>,
+    pub common_groups: Vec<ThreadSummary>,
     pub board_notes: Vec<BoardNoteItem>,
     pub group_link: Option<GroupLinkInfo>,
     pub ttl_ms: u64,
@@ -212,6 +225,10 @@ impl ThreadInfoState {
     pub fn can_manage_link(&self) -> bool {
         self.is_admin()
     }
+    /// Removing members from a group is for the owner and deputies.
+    pub fn can_remove_members(&self) -> bool {
+        self.is_admin()
+    }
     pub fn can_rename_group(&self) -> bool {
         self.is_admin() || !self.locks.rename
     }
@@ -299,6 +316,7 @@ pub enum Message {
     MessagesLoaded {
         key: String,
         prepend: bool,
+        requested_before: Option<i64>,
         res: Result<Vec<ChatMessage>, String>,
     },
     LoadOlderMessages(ThreadRef),
@@ -308,6 +326,8 @@ pub enum Message {
     InChatSearchNext,
     InChatSearchSubmit,
     ToggleChatInfo,
+    /// Floating "scroll to bottom" button in the chat timeline.
+    ScrollChatToBottom,
     ThreadInfoLoaded {
         key: String,
         info: ThreadInfoState,
@@ -315,9 +335,17 @@ pub enum Message {
     ComposerTextChanged(String),
     ComposerSubmit,
     SendMessage,
+    SendMessageResult {
+        tref: ThreadRef,
+        temp_id: String,
+        orig_text: String,
+        orig_mentions: Vec<(String, String)>,
+        orig_reply: Option<ChatMessage>,
+        res: Result<Option<String>, String>,
+    },
     StartReply(ChatMessage),
     CancelReply,
-    InsertMention { name: String },
+    InsertMention { uid: String, name: String },
     ApplyQuickReply(String),
     ToggleComposerPanel(ComposerPanel),
     SetComposerPanel(ComposerPanel),
@@ -339,6 +367,7 @@ pub enum Message {
         tref: ThreadRef,
         msg_id: String,
         reaction: String,
+        custom: bool,
     },
     CustomReactInputChanged(String),
     SendCustomReaction { tref: ThreadRef, msg_id: String },
@@ -376,6 +405,8 @@ pub enum Message {
     SetPollAllowMultiple(bool),
     SetPollAllowAdd(bool),
     SetPollAnonymous(bool),
+    SetPollHideVotePreview(bool),
+    SetPollExpiryHours(Option<u64>),
     SubmitCreatePoll,
 
     // Chat Info actions
@@ -406,6 +437,16 @@ pub enum Message {
         user_id: String,
         add: bool,
     },
+    OpenAddGroupMembers {
+        group_id: String,
+        group_name: String,
+    },
+    ToggleAddGroupMember(String),
+    ConfirmAddGroupMembers,
+    RemoveGroupMember {
+        group_id: String,
+        user_id: String,
+    },
     LeaveGroup { group_id: String, silent: bool },
     ExportChat {
         tref: ThreadRef,
@@ -434,6 +475,7 @@ pub enum Message {
     CreateGroup,
     JoinLinkInputChanged(String),
     JoinGroupByLink,
+    JoinGroupByLinkResult(Result<Option<String>, String>),
     OpenForwardModal(Vec<String>),
     ToggleForwardTarget(String),
     ConfirmForward,
@@ -546,6 +588,7 @@ pub enum Message {
     SetPerfOverlay(bool),
     SetReplayMode(String),
     FetchDebugLog(String),
+    ClearDebugLog(String),
     DebugLogLoaded { title: String, content: String },
 
     // Inline voice note playback
@@ -589,6 +632,16 @@ pub enum Message {
         res: Result<crate::backend::relay::RelayQrDto, String>,
     },
     CoreRestarted(Result<bool, String>),
+    ResyncAfterLag,
+    SystemAccentLoaded(Option<String>),
+    AudioDevicesLoaded {
+        inputs: Vec<String>,
+        outputs: Vec<String>,
+    },
+    ClipboardImageReady {
+        tref: ThreadRef,
+        res: Result<Option<(String, PathBuf)>, String>,
+    },
     FinishQuit,
 }
 
@@ -660,10 +713,16 @@ pub struct ZaloApp {
 
     pub active_thread: Option<ThreadRef>,
     pub messages_by_thread: HashMap<String, Vec<ChatMessage>>,
+    pub loading_older_threads: HashSet<String>,
+    pub no_more_history_threads: HashSet<String>,
     pub polls: HashMap<i64, PollDetail>,
     pub poll_new_option: HashMap<i64, String>,
     pub typing_by_thread: HashMap<String, (String, i64)>,
+    pub upload_progress_by_thread: HashMap<String, UploadProgressState>,
     pub composer_text: String,
+    /// `(uid, name)` pairs chosen from the `@mention` picker so `SendMessage` computes UTF-16
+    /// offsets and sends real Zalo mentions.
+    pub composer_mentions: Vec<(String, String)>,
     pub drafts_dirty: bool,
     pub reply_to: Option<ChatMessage>,
     pub composer_panel: ComposerPanel,
@@ -696,13 +755,18 @@ pub struct ZaloApp {
     pub found_user: Option<FoundUser>,
     pub new_group_name: String,
     pub new_group_members: HashSet<String>,
+    pub add_group_member_targets: HashSet<String>,
     pub join_link_input: String,
+    pub join_link_busy: bool,
+    pub join_link_error: Option<String>,
     pub forward_targets: HashSet<String>,
     pub poll_question_input: String,
     pub poll_options_input: Vec<String>,
     pub poll_allow_multiple: bool,
     pub poll_allow_add: bool,
     pub poll_anonymous: bool,
+    pub poll_hide_vote_preview: bool,
+    pub poll_expiry_hours: Option<u64>,
     pub history_sync: HistorySyncStatus,
     pub schedule_delay_mins: String,
     pub reminder_delay_mins: String,
@@ -722,6 +786,8 @@ pub struct ZaloApp {
     /// Downloaded pictures by URL, decoded and kept under a memory budget (see `pictures.rs`).
     pub pictures: pictures::PictureStore,
     pub image_inflight: HashSet<String>,
+    /// Pictures whose last download or decode failed (shown as an error, not a spinner).
+    pub image_failed: HashSet<String>,
     pub lightbox_gallery: Vec<(String, String)>,
     pub lightbox_index: usize,
     pub lightbox_zoom: f32,
@@ -732,6 +798,13 @@ pub struct ZaloApp {
     /// True while the GUI's `/daemon/ws` connection to the background daemon is reconnecting.
     pub daemon_disconnected: bool,
 
+    /// Serializes `PUT /daemon/settings` requests so rapid setting clicks (e.g. switching chat
+    /// colors) always land in order and don't race against `SettingsSynced` pushes.
+    pub settings_save_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Number of local daemon settings saves currently in flight; while non-zero, echoed
+    /// `SettingsSynced` snapshots from earlier saves are ignored so newer local edits stick.
+    pub settings_save_inflight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+
     /// Demo mode (`ZALO_DEMO=1`): sample data, backend events ignored. See `demo.rs`.
     pub demo: bool,
 
@@ -741,8 +814,18 @@ pub struct ZaloApp {
     /// Virtualized chat timeline (bottom-anchored, follows new messages). The chat view resets
     /// its item count to the number of display rows whenever they change.
     pub chat_list: ListState,
-    /// Row count `chat_list` was last reset to, and for which chat.
-    pub chat_list_rows: std::cell::Cell<(usize, u64)>,
+    /// Row count `chat_list` was last reset to, for which chat, and at which media load generation.
+    pub chat_list_rows: std::cell::Cell<(usize, u64, u64)>,
+    /// Set when older messages were prepended to the active thread so `chat_list` splices at `0..0`
+    /// and shifts the scroll anchor instead of jumping back to row 0.
+    pub chat_list_prepended: std::cell::Cell<bool>,
+    /// True while the active chat's timeline is scrolled away from the newest message
+    /// (drives the floating "scroll to bottom" button).
+    pub chat_scrolled_up: bool,
+    /// Incoming messages that arrived in the active thread while `chat_scrolled_up`.
+    pub chat_unread_below: usize,
+    /// Incremented whenever an image finishes decoding so virtualized chat rows re-measure cleanly.
+    pub chat_media_gen: u64,
     /// Snapshots kept while an overlay animates out after its state was cleared.
     pub last_modal: Option<ActiveModal>,
     pub last_toast: Option<String>,
@@ -774,7 +857,8 @@ impl ZaloApp {
     pub fn with_backend(backend: DesktopBackend, cx: &mut Context<Self>) -> Self {
         let daemon_mode = backend.is_daemon_mode();
         let settings = backend.load_desktop_settings();
-        let system_accent_hex = backend.system_accent_hex();
+        // Loaded asynchronously in `start()` so Linux `gdbus`/`gsettings` never stall window creation.
+        let system_accent_hex = None;
         let app_locked = settings.app_lock_configured();
 
         // In 2-process daemon mode, the headless daemon owns the OS system tray icon and the
@@ -815,8 +899,9 @@ impl ZaloApp {
             .map(|r| r.port.to_string())
             .unwrap_or_else(|| "3000".to_string());
 
-        let input_devices = backend.call_media.list_input_devices();
-        let output_devices = backend.call_media.list_output_devices();
+        // Populated asynchronously in `start()` so audio backend probing never stalls window startup.
+        let input_devices = Vec::new();
+        let output_devices = Vec::new();
 
         let scheduled_items: Vec<ScheduledMessageItem> =
             serde_json::from_value(backend.scheduler.scheduled_list()).unwrap_or_default();
@@ -827,6 +912,32 @@ impl ZaloApp {
 
         let chat_list = ListState::new(0, ListAlignment::Bottom, px(1200.0));
         chat_list.set_follow_mode(gpui_kit::FollowMode::Tail);
+        let scroll_view = cx.weak_entity();
+        chat_list.set_scroll_handler(move |ev, _window, cx| {
+            // Only show "scroll to bottom" when at least one message lies below the viewport.
+            let scrolled_up = ev.count > 0 && !ev.is_following_tail && ev.visible_range.end < ev.count;
+            let _ = scroll_view.update(cx, |app, cx| {
+                if app.chat_scrolled_up != scrolled_up {
+                    app.chat_scrolled_up = scrolled_up;
+                    if !scrolled_up {
+                        app.chat_unread_below = 0;
+                    }
+                    cx.notify();
+                }
+            });
+            if ev.count > 0 && !ev.is_following_tail && ev.visible_range.start <= 3 {
+                let _ = scroll_view.update(cx, |app, cx| {
+                    if let Some(tref) = app.active_thread.clone() {
+                        let key = tref.key();
+                        if !app.loading_older_threads.contains(&key)
+                            && !app.no_more_history_threads.contains(&key)
+                        {
+                            app.dispatch(Message::LoadOlderMessages(tref), cx);
+                        }
+                    }
+                });
+            }
+        });
 
         let now = now_ms();
         Self {
@@ -886,10 +997,14 @@ impl ZaloApp {
             thread_menu_open: None,
             active_thread: None,
             messages_by_thread: HashMap::new(),
+            loading_older_threads: HashSet::new(),
+            no_more_history_threads: HashSet::new(),
             polls: HashMap::new(),
             poll_new_option: HashMap::new(),
             typing_by_thread: HashMap::new(),
+            upload_progress_by_thread: HashMap::new(),
             composer_text: String::new(),
+            composer_mentions: Vec::new(),
             drafts_dirty: false,
             reply_to: None,
             composer_panel: ComposerPanel::None,
@@ -920,13 +1035,18 @@ impl ZaloApp {
             found_user: None,
             new_group_name: String::new(),
             new_group_members: HashSet::new(),
+            add_group_member_targets: HashSet::new(),
             join_link_input: String::new(),
+            join_link_busy: false,
+            join_link_error: None,
             forward_targets: HashSet::new(),
             poll_question_input: String::new(),
             poll_options_input: vec![String::new(), String::new()],
             poll_allow_multiple: false,
             poll_allow_add: true,
             poll_anonymous: false,
+            poll_hide_vote_preview: false,
+            poll_expiry_hours: None,
             history_sync: HistorySyncStatus::default(),
             schedule_delay_mins: "30".to_string(),
             reminder_delay_mins: "15".to_string(),
@@ -943,6 +1063,7 @@ impl ZaloApp {
             storage_breakdown: StorageBreakdown::default(),
             pictures: pictures::PictureStore::default(),
             image_inflight: HashSet::new(),
+            image_failed: HashSet::new(),
             lightbox_gallery: Vec::new(),
             lightbox_index: 0,
             lightbox_zoom: 1.0,
@@ -950,10 +1071,16 @@ impl ZaloApp {
             frame_count: 0,
             exit_after_call: false,
             daemon_disconnected: false,
+            settings_save_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            settings_save_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             demo: false,
             inputs: Inputs::default(),
             chat_list,
-            chat_list_rows: std::cell::Cell::new((usize::MAX, 0)),
+            chat_list_rows: std::cell::Cell::new((usize::MAX, 0, 0)),
+            chat_list_prepended: std::cell::Cell::new(false),
+            chat_scrolled_up: false,
+            chat_unread_below: 0,
+            chat_media_gen: 0,
             last_modal: None,
             last_toast: None,
             last_open_thread: None,
@@ -982,7 +1109,15 @@ impl ZaloApp {
                         break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!("UI event loop lagged by {skipped} events; resyncing");
+                    if this
+                        .update(cx, |app, cx| app.dispatch(Message::ResyncAfterLag, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }));
@@ -1006,6 +1141,30 @@ impl ZaloApp {
             }
         }));
 
+        let accent_backend = self.backend.clone();
+        let accent_task = Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || accent_backend.system_accent_hex())
+                    .await
+                    .ok()
+                    .flatten()
+            },
+            Message::SystemAccentLoaded,
+        );
+        let audio_backend = self.backend.clone();
+        let audio_devices_task = Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let inputs = audio_backend.call_media.list_input_devices();
+                    let outputs = audio_backend.call_media.list_output_devices();
+                    (inputs, outputs)
+                })
+                .await
+                .unwrap_or_default()
+            },
+            |(inputs, outputs)| Message::AudioDevicesLoaded { inputs, outputs },
+        );
+
         let init = if self.backend.is_daemon_mode() {
             let b = self.backend.clone();
             Task::batch(vec![
@@ -1014,12 +1173,16 @@ impl ZaloApp {
                     Message::DaemonBootstrapLoaded,
                 ),
                 self.check_windows_hello_task(),
+                accent_task,
+                audio_devices_task,
             ])
         } else {
             Task::batch(vec![
                 self.fetch_status_task(),
                 self.fetch_core_prefs_task(),
                 self.check_windows_hello_task(),
+                accent_task,
+                audio_devices_task,
             ])
         };
         self.run_task(init, cx);
@@ -1040,12 +1203,17 @@ impl ZaloApp {
     }
 
     /// A click handler that dispatches `message` (for `.on_click(...)` on any stateful element).
+    /// Non-`Noop` handlers stop event propagation so clicking an inner control (e.g. a link,
+    /// photo, or overlay button) never also triggers an ancestor click handler.
     pub fn on_click(
         message: Message,
         cx: &Context<Self>,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let view = cx.weak_entity();
         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            if !matches!(message, Message::Noop) {
+                cx.stop_propagation();
+            }
             let _ = view.update(cx, |app, cx| app.dispatch(message.clone(), cx));
         }
     }
@@ -1058,6 +1226,9 @@ impl ZaloApp {
     ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
         let view = cx.weak_entity();
         move |_: &E, _: &mut Window, cx: &mut App| {
+            if !matches!(message, Message::Noop) {
+                cx.stop_propagation();
+            }
             let _ = view.update(cx, |app, cx| app.dispatch(message.clone(), cx));
         }
     }
@@ -1393,7 +1564,7 @@ impl Render for ZaloApp {
             .overflow_hidden()
             .bg(p.background)
             .text_color(p.on_surface)
-            .font_family(typography::ROBOTO)
+            .font(typography::root_font())
             .capture_key_down(cx.listener(|app, ev: &KeyDownEvent, _, cx| {
                 let modifiers = Modifiers::from(&ev.keystroke.modifiers);
                 app.dispatch(
@@ -1468,6 +1639,8 @@ fn root_layers(
         let t = settings.progress;
         root = root.child(
             div()
+                .id("settings-overlay")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .left(px((1.0 - t) * 96.0))
@@ -1578,6 +1751,8 @@ fn workspace(
                 let progress = chat.progress;
                 layers = layers.child(
                     div()
+                        .id("narrow-chat-overlay")
+                        .occlude()
                         .absolute()
                         .inset_0()
                         .left(px((1.0 - progress) * 120.0))
@@ -1592,20 +1767,28 @@ fn workspace(
 
     let list_width = thread_list::list_pane_width(app.window_width);
     let divider = || div().w(px(1.0)).h_full().flex_none().bg(p.outline_variant);
+    // Only dock the 320px Chat Info drawer beside the chat when there is enough room for all 3
+    // panes without crushing the chat column; on medium windows (700..1020px), show Chat Info in
+    // the right pane cleanly instead.
+    let can_dock_info = app.window_width >= 1020.0;
 
     let center: AnyElement = match active_thread {
         Some(t) => {
             let cp = chat_palette(t);
-            // A newly opened chat rises in, like a new screen on Android.
-            motion::enter(
-                div()
-                    .size_full()
-                    .child(chat::view_chat_pane(app, t, &cp, false, window, cx)),
-                SharedString::from(format!("chat-pane-{}", t.key())),
-                Enter::Rise(14.0),
-                motion,
-            )
-            .into_any_element()
+            if app.chat_info_open && !can_dock_info {
+                chat_info::view_chat_info(app, t, &cp, window, cx)
+            } else {
+                // A newly opened chat rises in, like a new screen on Android.
+                motion::enter(
+                    div()
+                        .size_full()
+                        .child(chat::view_chat_pane(app, t, &cp, false, window, cx)),
+                    SharedString::from(format!("chat-pane-{}", t.key())),
+                    Enter::Rise(14.0),
+                    motion,
+                )
+                .into_any_element()
+            }
         }
         None => chat::view_no_chat_selected(p).into_any_element(),
     };
@@ -1613,7 +1796,7 @@ fn workspace(
     // The info drawer grows from the end edge on the spatial spring and collapses when closed.
     let drawer = motion::presence(
         "chat-info-drawer",
-        app.chat_info_open && active_thread.is_some(),
+        can_dock_info && app.chat_info_open && active_thread.is_some(),
         motion::duration::MEDIUM2,
         window,
         cx,
@@ -1630,7 +1813,7 @@ fn workspace(
                 .child(thread_list::view_thread_list(app, p, false, window, cx)),
         )
         .child(divider())
-        .child(div().flex_1().h_full().min_w(px(0.0)).child(center));
+        .child(div().flex_1().h_full().min_w(px(0.0)).overflow_hidden().child(center));
     if drawer.should_render() {
         if let Some(t) = active_thread.or(app.last_open_thread.as_ref()) {
             let cp = chat_palette(t);

@@ -107,7 +107,7 @@ pub fn view_chat_info(
             &p,
         ))
         .child(
-            ty::headline_small(display_name)
+            ty::headline_small(display_name.clone())
                 .mt(px(6.0))
                 .font_weight(BOLD)
                 .text_color(p.on_surface)
@@ -340,9 +340,10 @@ pub fn view_chat_info(
                     .flex_row()
                     .items_center()
                     .gap(px(14.0))
-                    .on_click_msg(toggle_link.clone(), cx)
+                    .on_click_msg(toggle_link, cx)
                     .child(link_header(row().flex_1().min_w(px(0.0)).gap(px(14.0))))
-                    .child(m3_switch(rid("invite-switch"), link_enabled, &p, motion, toggle_link, cx)),
+                    // The row itself toggles; the switch only mirrors the state (matches settings.rs).
+                    .child(m3_switch(rid("invite-switch"), link_enabled, &p, motion, Message::Noop, cx)),
             );
         } else if link_enabled && !link_url.is_empty() {
             link_card = link_card.child(link_header(
@@ -382,17 +383,34 @@ pub fn view_chat_info(
         if let Some(info) = info {
             if !info.members.is_empty() {
                 let mut card = div().flex().flex_col().child(
-                    div()
-                        .pt(px(16.0))
-                        .px(px(18.0))
-                        .pb(px(8.0))
+                    row()
+                        .w_full()
+                        .pt(px(12.0))
+                        .pl(px(18.0))
+                        .pr(px(10.0))
+                        .pb(px(6.0))
+                        .gap(px(8.0))
                         .child(
                             ty::title_small(format!("{} members", info.members.len()))
+                                .flex_1()
                                 .font_weight(SEMIBOLD)
                                 .text_color(p.on_surface),
-                        ),
+                        )
+                        .child(text_button(
+                            rid("members-add"),
+                            "+ Add",
+                            &p,
+                            motion,
+                            Message::OpenAddGroupMembers {
+                                group_id: thread.id.clone(),
+                                group_name: display_name.clone(),
+                            },
+                            cx,
+                        )),
                 );
                 let can_manage_deputies = info.can_manage_deputies();
+                let can_remove_members = info.can_remove_members();
+                let own_id = app.status.own_id.as_deref();
                 let member_rows: Vec<AnyElement> = info
                     .members
                     .iter()
@@ -401,13 +419,20 @@ pub fn view_chat_info(
                     .map(|(idx, m)| {
                         let is_dep = info.deputies.contains(&m.id);
                         let is_creator = info.creator_id.as_deref() == Some(m.id.as_str());
+                        let is_self_user = own_id == Some(m.id.as_str());
+                        // Owner can remove anyone except creator/self; deputies can remove plain members.
+                        let can_remove = can_remove_members
+                            && !is_creator
+                            && !is_self_user
+                            && (can_manage_deputies || !is_dep);
                         member_row(
                             rid(&format!("member-{idx}")),
                             &m.id,
                             &m.name,
                             is_dep,
                             is_creator,
-                            can_manage_deputies,
+                            can_manage_deputies && !is_self_user,
+                            can_remove,
                             &thread.id,
                             app.settings.hide_avatars,
                             &p,
@@ -487,12 +512,81 @@ pub fn view_chat_info(
             )
             .into_any_element(),
         );
+
+        // ---- Groups in common (from `GET /api/threads/user/{id}/info` -> `commonGroups`).
+        if let Some(info) = info {
+            if !info.common_groups.is_empty() {
+                let mut cg_card = div().flex().flex_col().child(card_title(
+                    "Groups in common",
+                    Some(info.common_groups.len().to_string()),
+                    &p,
+                ));
+                let cg_rows: Vec<AnyElement> = info
+                    .common_groups
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, g)| {
+                        let g_name = if g.name.is_empty() {
+                            g.id.clone()
+                        } else {
+                            g.name.clone()
+                        };
+                        pressable(rid(&format!("common-group-{idx}")), p.on_surface)
+                            .radius(0.0)
+                            .motion(motion)
+                            .w_full()
+                            .h(px(MEMBER_ROW_H))
+                            .px(px(16.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.0))
+                            .on_click_msg(Message::SelectThread(g.thread_ref()), cx)
+                            .child(avatar(
+                                &g_name,
+                                app.image(&g.avatar),
+                                &g.key(),
+                                true,
+                                36.0,
+                                app.settings.hide_avatars,
+                                &p,
+                            ))
+                            .child(
+                                ty::body_large(g_name)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_color(p.on_surface),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+                cg_card = cg_card.child(expandable(
+                    rid("common-groups-more"),
+                    cg_rows,
+                    MEMBERS_PREVIEW,
+                    MEMBER_ROW_H,
+                    "groups",
+                    &p,
+                    motion,
+                    window,
+                    cx,
+                ));
+                sections.push(info_card(cg_card, &p).into_any_element());
+            }
+        }
     }
 
-    // ---- Chat color (`ChatAccentCard`): swatches with a springing selection ring.
+    // ---- Chat color (`ChatAccentCard`): wrapping grid of swatches so every color is visible
+    // and clickable inside the 320px drawer (no hidden horizontal scroll).
     let current_override = app.settings.chat_accents.get(&key).copied();
-    let mut swatches = hscroll_area(rid("accent-strip"))
-        .gap(px(12.0))
+    let mut swatches = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(10.0))
         .px(px(16.0))
         .pb(px(16.0))
         .child(accent_default_chip(
@@ -1083,15 +1177,20 @@ fn quick_action(
         .flex_1()
         .min_w(px(0.0))
         .py(px(10.0))
-        .px(px(4.0))
+        .px(px(2.0))
         .flex()
         .flex_col()
         .items_center()
         .gap(px(4.0))
         .text_color(fg)
         .on_click_msg(msg, cx)
-        .child(svg_icon(icon, 20.0, fg))
-        .child(ty::label_small(label).text_color(fg).whitespace_nowrap())
+        .child(svg_icon(icon, 18.0, fg))
+        .child(
+            ty::label_small(label)
+                .text_color(fg)
+                .max_w_full()
+                .truncate(),
+        )
         .into_any_element()
 }
 
@@ -1163,6 +1262,7 @@ fn accent_swatch(
         .items_center()
         .justify_center()
         .cursor_pointer()
+        .hover(|s| s.opacity(0.9))
         .on_click(ZaloApp::on_click(msg, cx))
         .with_spring(
             SharedString::from(format!("{id}-sel")),
@@ -1189,6 +1289,7 @@ fn member_row(
     is_deputy: bool,
     is_creator: bool,
     can_manage_deputies: bool,
+    can_remove: bool,
     group_id: &str,
     hide_avatars: bool,
     p: &M3Palette,
@@ -1216,7 +1317,7 @@ fn member_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(12.0))
+        .gap(px(10.0))
         .child(avatar(name, None, user_id, false, 36.0, hide_avatars, p))
         .child(name_col);
     if can_manage_deputies && !is_creator {
@@ -1232,6 +1333,22 @@ fn member_row(
             },
             cx,
         ));
+    }
+    if can_remove {
+        r = r.child(
+            icon_button(
+                SharedString::from(format!("{id}-kick")),
+                ICON_PERSON_REMOVE,
+                p.error,
+                p,
+                Message::RemoveGroupMember {
+                    group_id: group_id.to_string(),
+                    user_id: user_id.to_string(),
+                },
+                cx,
+            )
+            .motion(motion),
+        );
     }
     r.into_any_element()
 }
