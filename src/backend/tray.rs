@@ -567,10 +567,16 @@ mod linux {
                     }
                 };
                 rt.block_on(async move {
-                    let handle = match tray.spawn().await {
-                        Ok(h) => h,
-                        Err(e) => {
+                    let handle = match tokio::time::timeout(Duration::from_secs(4), tray.spawn())
+                        .await
+                    {
+                        Ok(Ok(h)) => h,
+                        Ok(Err(e)) => {
                             let _ = ready_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                        Err(_) => {
+                            let _ = ready_tx.send(Err("D-Bus tray registration timed out".into()));
                             return;
                         }
                     };

@@ -210,9 +210,28 @@ pub fn spawn_daemon_process() -> Result<(), String> {
             });
         }
     }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Failed to spawn background daemon process: {e}"))
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn background daemon process: {e}"))?;
+    reap_child_in_background(child);
+    Ok(())
+}
+
+/// Reaps a detached child process on Unix so exited `--ui` / `--daemon` children never linger
+/// as `<defunct>` zombies (without using `SIGCHLD = SIG_IGN`, which would break `Command::output`).
+fn reap_child_in_background(mut child: std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = std::thread::Builder::new()
+            .name("zalo-child-reaper".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child;
+    }
 }
 
 /// Ensures the headless daemon is running for `root_dir`, spawning `--daemon` if needed and
@@ -298,9 +317,11 @@ pub fn spawn_gui_process(wake_call_id: Option<&str>) -> Result<(), String> {
     if let Some(call_id) = wake_call_id.filter(|s| !s.trim().is_empty()) {
         cmd.arg(format!("--wake-call={call_id}"));
     }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Failed to spawn GUI window process: {e}"))
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn GUI window process: {e}"))?;
+    reap_child_in_background(child);
+    Ok(())
 }
 
 /// Compacts process heaps and trims the Windows working set of the headless daemon so idle
@@ -442,10 +463,50 @@ pub fn run_daemon_main(root_dir: Option<PathBuf>) -> Result<(), String> {
         let mut badge_tick = tokio::time::interval(Duration::from_secs(2));
         badge_tick.tick().await;
 
+        // On Unix, catch SIGTERM / SIGINT so logout, `pkill`, or systemd shutdown triggers the
+        // same graceful flush + `daemon.lock` cleanup as `/daemon/quit`.
+        #[cfg(unix)]
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        #[cfg(unix)]
+        let mut sigint =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+
         let mut gui_was_attached = ipc_state_sup.attached_gui_pid().is_some();
         let mut shutdown_requested = false;
         while !shutdown_requested {
+            #[cfg(unix)]
+            let sigterm_fut = async {
+                match sigterm.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            #[cfg(unix)]
+            let sigint_fut = async {
+                match sigint.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            #[cfg(not(unix))]
+            let sigterm_fut = std::future::pending::<()>();
+            #[cfg(not(unix))]
+            let sigint_fut = std::future::pending::<()>();
+
             tokio::select! {
+                _ = sigterm_fut => {
+                    tracing::info!("Daemon received SIGTERM; shutting down gracefully");
+                    shutdown_requested = true;
+                }
+                _ = sigint_fut => {
+                    tracing::info!("Daemon received SIGINT; shutting down gracefully");
+                    shutdown_requested = true;
+                }
                 ev = ev_rx.recv() => {
                     match ev {
                         Ok(BackendEvent::TrayAction(cmd)) => match cmd {

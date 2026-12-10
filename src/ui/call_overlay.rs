@@ -122,18 +122,24 @@ pub fn view_call_overlay(
     if want_video {
         if let Some((w, h, rgba)) = app.call_video_frame.as_ref() {
             if let Some(image) = video_image(window, *w, *h, rgba) {
+                let (fit_w, fit_h) = crate::ui::pictures::fit_in_box(*w, *h, 480.0, 320.0);
                 content = content.child(
                     div()
                         .w_full()
                         .max_w(px(480.0))
                         .h(px(320.0))
                         .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .rounded(px(22.0))
                         .overflow_hidden()
                         .bg(hex(0x0B0B0D))
                         .child(
                             img(ImageSource::Render(image))
-                                .size_full()
+                                .w(px(fit_w.round()))
+                                .h(px(fit_h.round()))
+                                .flex_none()
                                 .object_fit(ObjectFit::Contain),
                         ),
                 );

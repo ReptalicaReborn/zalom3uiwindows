@@ -289,6 +289,8 @@ pub fn view_app_lock(
 /// The lock card, centred on the window's background.
 fn lock_backdrop(card: Div, p: &M3Palette) -> AnyElement {
     div()
+        .id("lock-backdrop")
+        .occlude()
         .size_full()
         .bg(p.background)
         .flex()
@@ -327,6 +329,10 @@ pub fn view_modal(
             thread_name,
             text,
         } => (reminder(app, thread_key, thread_name, text, p, window, cx), 420.0),
+        ActiveModal::AddGroupMembers {
+            group_id,
+            group_name,
+        } => (add_group_members(app, group_id, group_name, p, cx), 440.0),
     };
     dialog(content, max_w, p, progress, Message::CloseModal, cx)
 }
@@ -357,8 +363,9 @@ fn contacts(
 
     // Tab strip with a pill that slides between tabs on the spatial spring.
     let vw = f32::from(window.viewport_size().width);
-    let inner_w = (vw - 48.0).min(620.0) - 48.0;
-    let tab_w = (inner_w / CONTACT_TABS.len() as f32).max(92.0).floor();
+    let inner_w = ((vw - 48.0).min(620.0) - 48.0).max(260.0);
+    let compact = inner_w < 430.0;
+    let tab_w = (inner_w / CONTACT_TABS.len() as f32).max(52.0).floor();
     let mut strip = div()
         .relative()
         .w(px(tab_w * CONTACT_TABS.len() as f32))
@@ -384,28 +391,46 @@ fn contacts(
         );
     for (i, (t, label)) in CONTACT_TABS.iter().enumerate() {
         let selected = *t == tab;
-        let text = match t {
-            ContactsTab::Friends => format!("{label} ({})", app.friends.len()),
-            ContactsTab::Received => format!("{label} ({})", app.friend_requests.len()),
-            _ => label.to_string(),
+        let text = if compact {
+            match t {
+                ContactsTab::Friends => format!("Friends"),
+                ContactsTab::Received => format!("Req ({})", app.friend_requests.len()),
+                ContactsTab::Sent => "Sent".to_string(),
+                ContactsTab::FindPhone => "Find".to_string(),
+                ContactsTab::NewGroup => "Group".to_string(),
+                ContactsTab::JoinLink => "Join".to_string(),
+            }
+        } else {
+            match t {
+                ContactsTab::Friends => format!("{label} ({})", app.friends.len()),
+                ContactsTab::Received => format!("{label} ({})", app.friend_requests.len()),
+                _ => label.to_string(),
+            }
         };
         let fg = if selected { p.on_primary_container } else { p.on_surface_variant };
+        let label_el = if compact {
+            ty::label_small(text)
+        } else {
+            ty::label_large(text)
+        };
         strip = strip.child(
             pressable(sid(format!("contacts-tab-{i}")), fg)
                 .radius(20.0)
                 .motion(motion)
                 .w(px(tab_w))
                 .h(px(40.0))
+                .px(px(2.0))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
                 .on_click_msg(Message::OpenContacts(*t), &*cx)
                 .child(
-                    ty::label_large(text)
+                    label_el
                         .text_color(fg)
                         .font_weight(if selected { ty::BOLD } else { ty::MEDIUM })
-                        .whitespace_nowrap(),
+                        .max_w_full()
+                        .truncate(),
                 ),
         );
     }
@@ -640,19 +665,40 @@ fn contacts(
                 window,
                 cx,
             );
-            col()
+            let btn_label = if app.join_link_busy {
+                "Joining\u{2026}"
+            } else {
+                "Join group"
+            };
+            let mut body_col = col()
                 .h(px(340.0))
                 .gap(px(12.0))
-                .child(muted("Paste a Zalo group invite link (https://zalo.me/g/\u{2026})", p))
-                .child(input)
+                .child(muted(
+                    "Paste a Zalo group invite link (https://zalo.me/g/\u{2026})",
+                    p,
+                ))
+                .child(input);
+            if let Some(err) = &app.join_link_error {
+                body_col = body_col.child(
+                    div()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(12.0))
+                        .bg(p.error_container)
+                        .child(ty::body_small(err.clone()).text_color(p.on_error_container)),
+                );
+            }
+            body_col
                 .child(actions(vec![button(
                     "contacts-join",
-                    "Join group",
+                    btn_label,
                     ButtonKind::Filled,
                     p,
                     Message::JoinGroupByLink,
                     &*cx,
                 )
+                .disabled(app.join_link_busy || app.join_link_input.trim().is_empty())
                 .into_any_element()]))
                 .into_any_element()
         }
@@ -669,7 +715,9 @@ fn contacts(
     dialog_body()
         .child(
             row()
-                .child(headline("Contacts & Groups", p).flex_1())
+                .w_full()
+                .gap(px(8.0))
+                .child(headline("Contacts & Groups", p).flex_1().min_w(px(0.0)))
                 .child(icon_button("contacts-close", ICON_CLOSE, p.on_surface_variant, p, Message::CloseModal, &*cx)),
         )
         .child(tabs)
@@ -805,9 +853,120 @@ fn create_poll(app: &ZaloApp, p: &M3Palette, window: &mut Window, cx: &mut Conte
         .child(switch_row("poll-multi", "Allow multiple choices", app.poll_allow_multiple, Message::SetPollAllowMultiple(!app.poll_allow_multiple), app, p, cx))
         .child(switch_row("poll-add", "Members can add options", app.poll_allow_add, Message::SetPollAllowAdd(!app.poll_allow_add), app, p, cx))
         .child(switch_row("poll-anon", "Anonymous voting", app.poll_anonymous, Message::SetPollAnonymous(!app.poll_anonymous), app, p, cx))
+        .child(switch_row("poll-hide-votes", "Hide results until voted", app.poll_hide_vote_preview, Message::SetPollHideVotePreview(!app.poll_hide_vote_preview), app, p, cx))
+        .child(
+            col()
+                .w_full()
+                .gap(px(6.0))
+                .child(ty::label_medium("Deadline").text_color(p.on_surface_variant))
+                .child({
+                    let mut chips = row().w_full().flex_wrap().gap(px(6.0));
+                    for (lbl, hrs) in [
+                        ("None", None),
+                        ("1h", Some(1u64)),
+                        ("6h", Some(6)),
+                        ("24h", Some(24)),
+                        ("7d", Some(168)),
+                    ] {
+                        chips = chips.child(widgets::pill_chip(
+                            sid(format!("poll-exp-{lbl}")),
+                            lbl,
+                            app.poll_expiry_hours == hrs,
+                            p,
+                            Message::SetPollExpiryHours(hrs),
+                            cx,
+                        ));
+                    }
+                    chips
+                }),
+        )
         .child(actions(vec![
             button("poll-cancel", "Cancel", ButtonKind::Text, p, Message::CloseModal, cx).into_any_element(),
             button("poll-create", "Create poll", ButtonKind::Filled, p, Message::SubmitCreatePoll, cx).into_any_element(),
+        ]))
+        .into_any_element()
+}
+
+// ============================================================================
+// Add members to group
+// ============================================================================
+
+fn add_group_members(
+    app: &ZaloApp,
+    group_id: &str,
+    group_name: &str,
+    p: &M3Palette,
+    cx: &Context<ZaloApp>,
+) -> AnyElement {
+    let motion = app.motion();
+    let existing: std::collections::HashSet<&str> = app
+        .thread_info
+        .get(&format!("group:{group_id}"))
+        .map(|info| info.members.iter().map(|m| m.id.as_str()).collect())
+        .unwrap_or_default();
+    let mut list = scroll_area("add-members-list").h(px(320.0)).gap(px(2.0));
+    let mut any = false;
+    for f in &app.friends {
+        if existing.contains(f.id.as_str()) {
+            continue;
+        }
+        any = true;
+        let selected = app.add_group_member_targets.contains(&f.id);
+        list = list.child(
+            pressable(sid(format!("add-gm-{}", f.id)), p.on_surface)
+                .radius(16.0)
+                .motion(motion)
+                .selected(selected)
+                .w_full()
+                .flex_none()
+                .px(px(10.0))
+                .py(px(7.0))
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .on_click_msg(Message::ToggleAddGroupMember(f.id.clone()), cx)
+                .child(check_box(selected, p))
+                .child(avatar(
+                    &f.name,
+                    app.image(&f.avatar),
+                    &f.id,
+                    false,
+                    36.0,
+                    app.settings.hide_avatars,
+                    p,
+                ))
+                .child(
+                    ty::body_large(f.name.clone())
+                        .text_color(p.on_surface)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate(),
+                ),
+        );
+    }
+    if !any {
+        list = list.child(empty_note("All friends are already in this group", p));
+    }
+    dialog_body()
+        .child(headline(format!("Add members to {group_name}"), p))
+        .child(muted(
+            format!("{} selected", app.add_group_member_targets.len()),
+            p,
+        ))
+        .child(list)
+        .child(actions(vec![
+            button("add-gm-cancel", "Cancel", ButtonKind::Text, p, Message::CloseModal, cx)
+                .into_any_element(),
+            button(
+                "add-gm-confirm",
+                format!("Add ({})", app.add_group_member_targets.len()),
+                ButtonKind::Filled,
+                p,
+                Message::ConfirmAddGroupMembers,
+                cx,
+            )
+            .disabled(app.add_group_member_targets.is_empty())
+            .into_any_element(),
         ]))
         .into_any_element()
 }
@@ -864,14 +1023,17 @@ fn history_sync(app: &ZaloApp, p: &M3Palette, cx: &Context<ZaloApp>) -> AnyEleme
     dialog_body()
         .child(
             row()
-                .child(headline("Sync message history from phone", p).flex_1())
+                .w_full()
+                .gap(px(8.0))
+                .child(headline("Sync message history from phone", p).flex_1().min_w(px(0.0)))
                 .child(icon_button("sync-close", ICON_CLOSE, p.on_surface_variant, p, Message::CloseModal, cx)),
         )
         .child(
             row()
+                .w_full()
                 .gap(px(10.0))
                 .child(icon)
-                .child(ty::body_medium(message).text_color(p.on_surface).flex_1()),
+                .child(ty::body_medium(message).text_color(p.on_surface).flex_1().min_w(px(0.0))),
         )
         .child(widgets::wavy_progress("sync-wave", progress, p))
         .child(muted(
@@ -972,31 +1134,62 @@ fn lightbox(
 
     let picture: AnyElement = match app.image(url) {
         Some(image) => {
+            // Compute explicit fitted pixel dimensions instead of `img(...).size_full()`.
+            // GPUI's `Img` sets `style.aspect_ratio = Some(w/h)` during layout, which makes Taffy
+            // ignore `h: 100%` inside a block parent and overflow vertically (chopping top/bottom
+            // of 16:9, 4:3, and 9:16 photos under `stage.overflow_hidden()`).
+            let stage_pad = 16.0 + (1.0 - t) * 56.0;
+            let avail_w = (app.window_width - stage_pad * 2.0).max(160.0);
+            let avail_h = (app.window_height - 32.0 - 64.0 - 72.0 - stage_pad * 2.0).max(120.0);
+            let (fit_w, fit_h) = app
+                .image_size(url)
+                .map(|(sw, sh)| crate::ui::pictures::fit_in_box(sw, sh, avail_w, avail_h))
+                .unwrap_or((avail_w, avail_h));
             if zoom > 1.01 {
-                let base_w = (app.window_width - 32.0).max(320.0);
-                let base_h = (app.window_height - 168.0).max(240.0);
+                let zw = (fit_w * zoom).round();
+                let zh = (fit_h * zoom).round();
                 div()
                     .id("lightbox-zoom-scroll")
+                    .occlude()
                     .size_full()
                     .overflow_scroll()
                     .child(
                         div()
-                            .w(px(base_w * zoom))
-                            .h(px(base_h * zoom))
+                            .min_w_full()
+                            .min_h_full()
+                            .w(px(zw.max(avail_w)))
+                            .h(px(zh.max(avail_h)))
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(
                                 img(ImageSource::Render(image))
-                                    .size_full()
+                                    .w(px(zw))
+                                    .h(px(zh))
+                                    .flex_none()
                                     .object_fit(ObjectFit::Contain),
                             ),
                     )
                     .into_any_element()
             } else {
-                img(ImageSource::Render(image))
+                div()
                     .size_full()
-                    .object_fit(ObjectFit::Contain)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("lightbox-photo")
+                            .occlude()
+                            .flex_none()
+                            .child(
+                                img(ImageSource::Render(image))
+                                    .w(px(fit_w.round()))
+                                    .h(px(fit_h.round()))
+                                    .flex_none()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
                     .into_any_element()
             }
         }
@@ -1060,6 +1253,8 @@ fn lightbox(
         );
 
     let mut top = row()
+        .id("lightbox-top")
+        .occlude()
         .w_full()
         .flex_none()
         .h(px(64.0))
@@ -1098,7 +1293,9 @@ fn lightbox(
         .relative()
         .flex_1()
         .min_h(px(0.0))
+        .min_w(px(0.0))
         .w_full()
+        .overflow_hidden()
         .child(
             div()
                 .size_full()
@@ -1115,19 +1312,21 @@ fn lightbox(
                 .flex()
                 .items_center()
                 .child(
-                    pressable("lightbox-prev", white)
-                        .surface(Color::from_rgba(0.0, 0.0, 0.0, 0.52))
-                        .border_1()
-                        .border_color(white.alpha(0.24))
-                        .radius(24.0)
-                        .pressed_radius(16.0)
-                        .motion(app.motion())
-                        .size(px(48.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click_msg(Message::LightboxStep(-1), cx)
-                        .child(svg_icon_rotated(ICON_CHEVRON_RIGHT, 28.0, white, 0.5)),
+                    div().id("lightbox-prev-wrap").occlude().child(
+                        pressable("lightbox-prev", white)
+                            .surface(Color::from_rgba(0.0, 0.0, 0.0, 0.52))
+                            .border_1()
+                            .border_color(white.alpha(0.24))
+                            .radius(24.0)
+                            .pressed_radius(16.0)
+                            .motion(app.motion())
+                            .size(px(48.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click_msg(Message::LightboxStep(-1), cx)
+                            .child(svg_icon_rotated(ICON_CHEVRON_RIGHT, 28.0, white, 0.5)),
+                    ),
                 ),
         );
     }
@@ -1141,24 +1340,28 @@ fn lightbox(
                 .flex()
                 .items_center()
                 .child(
-                    pressable("lightbox-next", white)
-                        .surface(Color::from_rgba(0.0, 0.0, 0.0, 0.52))
-                        .border_1()
-                        .border_color(white.alpha(0.24))
-                        .radius(24.0)
-                        .pressed_radius(16.0)
-                        .motion(app.motion())
-                        .size(px(48.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click_msg(Message::LightboxStep(1), cx)
-                        .child(svg_icon(ICON_CHEVRON_RIGHT, 28.0, white)),
+                    div().id("lightbox-next-wrap").occlude().child(
+                        pressable("lightbox-next", white)
+                            .surface(Color::from_rgba(0.0, 0.0, 0.0, 0.52))
+                            .border_1()
+                            .border_color(white.alpha(0.24))
+                            .radius(24.0)
+                            .pressed_radius(16.0)
+                            .motion(app.motion())
+                            .size(px(48.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click_msg(Message::LightboxStep(1), cx)
+                            .child(svg_icon(ICON_CHEVRON_RIGHT, 28.0, white)),
+                    ),
                 ),
         );
     }
 
     let bottom = row()
+        .id("lightbox-bottom")
+        .occlude()
         .w_full()
         .flex_none()
         .h(px(72.0))
@@ -1199,6 +1402,7 @@ fn lightbox(
         .child(
             div()
                 .id("lightbox-scrim")
+                .occlude()
                 .absolute()
                 .inset_0()
                 // Solid black once open, like Android's `PhotoViewer`.

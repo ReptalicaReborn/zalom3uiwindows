@@ -501,29 +501,48 @@ fn view_appearance_page(
         .on_click_msg(Message::TapAppearancePreview, cx)
         .child(card);
 
-    // 7 accent swatches with a selection ring that springs in.
-    let mut swatches = row().flex_wrap().gap(px(6.0)).w_full();
+    // 7 accent swatches with a selection ring that springs in. Using a uniform 76px tile width
+    // gives a balanced 4+3 grid on 420px narrow panes (no orphan single swatch) and 1 row when wide.
+    let mut swatches = row().flex_wrap().gap(px(8.0)).w_full();
     for accent in ChatAccent::ALL {
         let color = accent_swatch_color(accent);
         let selected = !ap.dynamic_color && ap.accent == accent;
-        let ring = p.on_surface;
+        let is_fallback = ap.dynamic_color && ap.accent == accent;
+        let ring = if is_fallback { p.outline } else { p.on_surface };
+        let check_fg = if accent == ChatAccent::Gold { hex(0x1A1206) } else { hex(0xFFFFFF) };
+        let mut dot = div()
+            .size(px(34.0))
+            .rounded_full()
+            .bg(color)
+            .flex()
+            .items_center()
+            .justify_center();
+        if is_fallback {
+            dot = dot.border_2().border_color(ring);
+        }
         let circle = motion::spring_value(
-            div().size(px(34.0)).rounded_full().bg(color).flex().items_center().justify_center(),
+            dot,
             format!("swatch-ring-{}", accent.label()),
             if selected { 1.0 } else { 0.0 },
             motion.fast_spatial(),
             move |el, v: f32| {
                 let v = v.clamp(0.0, 1.2);
-                el.border(px(2.5 * v))
-                    .border_color(ring)
-                    .child(svg_icon(ICON_CHECK, 16.0, hex(0xFFFFFF)).opacity(v.min(1.0)))
+                if v > 0.01 {
+                    el.border(px(2.5 * v))
+                        .border_color(ring)
+                        .child(svg_icon(ICON_CHECK, 16.0, check_fg).opacity(v.min(1.0)))
+                } else {
+                    el
+                }
             },
         );
         swatches = swatches.child(
             pressable(format!("swatch-{}", accent.label()), p.on_surface)
                 .radius(14.0)
                 .motion(motion)
-                .p(px(4.0))
+                .w(px(76.0))
+                .py(px(6.0))
+                .px(px(4.0))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -1667,7 +1686,16 @@ fn view_developer_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) 
     let log = |id: &'static str, text: &'static str, which: &str| {
         small_button(id, None, text, ButtonKind::Tonal, p, app, Message::FetchDebugLog(which.to_string()), cx)
     };
-    let logs = row()
+    let clear_kind = if app.debug_log_title.contains("Call") {
+        Some("call")
+    } else if app.debug_log_title.contains("Replay") {
+        Some("replay")
+    } else if app.debug_log_title.contains("Socket") {
+        Some("socket")
+    } else {
+        None
+    };
+    let mut logs = row()
         .w_full()
         .flex_wrap()
         .gap(px(6.0))
@@ -1675,11 +1703,16 @@ fn view_developer_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) 
         .child(log("settings-log-replay", "Replay log", "replay"))
         .child(log("settings-log-socket", "Socket log", "socket"))
         .child(log("settings-log-startup", "Startup log", "startup"))
-        .child(spacer())
         .child(small_button(
             "settings-log-copy", None, "Copy", ButtonKind::Outlined, p, app,
             Message::CopyText(app.debug_log_text.clone()), cx,
         ));
+    if let Some(kind) = clear_kind {
+        logs = logs.child(small_button(
+            "settings-log-clear", None, "Clear", ButtonKind::Outlined, p, app,
+            Message::ClearDebugLog(kind.to_string()), cx,
+        ));
+    }
     let items = vec![
         toggle(
             "perf",

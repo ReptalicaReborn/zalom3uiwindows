@@ -503,6 +503,215 @@ pub fn read_image_dimensions_from_file(path: &std::path::Path) -> Option<(u32, u
     read_image_dimensions_from_bytes(&buf)
 }
 
+/// Extracts and normalizes a Zalo group invite link from arbitrary pasted text or a URL.
+///
+/// Accepts full URLs (`https://zalo.me/g/<code>`, `http://zalo.me/g/<code>`,
+/// `https://chat.zalo.me/g/<code>`), scheme-less links (`zalo.me/g/<code>`), links with query
+/// parameters/fragments, or a link embedded in a sentence, and returns canonical
+/// `https://zalo.me/g/<code>`.
+pub fn extract_zalo_group_link(raw: &str) -> Option<String> {
+    const MARKER: &str = "zalo.me/g/";
+    let lower = raw.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find(MARKER) {
+        let start = search_from + rel;
+        search_from = start + MARKER.len();
+
+        // Guard against lookalike domains such as `evilzalo.me/g/...`: the character immediately
+        // before `zalo.me/g/` must be start-of-string, `.`, `/`, whitespace, or punctuation.
+        if start > 0 {
+            let prev = lower.as_bytes()[start - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'-' {
+                continue;
+            }
+        }
+
+        let rest = &raw[start + MARKER.len()..];
+        let slug: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if slug.len() >= 4 {
+            return Some(format!("https://zalo.me/g/{slug}"));
+        }
+    }
+    None
+}
+
+/// Maps raw `/api/groups/join-link` error text into a user-friendly message plus whether the
+/// outcome represents a soft success (e.g. join request queued for admin approval, Zalo code 240).
+pub fn format_join_group_link_error(err: &str) -> (String, bool) {
+    let cleaned = err
+        .trim()
+        .strip_prefix("HTTP 502:")
+        .or_else(|| err.trim().strip_prefix("HTTP 400:"))
+        .or_else(|| err.trim().strip_prefix("HTTP 500:"))
+        .unwrap_or(err.trim())
+        .trim();
+    let lower = cleaned.to_ascii_lowercase();
+
+    if lower.contains("240")
+        || lower.contains("approval")
+        || lower.contains("pending")
+        || lower.contains("duyệt")
+        || lower.contains("duyet")
+    {
+        return (
+            "Join request sent — waiting for group admin approval.".to_string(),
+            true,
+        );
+    }
+    if lower.contains("178")
+        || lower.contains("already")
+        || lower.contains("đã tham gia")
+        || lower.contains("da tham gia")
+    {
+        return ("You're already a member of this group.".to_string(), false);
+    }
+    if lower.contains("invalid")
+        || lower.contains("expired")
+        || lower.contains("not found")
+        || lower.contains("không tồn tại")
+        || lower.contains("hết hạn")
+    {
+        return (
+            "This invite link is invalid or has expired.".to_string(),
+            false,
+        );
+    }
+    if cleaned.is_empty() || lower.contains("unknown zalo error") {
+        return (
+            "Could not join group. The invite link may be invalid, expired, or require approval."
+                .to_string(),
+            false,
+        );
+    }
+    (format!("Could not join group: {cleaned}"), false)
+}
+
+/// If `text` is a single standalone `http://` or `https://` URL (no surrounding words), returns
+/// that URL so the client can send it via `/api/threads/{kind}/{id}/link` for a rich link preview.
+pub fn extract_standalone_http_url(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.len() < 3 || (!host.contains('.') && !host.starts_with("localhost")) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Finds all `http://` and `https://` URLs inside `text`, returning `(byte_start, byte_end, url)`
+/// with trailing sentence punctuation stripped.
+pub fn extract_http_urls(text: &str) -> Vec<(usize, usize, String)> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lower.len() {
+        let next_https = lower[i..].find("https://").map(|o| i + o);
+        let next_http = lower[i..].find("http://").map(|o| i + o);
+        let start = match (next_https, next_http) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => break,
+        };
+        let mut end = text[start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+            .map(|o| start + o)
+            .unwrap_or(text.len());
+        while end > start {
+            let last = text[start..end].chars().next_back().unwrap_or(' ');
+            let strip = matches!(last, '.' | ',' | ';' | ':' | '!' | '?')
+                || (last == ')'
+                    && text[start..end].matches(')').count()
+                        > text[start..end].matches('(').count())
+                || (last == ']'
+                    && text[start..end].matches(']').count()
+                        > text[start..end].matches('[').count());
+            if strip {
+                end -= last.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let candidate = &text[start..end];
+        if extract_standalone_http_url(candidate).is_some() {
+            out.push((start, end, candidate.to_string()));
+        }
+        i = end.max(start + 7);
+    }
+    out
+}
+
+/// Computes Zalo wire-format UTF-16 mentions `(uid, pos_utf16, len_utf16)` for every `(uid, name)`
+/// selected from the `@mention` picker that still appears as `@<name>` in `text`.
+pub fn compute_utf16_mentions(text: &str, picked: &[(String, String)]) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    let mut used: Vec<(usize, usize)> = Vec::new();
+    for (uid, name) in picked {
+        if uid.is_empty() || name.is_empty() {
+            continue;
+        }
+        let needle = format!("@{name}");
+        let mut search_from = 0;
+        while let Some(rel) = text[search_from..].find(&needle) {
+            let byte_start = search_from + rel;
+            let byte_end = byte_start + needle.len();
+            search_from = byte_end;
+            let overlaps = used.iter().any(|&(s, e)| byte_start < e && byte_end > s);
+            if overlaps {
+                continue;
+            }
+            used.push((byte_start, byte_end));
+            let pos_utf16 = text[..byte_start].encode_utf16().count();
+            let len_utf16 = needle.encode_utf16().count();
+            out.push((uid.clone(), pos_utf16, len_utf16));
+            break;
+        }
+    }
+    out.sort_by_key(|(_, pos, _)| *pos);
+    out
+}
+
+/// Converts a UTF-16 `(pos, len)` span (as sent by Zalo in `Mention`) into a valid UTF-8 byte
+/// range `(start, end)` inside `text`.
+pub fn utf16_span_to_utf8_range(
+    text: &str,
+    pos_utf16: usize,
+    len_utf16: usize,
+) -> Option<(usize, usize)> {
+    if len_utf16 == 0 {
+        return None;
+    }
+    let end_utf16 = pos_utf16.checked_add(len_utf16)?;
+    let mut cur_utf16 = 0usize;
+    let mut byte_start = None;
+    let mut byte_end = None;
+    for (byte_idx, ch) in text.char_indices() {
+        if cur_utf16 == pos_utf16 {
+            byte_start = Some(byte_idx);
+        }
+        cur_utf16 += ch.len_utf16();
+        if cur_utf16 == end_utf16 {
+            byte_end = Some(byte_idx + ch.len_utf8());
+            break;
+        }
+        if cur_utf16 > end_utf16 {
+            break;
+        }
+    }
+    match (byte_start, byte_end) {
+        (Some(s), Some(e)) if s < e => Some((s, e)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,5 +889,71 @@ mod tests {
 
         assert_eq!(read_image_dimensions_from_file(&path), Some((400, 300)));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn extracts_and_normalizes_zalo_group_invite_links() {
+        assert_eq!(
+            extract_zalo_group_link("https://zalo.me/g/demo123").as_deref(),
+            Some("https://zalo.me/g/demo123")
+        );
+        assert_eq!(
+            extract_zalo_group_link("  zalo.me/g/AbCd_123-x?src=qr  ").as_deref(),
+            Some("https://zalo.me/g/AbCd_123-x")
+        );
+        assert_eq!(
+            extract_zalo_group_link("Join our team: http://chat.zalo.me/g/team99!").as_deref(),
+            Some("https://zalo.me/g/team99")
+        );
+        assert_eq!(extract_zalo_group_link("https://evilzalo.me/g/demo123"), None);
+        assert_eq!(extract_zalo_group_link("https://zalo.me/g/ab"), None);
+        assert_eq!(extract_zalo_group_link("not a link at all"), None);
+    }
+
+    #[test]
+    fn maps_join_group_link_errors_to_friendly_messages() {
+        let (msg, soft_ok) = format_join_group_link_error("HTTP 502: Error 240 waiting approval");
+        assert!(soft_ok);
+        assert!(msg.contains("admin approval"));
+
+        let (msg, soft_ok) = format_join_group_link_error("HTTP 502: code 178");
+        assert!(!soft_ok);
+        assert!(msg.contains("already a member"));
+
+        let (msg, soft_ok) = format_join_group_link_error("HTTP 502: Unknown Zalo error");
+        assert!(!soft_ok);
+        assert!(msg.contains("invalid, expired"));
+    }
+
+    #[test]
+    fn detects_standalone_and_inline_http_urls() {
+        assert_eq!(
+            extract_standalone_http_url("  https://example.com/docs?q=1  ").as_deref(),
+            Some("https://example.com/docs?q=1")
+        );
+        assert_eq!(extract_standalone_http_url("check https://example.com"), None);
+        assert_eq!(extract_standalone_http_url("https://localhost"), Some("https://localhost".into()));
+        assert_eq!(extract_standalone_http_url("not a url"), None);
+
+        let text = "See (https://example.com/a(b)) and http://foo.bar/baz.";
+        let urls = extract_http_urls(text);
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0].2, "https://example.com/a(b)");
+        assert_eq!(urls[1].2, "http://foo.bar/baz");
+        assert_eq!(&text[urls[0].0..urls[0].1], "https://example.com/a(b)");
+        assert_eq!(&text[urls[1].0..urls[1].1], "http://foo.bar/baz");
+    }
+
+    #[test]
+    fn computes_and_maps_utf16_mentions_with_emoji_and_vietnamese() {
+        // 🚀 takes 2 UTF-16 code units; "Đức" takes 3 UTF-16 code units.
+        let text = "🚀 Chào @Đức Nguyễn nha!";
+        let picked = vec![("u42".to_string(), "Đức Nguyễn".to_string())];
+        let mentions = compute_utf16_mentions(text, &picked);
+        assert_eq!(mentions.len(), 1);
+        let (uid, pos, len) = &mentions[0];
+        assert_eq!(uid, "u42");
+        let (s, e) = utf16_span_to_utf8_range(text, *pos, *len).expect("valid utf8 range");
+        assert_eq!(&text[s..e], "@Đức Nguyễn");
     }
 }

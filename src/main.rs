@@ -125,6 +125,7 @@ fn launch_daemon_backed_gui(root_dir: PathBuf, wake_call_id: Option<String>) {
 }
 
 fn run_gpui_with_daemon(root_dir: PathBuf, lock: DaemonLock) {
+    ui::typography::prepare_linux_emoji_fontconfig(&root_dir);
     let _tokio = ui::runtime::tokio_runtime().enter();
 
     gpui_kit::platform::application()
@@ -155,6 +156,8 @@ fn run_gpui_single_process_locked(root_dir: &std::path::Path, start_minimized: b
 }
 
 fn run_gpui_single_process(start_minimized: bool) {
+    let root_dir = resolve_app_root_dir();
+    ui::typography::prepare_linux_emoji_fontconfig(&root_dir);
     let _tokio = ui::runtime::tokio_runtime().enter();
 
     gpui_kit::platform::application()

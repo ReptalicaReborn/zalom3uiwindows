@@ -175,6 +175,9 @@ pub fn populate(app: &mut ZaloApp, view: &str) {
     threads[5].muted_until = Some(now_ms() + 3_600_000);
     threads[3].is_official_account = true;
     app.threads = threads;
+    for t in &app.threads {
+        app.no_more_history_threads.insert(t.key());
+    }
     app.messages_by_thread.insert(linh.key(), linh_msgs);
     app.messages_by_thread.insert(team.key(), team_msgs);
     app.friends = vec![
@@ -262,6 +265,31 @@ pub fn populate(app: &mut ZaloApp, view: &str) {
         "focus" => {
             open(app, &linh);
             app.expanded_msg_id = Some("l5".to_string());
+        }
+        "chat:long" => {
+            open(app, &linh);
+            let long_msgs = vec![
+                msg(
+                    &linh,
+                    "long1",
+                    ("linh", "Linh Trần"),
+                    false,
+                    12,
+                    "https://cdn.example.com/attachments/1310996471511781456/1579305571713028331/very_long_unbroken_filename_without_any_spaces_at_all_2026.png?token=abcdef0123456789abcdef0123456789",
+                ),
+                msg(
+                    &linh,
+                    "long2",
+                    me,
+                    true,
+                    10,
+                    "Đây là một tin nhắn rất dài để kiểm tra xuống dòng trên cửa sổ nhỏ — kể cả khi có chuỗi dài liên tục như AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA và emoji 🎉🔥❤️🥰🥳!",
+                ),
+            ];
+            app.messages_by_thread
+                .entry(linh.key())
+                .or_default()
+                .extend(long_msgs);
         }
         "lock" | "lock:pin" | "lock:hello" => {
             // `lock`: PIN and Windows Hello; `lock:pin` / `lock:hello`: just one. Hello is shown as

@@ -485,6 +485,8 @@ pub fn view_thread_list(
         };
         pane = pane.child(
             div()
+                .id("tl-fab-wrap")
+                .occlude()
                 .absolute()
                 .right(px(16.0))
                 .bottom(px(16.0 - (1.0 - ft) * 28.0))
@@ -963,7 +965,7 @@ fn thread_row(
             .truncate(),
     );
     if thread.is_muted() {
-        top_line = top_line.child(svg_icon(ICON_MUTE, 16.0, p.on_surface_variant));
+        top_line = top_line.child(svg_icon(ICON_MUTE, 16.0, p.on_surface_variant).flex_none());
     }
     top_line = top_line.child(spacer().min_w(px(0.0)));
     if let Some(last) = &thread.last_message {
@@ -974,7 +976,7 @@ fn thread_row(
                     delivery_icon_svg(deliv, p.on_surface_variant, row_bg),
                     w,
                     12.0,
-                ));
+                ).flex_none());
             }
         }
         top_line = top_line.child(
@@ -985,14 +987,14 @@ fn thread_row(
         );
     }
     if app.settings.vip_chats.contains(&key) {
-        top_line = top_line.child(svg_icon(ICON_STAR, 14.0, p.tertiary));
+        top_line = top_line.child(svg_icon(ICON_STAR, 14.0, p.tertiary).flex_none());
     }
     if thread.pinned {
         top_line = top_line.child(svg_icon(
             ICON_PIN_OUTLINED,
             14.0,
             p.on_surface_variant.alpha(0.7),
-        ));
+        ).flex_none());
     }
 
     // Bottom line: typing / draft / preview, then the @ and unread badges.

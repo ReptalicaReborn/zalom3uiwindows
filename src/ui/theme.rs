@@ -277,7 +277,7 @@ fn accent_spec(accent: ChatAccent) -> AccentSpec {
             dark_on_secondary_container: hex(0xDCE3FA),
             dark_outgoing: hex(0x2C6BED),
             dark_on_outgoing: hex(0xFFFFFF),
-            dark_tinted_bg: hex(0x11151E),
+            dark_tinted_bg: hex(0x121A2B),
         },
         ChatAccent::Gold => AccentSpec {
             swatch: hex(0xE6C275),
@@ -302,7 +302,7 @@ fn accent_spec(accent: ChatAccent) -> AccentSpec {
             dark_on_secondary_container: hex(0xEAE1D9),
             dark_outgoing: hex(0xE6C275),
             dark_on_outgoing: hex(0x1A1206),
-            dark_tinted_bg: hex(0x1B1710),
+            dark_tinted_bg: hex(0x211B11),
         },
         ChatAccent::Crimson => AccentSpec {
             swatch: hex(0xC93B4B),
@@ -327,7 +327,7 @@ fn accent_spec(accent: ChatAccent) -> AccentSpec {
             dark_on_secondary_container: hex(0xFFDADE),
             dark_outgoing: hex(0xB53242),
             dark_on_outgoing: hex(0xFFFFFF),
-            dark_tinted_bg: hex(0x1C1214),
+            dark_tinted_bg: hex(0x241418),
         },
         ChatAccent::Forest => AccentSpec {
             swatch: hex(0x1E7D54),
@@ -352,7 +352,7 @@ fn accent_spec(accent: ChatAccent) -> AccentSpec {
             dark_on_secondary_container: hex(0xD0E8D8),
             dark_outgoing: hex(0x1B704B),
             dark_on_outgoing: hex(0xFFFFFF),
-            dark_tinted_bg: hex(0x101914),
+            dark_tinted_bg: hex(0x112119),
         },
         ChatAccent::Plum => AccentSpec {
             swatch: hex(0x7B46B8),
@@ -377,7 +377,7 @@ fn accent_spec(accent: ChatAccent) -> AccentSpec {
             dark_on_secondary_container: hex(0xEBDEF7),
             dark_outgoing: hex(0x7340AE),
             dark_on_outgoing: hex(0xFFFFFF),
-            dark_tinted_bg: hex(0x18121E),
+            dark_tinted_bg: hex(0x1D1428),
         },
         ChatAccent::Teal => AccentSpec {
             swatch: hex(0x0E7C86),
@@ -402,7 +402,7 @@ fn accent_spec(accent: ChatAccent) -> AccentSpec {
             dark_on_secondary_container: hex(0xCDE7EA),
             dark_outgoing: hex(0x0E707A),
             dark_on_outgoing: hex(0xFFFFFF),
-            dark_tinted_bg: hex(0x10191A),
+            dark_tinted_bg: hex(0x102022),
         },
         ChatAccent::Slate => AccentSpec {
             swatch: hex(0x4B5A6E),
@@ -427,7 +427,7 @@ fn accent_spec(accent: ChatAccent) -> AccentSpec {
             dark_on_secondary_container: hex(0xDAE3F0),
             dark_outgoing: hex(0x445367),
             dark_on_outgoing: hex(0xFFFFFF),
-            dark_tinted_bg: hex(0x13161B),
+            dark_tinted_bg: hex(0x171C24),
         },
     }
 }
@@ -496,7 +496,7 @@ fn dynamic_accent_spec(seed: Color) -> AccentSpec {
         dark_on_secondary_container,
         dark_outgoing,
         dark_on_outgoing,
-        dark_tinted_bg: lerp_color(hex(0x121214), seed, 0.07),
+        dark_tinted_bg: lerp_color(hex(0x121214), seed, 0.12),
     }
 }
 
@@ -687,7 +687,7 @@ impl M3Palette {
             p.surface_container_high = hex(0x1A1A1C);
             p.surface_container_highest = hex(0x222225);
             p.chat.chat_bg = if appearance.tinted_background {
-                lerp_color(hex(0x000000), p.primary, 0.06)
+                lerp_color(hex(0x000000), p.primary, 0.09)
             } else {
                 hex(0x000000)
             };
@@ -736,6 +736,20 @@ pub const AVATAR_PALETTE: [AvatarColors; 12] = [
 /// Deterministic avatar colors matching Android `avatarColors(key)`.
 pub fn avatar_colors(key: &str) -> AvatarColors {
     AVATAR_PALETTE[avatar_color_index(key, AVATAR_PALETTE.len())]
+}
+
+/// Theme-aware avatar colors: crisp pastels in light mode, toned-down deep tint + pastel glyph in
+/// dark mode so letter avatars don't glare against dark panes.
+pub fn avatar_colors_for_theme(key: &str, dark: bool) -> AvatarColors {
+    let c = avatar_colors(key);
+    if dark {
+        AvatarColors {
+            container: lerp_color(hex(0x1F2024), c.content, 0.42),
+            content: c.container,
+        }
+    } else {
+        c
+    }
 }
 
 /// Group member name color on incoming bubbles, readable in both light & dark modes.

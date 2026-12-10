@@ -73,10 +73,15 @@ impl ZaloApp {
         if self.backend.is_daemon_mode() {
             let b = self.backend.clone();
             let s = self.settings.clone();
+            let lock = self.settings_save_lock.clone();
+            let inflight = self.settings_save_inflight.clone();
+            inflight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::spawn(async move {
+                let _guard = lock.lock().await;
                 if let Err(err) = b.save_desktop_settings_async(s).await {
                     tracing::warn!("Failed to persist settings via daemon: {err}");
                 }
+                inflight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             });
         } else if let Err(err) = self.backend.save_desktop_settings(&self.settings) {
             tracing::warn!("Failed to persist settings: {err}");
@@ -386,7 +391,7 @@ impl ZaloApp {
         self.last_modal = None;
         self.last_open_thread = None;
         self.chat_list.reset(0);
-        self.chat_list_rows.set((usize::MAX, 0));
+        self.chat_list_rows.set((usize::MAX, 0, 0));
 
         // Give the window teardown a moment to finish, then compact heaps (decommit) and trim.
         Task::perform(
@@ -500,6 +505,7 @@ impl ZaloApp {
             move |res| Message::MessagesLoaded {
                 key: key.clone(),
                 prepend,
+                requested_before: before,
                 res,
             },
         )
@@ -539,6 +545,13 @@ impl ZaloApp {
                         .and_then(Value::as_str)
                         .map(str::to_string);
                     info.last_online = val.get("lastOnline").and_then(Value::as_i64);
+                    if let Some(arr) = val.get("commonGroups").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Ok(ts) = serde_json::from_value::<ThreadSummary>(item.clone()) {
+                                info.common_groups.push(ts);
+                            }
+                        }
+                    }
                     info.own_role = val.get("ownRole").and_then(Value::as_str).and_then(GroupRole::parse);
                     if let Some(settings) = val.get("settings") {
                         info.locks = GroupLocks::from_settings(settings);
@@ -623,6 +636,12 @@ impl ZaloApp {
     }
 
     pub(crate) fn start_native_call_media(&self, call: &ActiveCall) {
+        self.backend
+            .call_media
+            .set_preferred_input_device(self.selected_input_device.clone());
+        self.backend
+            .call_media
+            .set_preferred_output_device(self.selected_output_device.clone());
         let record_peer = if self.settings.call_recording_enabled {
             Some((call.call_id.as_str(), call.caller_name.as_str()))
         } else {
@@ -637,6 +656,105 @@ impl ZaloApp {
         } else {
             self.backend.set_call_active(true);
         }
+    }
+
+    fn upsert_chat_message(&mut self, mut msg: ChatMessage, tasks: &mut Vec<Task<Message>>) {
+        normalize_own_message(&mut msg, self.status.own_id.as_deref());
+        if !self.settings.data_saver {
+            if let Some(u) = msg.attachment.as_ref().and_then(|a| a.display_image_url()) {
+                if let Some(t) = self.queue_image_fetch(u) {
+                    tasks.push(t);
+                }
+            }
+        }
+        if let Some(pid) = msg
+            .attachment
+            .as_ref()
+            .and_then(|a| a.poll.as_ref())
+            .map(|p| p.poll_id)
+        {
+            tasks.push(Task::done(Message::FetchPoll(pid)));
+        }
+        let key = msg.thread_key();
+        let counts_as_unread = !msg.is_self
+            && self.chat_scrolled_up
+            && self.active_thread.as_ref().is_some_and(|a| a.key() == key)
+            && !self
+                .messages_by_thread
+                .get(&key)
+                .is_some_and(|l| l.iter().any(|m| m.id == msg.id));
+        if counts_as_unread {
+            self.chat_unread_below += 1;
+        }
+        let list = self.messages_by_thread.entry(key).or_default();
+        // If this is a real echo of our own message, replace any matching optimistic `pending-*`
+        // placeholder so there is never a duplicate bubble.
+        if msg.is_self && !msg.id.starts_with("pending-") {
+            reconcile_pending_placeholder(list, &msg);
+        }
+        if let Some(existing) = list.iter_mut().find(|m| m.id == msg.id) {
+            let ts_changed = existing.ts != msg.ts;
+            *existing = msg;
+            if ts_changed {
+                list.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+            }
+        } else {
+            let out_of_order = list
+                .last()
+                .is_some_and(|last| (msg.ts, msg.id.as_str()) < (last.ts, last.id.as_str()));
+            list.push(msg);
+            if out_of_order {
+                list.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+            }
+        }
+    }
+
+    fn ingest_message_event(
+        &mut self,
+        payload: &Value,
+        tasks: &mut Vec<Task<Message>>,
+        open_chat_received_incoming: &mut bool,
+        need_threads_refresh: &mut bool,
+    ) {
+        let Some(msg_val) = payload.get("message") else {
+            *need_threads_refresh = true;
+            return;
+        };
+        let Ok(msg) = serde_json::from_value::<ChatMessage>(msg_val.clone()) else {
+            *need_threads_refresh = true;
+            return;
+        };
+        let key = msg.thread_key();
+        let is_self = msg.is_self;
+        let in_open_chat =
+            !is_self && self.active_thread.as_ref().is_some_and(|a| a.key() == key);
+        if !is_self
+            && self.settings.notifications_enabled
+            && !self.window_focused
+            && !self.hidden_to_tray
+        {
+            if let Some(hwnd) = self.hwnd {
+                crate::backend::tray::flash_window_taskbar(hwnd);
+            }
+        }
+        self.upsert_chat_message(msg, tasks);
+        if in_open_chat {
+            *open_chat_received_incoming = true;
+        } else {
+            *need_threads_refresh = true;
+        }
+    }
+
+    fn clear_active_call(&mut self) -> Task<Message> {
+        self.backend.call_media.stop_call_media();
+        self.backend.set_call_active(false);
+        self.active_call = None;
+        self.call_video_frame = None;
+        if self.exit_after_call && self.hidden_to_tray && self.backend.is_daemon_mode() {
+            self.exit_after_call = false;
+            return self.exit_gui_process();
+        }
+        Task::none()
     }
 
     pub(crate) fn handle_zalo_raw(&mut self, raw: &str) -> Task<Message> {
@@ -667,55 +785,104 @@ impl ZaloApp {
                 Task::none()
             }
             "message" => {
+                let mut tasks = Vec::new();
+                let mut open_chat_incoming = false;
+                let mut need_threads = false;
+                self.ingest_message_event(&val, &mut tasks, &mut open_chat_incoming, &mut need_threads);
+                if open_chat_incoming {
+                    if let Some(read) = self.mark_open_chat_read() {
+                        tasks.push(read);
+                    } else {
+                        need_threads = true;
+                    }
+                }
+                if need_threads {
+                    tasks.push(self.fetch_threads_task());
+                }
+                Task::batch(tasks)
+            }
+            "messages" => {
+                let mut tasks = Vec::new();
+                let mut open_chat_incoming = false;
+                let mut need_threads = false;
+                if let Some(items) = val
+                    .get("events")
+                    .or_else(|| val.get("messages"))
+                    .and_then(Value::as_array)
+                {
+                    for item in items {
+                        if item.get("message").is_some() {
+                            self.ingest_message_event(
+                                item,
+                                &mut tasks,
+                                &mut open_chat_incoming,
+                                &mut need_threads,
+                            );
+                        } else if let Ok(msg) = serde_json::from_value::<ChatMessage>(item.clone()) {
+                            let key = msg.thread_key();
+                            let in_open = !msg.is_self
+                                && self.active_thread.as_ref().is_some_and(|a| a.key() == key);
+                            self.upsert_chat_message(msg, &mut tasks);
+                            if in_open {
+                                open_chat_incoming = true;
+                            } else {
+                                need_threads = true;
+                            }
+                        }
+                    }
+                } else {
+                    need_threads = true;
+                }
+                if open_chat_incoming {
+                    if let Some(read) = self.mark_open_chat_read() {
+                        tasks.push(read);
+                    } else {
+                        need_threads = true;
+                    }
+                }
+                if need_threads {
+                    tasks.push(self.fetch_threads_task());
+                }
+                Task::batch(tasks)
+            }
+            "message_updated" => {
+                let mut tasks = Vec::new();
                 if let Some(msg_val) = val.get("message") {
                     if let Ok(msg) = serde_json::from_value::<ChatMessage>(msg_val.clone()) {
-                        let key = msg.thread_key();
-                        let mut tasks = Vec::new();
-                        if !self.settings.data_saver {
-                            if let Some(u) =
-                                msg.attachment.as_ref().and_then(|a| a.display_image_url())
-                            {
-                                if let Some(t) = self.queue_image_fetch(u) {
-                                    tasks.push(t);
-                                }
-                            }
+                        self.upsert_chat_message(msg, &mut tasks);
+                    }
+                }
+                Task::batch(tasks)
+            }
+            "messages_updated" => {
+                let mut tasks = Vec::new();
+                if let Some(items) = val.get("messages").and_then(Value::as_array) {
+                    for item in items {
+                        if let Ok(msg) = serde_json::from_value::<ChatMessage>(item.clone()) {
+                            self.upsert_chat_message(msg, &mut tasks);
                         }
-                        if let Some(pid) = msg
-                            .attachment
-                            .as_ref()
-                            .and_then(|a| a.poll.as_ref())
-                            .map(|p| p.poll_id)
-                        {
-                            tasks.push(Task::done(Message::FetchPoll(pid)));
-                        }
-                        // Someone else's message in the chat on screen is read as it arrives (Android does
-                        // the same); the read reloads the list itself, after the count is cleared.
-                        let is_self = msg.is_self;
-                        let in_open_chat = !is_self
-                            && self.active_thread.as_ref().is_some_and(|a| a.key() == key);
-                        if !is_self
-                            && self.settings.notifications_enabled
-                            && !self.window_focused
-                            && !self.hidden_to_tray
-                        {
-                            if let Some(hwnd) = self.hwnd {
-                                crate::backend::tray::flash_window_taskbar(hwnd);
-                            }
-                        }
-                        let list = self.messages_by_thread.entry(key).or_default();
-                        if let Some(existing) = list.iter_mut().find(|m| m.id == msg.id) {
-                            *existing = msg;
-                        } else {
-                            list.push(msg);
-                        }
-                        match in_open_chat.then(|| self.mark_open_chat_read()).flatten() {
-                            Some(read) => tasks.push(read),
-                            None => tasks.push(self.fetch_threads_task()),
-                        }
-                        return Task::batch(tasks);
+                    }
+                }
+                Task::batch(tasks)
+            }
+            "message_deleted" => {
+                let kind = val.get("threadKind").and_then(Value::as_str).unwrap_or("");
+                let tid = val.get("threadId").and_then(Value::as_str).unwrap_or("");
+                let mid = val.get("id").and_then(Value::as_str).unwrap_or("");
+                if !kind.is_empty() && !tid.is_empty() && !mid.is_empty() {
+                    let key = format!("{kind}:{tid}");
+                    if let Some(list) = self.messages_by_thread.get_mut(&key) {
+                        list.retain(|m| m.id != mid);
                     }
                 }
                 self.fetch_threads_task()
+            }
+            "poll" => {
+                if let Some(pid) = val.get("pollId").and_then(Value::as_i64) {
+                    Task::done(Message::FetchPoll(pid))
+                } else {
+                    Task::none()
+                }
             }
             // A chat was read, here or on another device: drop its badge now and reload the list.
             "read" => {
@@ -727,6 +894,11 @@ impl ZaloApp {
             "threads" | "thread" | "reaction" | "recall" | "seen" | "delivered" => {
                 let mut tasks = vec![self.fetch_threads_task()];
                 if let Some(active) = self.active_thread.clone() {
+                    if matches!(ev_type, "threads" | "thread") && active.kind == "group" {
+                        // Refresh group metadata/locks/roles so admin lockSendMsg or role changes
+                        // update the composer without having to reselect the chat.
+                        tasks.push(self.fetch_thread_info_task(active.clone()));
+                    }
                     tasks.push(self.fetch_messages_task(active, None));
                 }
                 Task::batch(tasks)
@@ -734,35 +906,132 @@ impl ZaloApp {
             "typing" => {
                 let kind = val.get("threadKind").and_then(Value::as_str).unwrap_or("user");
                 let tid = val.get("threadId").and_then(Value::as_str).unwrap_or("");
-                let name = val.get("fromName").and_then(Value::as_str).unwrap_or("");
+                let name = val
+                    .get("name")
+                    .or_else(|| val.get("fromName"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 if !tid.is_empty() {
                     self.typing_by_thread
                         .insert(format!("{kind}:{tid}"), (name.to_string(), now_ms()));
                 }
                 Task::none()
             }
+            "upload_progress" => {
+                let kind = val.get("threadKind").and_then(Value::as_str).unwrap_or("");
+                let tid = val.get("threadId").and_then(Value::as_str).unwrap_or("");
+                if !kind.is_empty() && !tid.is_empty() {
+                    let key = format!("{kind}:{tid}");
+                    let done = val.get("done").and_then(Value::as_bool).unwrap_or(false);
+                    if done {
+                        self.upload_progress_by_thread.remove(&key);
+                    } else {
+                        let upload_id = val
+                            .get("uploadId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let sent = val.get("sent").and_then(Value::as_u64).unwrap_or(0);
+                        let total = val.get("total").and_then(Value::as_u64).unwrap_or(0);
+                        self.upload_progress_by_thread.insert(
+                            key,
+                            super::UploadProgressState {
+                                upload_id,
+                                sent,
+                                total,
+                                updated_at: now_ms(),
+                            },
+                        );
+                    }
+                }
+                Task::none()
+            }
             "call" => {
                 if let Some(call_val) = val.get("call") {
                     if call_val.is_null() {
-                        self.backend.call_media.stop_call_media();
-                        self.backend.set_call_active(false);
-                        self.active_call = None;
-                        self.call_video_frame = None;
-                        if self.exit_after_call && self.hidden_to_tray && self.backend.is_daemon_mode()
-                        {
-                            self.exit_after_call = false;
-                            return self.exit_gui_process();
+                        return self.clear_active_call();
+                    }
+                    let call_type = call_val.get("type").and_then(Value::as_str).unwrap_or("");
+                    match call_type {
+                        "ended" => {
+                            let ended_id = call_val.get("callId").and_then(Value::as_str);
+                            let matches_active = match (&self.active_call, ended_id) {
+                                (Some(cur), Some(eid)) if !eid.is_empty() => cur.call_id == eid,
+                                _ => true,
+                            };
+                            if matches_active {
+                                return self.clear_active_call();
+                            }
                         }
-                    } else if let Ok(c) = serde_json::from_value::<ActiveCall>(call_val.clone()) {
-                        let became_connected = c.state == "connected"
-                            && self
-                                .active_call
-                                .as_ref()
-                                .is_none_or(|prev| prev.state != "connected");
-                        if became_connected && !self.backend.call_media.is_active() {
-                            self.start_native_call_media(&c);
+                        "peer" => {
+                            let peer_call_id = call_val.get("callId").and_then(Value::as_str);
+                            let muted = call_val.get("muted").and_then(Value::as_bool);
+                            let camera_on = call_val.get("cameraOn").and_then(Value::as_bool);
+                            if let Some(cur) = self.active_call.as_mut() {
+                                if peer_call_id.is_none_or(|id| id.is_empty() || id == cur.call_id) {
+                                    if let Some(m) = muted {
+                                        cur.peer_muted = m;
+                                    }
+                                    if let Some(cam) = camera_on {
+                                        cur.peer_camera_on = cam;
+                                    }
+                                }
+                            }
                         }
-                        self.active_call = Some(c);
+                        "incoming" => {
+                            let inner = call_val.get("call").unwrap_or(call_val);
+                            let call_id = inner
+                                .get("callId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let caller_id = inner
+                                .get("callerId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let caller_name = inner
+                                .get("callerName")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| inner.get("displayName").and_then(Value::as_str))
+                                .unwrap_or("Incoming call")
+                                .to_string();
+                            let video = inner.get("video").and_then(Value::as_bool).unwrap_or(false);
+                            let already_answered = self.active_call.as_ref().is_some_and(|cur| {
+                                cur.call_id == call_id
+                                    && matches!(cur.state.as_str(), "connecting" | "connected")
+                            });
+                            if !call_id.is_empty() && !already_answered {
+                                self.active_call = Some(ActiveCall {
+                                    call_id,
+                                    caller_id,
+                                    caller_name,
+                                    video,
+                                    state: "incoming".to_string(),
+                                    connected_at: None,
+                                    outgoing: false,
+                                    peer_muted: false,
+                                    peer_camera_on: video,
+                                });
+                            }
+                        }
+                        _ => {
+                            if let Ok(mut c) = serde_json::from_value::<ActiveCall>(call_val.clone()) {
+                                if let Some(prev) = &self.active_call {
+                                    if prev.call_id == c.call_id {
+                                        c.peer_muted = prev.peer_muted;
+                                        c.peer_camera_on = prev.peer_camera_on;
+                                    }
+                                }
+                                let should_start = c.state == "connected"
+                                    && !self.backend.call_media.is_active();
+                                if should_start {
+                                    self.start_native_call_media(&c);
+                                }
+                                self.active_call = Some(c);
+                            }
+                        }
                     }
                 }
                 Task::none()
@@ -770,6 +1039,9 @@ impl ZaloApp {
             "history_sync" => {
                 if let Some(hs_val) = val.get("status").or_else(|| val.get("historySync")) {
                     if let Ok(hs) = serde_json::from_value::<HistorySyncStatus>(hs_val.clone()) {
+                        if hs.imported > self.history_sync.imported || hs.state == "done" {
+                            self.no_more_history_threads.clear();
+                        }
                         self.history_sync = hs;
                     }
                 }
@@ -993,7 +1265,13 @@ impl ZaloApp {
                 }
                 BackendEvent::ActivateWindow { .. } => self.show_window_from_tray(),
                 BackendEvent::SettingsSynced(next) => {
-                    self.settings = next;
+                    if self
+                        .settings_save_inflight
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        == 0
+                    {
+                        self.settings = next;
+                    }
                     Task::none()
                 }
                 BackendEvent::DaemonQuit => self.exit_gui_process(),
@@ -1002,19 +1280,24 @@ impl ZaloApp {
                     self.show_toast("Reconnecting to background service…");
                     if self.backend.is_daemon_mode() {
                         let root_dir = self.backend.core.root_dir().to_path_buf();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(800)).await;
-                            if crate::backend::daemon::probe_running_daemon(&root_dir)
-                                .await
-                                .is_none()
-                            {
-                                if let Err(err) = crate::backend::daemon::spawn_daemon_process() {
-                                    tracing::warn!(
-                                        "Failed to auto-respawn background daemon: {err}"
-                                    );
+                        return Task::perform(
+                            async move {
+                                tokio::time::sleep(Duration::from_millis(800)).await;
+                                if crate::backend::daemon::probe_running_daemon(&root_dir)
+                                    .await
+                                    .is_none()
+                                {
+                                    if let Err(err) =
+                                        crate::backend::daemon::spawn_daemon_process()
+                                    {
+                                        tracing::warn!(
+                                            "Failed to auto-respawn background daemon: {err}"
+                                        );
+                                    }
                                 }
-                            }
-                        });
+                            },
+                            |_| Message::Noop,
+                        );
                     }
                     Task::none()
                 }
@@ -1085,6 +1368,9 @@ impl ZaloApp {
                 let s = self.settings.server.clone();
                 self.active_thread = None;
                 self.threads.clear();
+                self.messages_by_thread.clear();
+                self.loading_older_threads.clear();
+                self.no_more_history_threads.clear();
                 self.settings_open = false;
                 Task::perform(
                     async move {
@@ -1354,6 +1640,9 @@ impl ZaloApp {
                 self.flush_drafts_if_dirty();
                 let key = tref.key();
                 self.active_thread = Some(tref.clone());
+                self.chat_scrolled_up = false;
+                self.chat_unread_below = 0;
+                self.chat_list.set_follow_mode(gpui_kit::FollowMode::Tail);
                 self.thread_menu_open = None;
                 self.reply_to = None;
                 self.expanded_msg_id = None;
@@ -1362,6 +1651,7 @@ impl ZaloApp {
                 self.in_chat_search_open = false;
                 self.in_chat_search_query.clear();
                 self.in_chat_search_cursor = 0;
+                self.composer_mentions.clear();
                 self.composer_text = self.settings.drafts.get(&key).cloned().unwrap_or_default();
                 self.group_rename_input = self
                     .threads
@@ -1394,6 +1684,8 @@ impl ZaloApp {
             Message::CloseActiveThread => {
                 self.flush_drafts_if_dirty();
                 self.active_thread = None;
+                self.chat_scrolled_up = false;
+                self.chat_unread_below = 0;
                 self.chat_info_open = false;
                 self.in_chat_search_open = false;
                 self.in_chat_search_query.clear();
@@ -1565,69 +1857,160 @@ impl ZaloApp {
             }
 
             // ---- Messages & Composer ----
-            Message::MessagesLoaded { key, prepend, res } => match res {
-                Ok(mut incoming) => {
-                    incoming.sort_by_key(|m| m.ts);
-                    let mut tasks = Vec::new();
-                    for m in &incoming {
-                        if !self.settings.data_saver {
-                            if let Some(u) =
-                                m.attachment.as_ref().and_then(|a| a.display_image_url())
+            Message::MessagesLoaded {
+                key,
+                prepend,
+                requested_before,
+                res,
+            } => {
+                if prepend {
+                    self.loading_older_threads.remove(&key);
+                }
+                match res {
+                    Ok(mut incoming) => {
+                        let own_id = self.status.own_id.as_deref();
+                        for m in &mut incoming {
+                            normalize_own_message(m, own_id);
+                        }
+                        incoming.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+                        let incoming_len = incoming.len();
+                        let mut tasks = Vec::new();
+                        for m in &incoming {
+                            if !self.settings.data_saver {
+                                if let Some(u) =
+                                    m.attachment.as_ref().and_then(|a| a.display_image_url())
+                                {
+                                    if let Some(t) = self.queue_image_fetch(u) {
+                                        tasks.push(t);
+                                    }
+                                }
+                            }
+                            if let Some(pid) = m
+                                .attachment
+                                .as_ref()
+                                .and_then(|a| a.poll.as_ref())
+                                .map(|p| p.poll_id)
                             {
-                                if let Some(t) = self.queue_image_fetch(u) {
-                                    tasks.push(t);
+                                if !self.polls.contains_key(&pid) {
+                                    tasks.push(Task::done(Message::FetchPoll(pid)));
                                 }
                             }
                         }
-                        if let Some(pid) = m
-                            .attachment
-                            .as_ref()
-                            .and_then(|a| a.poll.as_ref())
-                            .map(|p| p.poll_id)
-                        {
-                            if !self.polls.contains_key(&pid) {
-                                tasks.push(Task::done(Message::FetchPoll(pid)));
+                        if prepend {
+                            let existing = self.messages_by_thread.entry(key.clone()).or_default();
+                            let seen: HashSet<String> =
+                                existing.iter().map(|m| m.id.clone()).collect();
+                            let oldest_returned_ts = incoming.first().map(|m| m.ts);
+                            let older: Vec<ChatMessage> = incoming
+                                .into_iter()
+                                .filter(|m| !seen.contains(&m.id))
+                                .collect();
+                            if older.is_empty() {
+                                // If we requested `oldest + 1` (inclusive boundary) and every slot
+                                // in a full 50-item page was already seen at that exact millisecond,
+                                // step back one millisecond to avoid getting stuck.
+                                let same_ms_overflow = incoming_len >= 50
+                                    && requested_before.is_some_and(|b| {
+                                        oldest_returned_ts == Some(b.saturating_sub(1))
+                                    });
+                                if same_ms_overflow {
+                                    if let Some((kind, id)) = key.split_once(':') {
+                                        let fallback_before =
+                                            requested_before.map(|b| b.saturating_sub(1));
+                                        self.loading_older_threads.insert(key.clone());
+                                        tasks.push(self.fetch_messages_task(
+                                            ThreadRef {
+                                                kind: kind.to_string(),
+                                                id: id.to_string(),
+                                            },
+                                            fallback_before,
+                                        ));
+                                    }
+                                } else {
+                                    self.no_more_history_threads.insert(key.clone());
+                                }
+                            } else {
+                                if incoming_len < 50 {
+                                    self.no_more_history_threads.insert(key.clone());
+                                }
+                                let mut merged = older;
+                                merged.append(existing);
+                                merged.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+                                *existing = merged;
+                                if self.active_thread.as_ref().is_some_and(|t| t.key() == key) {
+                                    self.chat_list_prepended.set(true);
+                                }
+                            }
+                        } else {
+                            // Merge into existing history so background `"threads"` refreshes never
+                            // discard older messages the user has paged in.
+                            let existing = self.messages_by_thread.entry(key.clone()).or_default();
+                            if existing.is_empty() {
+                                if incoming_len < 50 {
+                                    self.no_more_history_threads.insert(key.clone());
+                                }
+                                *existing = incoming;
+                            } else {
+                                for m in &incoming {
+                                    if m.is_self && !m.id.starts_with("pending-") {
+                                        reconcile_pending_placeholder(existing, m);
+                                    }
+                                }
+                                let mut by_id: HashMap<String, usize> = existing
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, m)| (m.id.clone(), i))
+                                    .collect();
+                                for m in incoming {
+                                    if let Some(&idx) = by_id.get(&m.id) {
+                                        existing[idx] = m;
+                                    } else {
+                                        let idx = existing.len();
+                                        by_id.insert(m.id.clone(), idx);
+                                        existing.push(m);
+                                    }
+                                }
+                                existing
+                                    .sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
                             }
                         }
+                        if self.in_chat_search_open
+                            && self.active_thread.as_ref().is_some_and(|t| t.key() == key)
+                        {
+                            let matches = self.active_in_chat_search_matches();
+                            self.in_chat_search_cursor = if matches.is_empty() {
+                                0
+                            } else {
+                                self.in_chat_search_cursor.min(matches.len() - 1)
+                            };
+                        }
+                        Task::batch(tasks)
                     }
-                    if prepend {
-                        let existing = self.messages_by_thread.entry(key.clone()).or_default();
-                        let seen: HashSet<String> =
-                            existing.iter().map(|m| m.id.clone()).collect();
-                        let older: Vec<ChatMessage> = incoming
-                            .into_iter()
-                            .filter(|m| !seen.contains(&m.id))
-                            .collect();
-                        let mut merged = older;
-                        merged.append(existing);
-                        *existing = merged;
-                    } else {
-                        self.messages_by_thread.insert(key.clone(), incoming);
+                    Err(err) => {
+                        self.show_toast(format!("Failed to load messages: {err}"));
+                        Task::none()
                     }
-                    if self.in_chat_search_open
-                        && self.active_thread.as_ref().is_some_and(|t| t.key() == key)
-                    {
-                        let matches = self.active_in_chat_search_matches();
-                        self.in_chat_search_cursor = if matches.is_empty() {
-                            0
-                        } else {
-                            self.in_chat_search_cursor.min(matches.len() - 1)
-                        };
-                    }
-                    Task::batch(tasks)
                 }
-                Err(err) => {
-                    self.show_toast(format!("Failed to load messages: {err}"));
-                    Task::none()
-                }
-            },
+            }
             Message::LoadOlderMessages(tref) => {
-                let oldest = self
+                let key = tref.key();
+                if self.loading_older_threads.contains(&key)
+                    || self.no_more_history_threads.contains(&key)
+                {
+                    return Task::none();
+                }
+                // `before` on the server is strictly exclusive (`m.ts < before`); request
+                // `oldest_ts + 1` so messages sharing the boundary millisecond are included and
+                // deduplicated client-side by `id`.
+                let before = self
                     .messages_by_thread
-                    .get(&tref.key())
+                    .get(&key)
                     .and_then(|v| v.first())
-                    .map(|m| m.ts);
-                self.fetch_messages_task(tref, oldest)
+                    .map(|m| m.ts.saturating_add(1));
+                if before.is_some() {
+                    self.loading_older_threads.insert(key);
+                }
+                self.fetch_messages_task(tref, before)
             }
             Message::ToggleInChatSearch => {
                 self.in_chat_search_open = !self.in_chat_search_open;
@@ -1673,6 +2056,13 @@ impl ZaloApp {
                     Task::done(Message::InChatSearchPrev)
                 }
             }
+            Message::ScrollChatToBottom => {
+                self.chat_list.scroll_to_end();
+                self.chat_list.set_follow_mode(gpui_kit::FollowMode::Tail);
+                self.chat_scrolled_up = false;
+                self.chat_unread_below = 0;
+                Task::none()
+            }
             Message::ToggleChatInfo => {
                 self.chat_info_open = !self.chat_info_open;
                 if self.chat_info_open {
@@ -1696,6 +2086,7 @@ impl ZaloApp {
                     let key = tref.key();
                     if v.trim().is_empty() {
                         self.settings.drafts.remove(&key);
+                        self.composer_mentions.clear();
                     } else {
                         self.settings.drafts.insert(key, v);
                     }
@@ -1742,39 +2133,179 @@ impl ZaloApp {
                     return Task::none();
                 }
                 self.composer_text.clear();
+                let picked_mentions = std::mem::take(&mut self.composer_mentions);
                 self.settings.drafts.remove(&tref.key());
                 self.drafts_dirty = false;
                 self.save_settings();
-                let quote_id = self.reply_to.take().map(|m| m.id);
+                let orig_reply = self.reply_to.take();
+                let quote_id = orig_reply.as_ref().map(|m| m.id.clone());
                 let ttl_ms = self
                     .thread_info
                     .get(&tref.key())
                     .map(|i| i.ttl_ms)
                     .unwrap_or(0);
 
-                let mut payload = json!({ "text": text });
+                let mentions = if tref.kind == "group" {
+                    crate::utils::compute_utf16_mentions(&text, &picked_mentions)
+                } else {
+                    Vec::new()
+                };
+
+                // Insert an optimistic outgoing bubble immediately so sent messages appear even
+                // before (or if) Zalo echoes them back over the WebSocket.
+                static PENDING_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let seq = PENDING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let now = now_ms();
+                let temp_id = format!("pending-{now}-{seq}");
+                let optimistic = ChatMessage {
+                    id: temp_id.clone(),
+                    thread_id: tref.id.clone(),
+                    thread_kind: tref.kind.clone(),
+                    from_id: self.status.own_id.clone().unwrap_or_default(),
+                    from_name: self.status.own_name.clone().unwrap_or_default(),
+                    is_self: true,
+                    text: text.clone(),
+                    ts: now,
+                    status: Some("sending".to_string()),
+                    quote: orig_reply.as_ref().map(|r| crate::models::Quote {
+                        msg_id: r.id.clone(),
+                        from_id: r.from_id.clone(),
+                        from_name: r.from_name.clone(),
+                        text: r.text.clone(),
+                    }),
+                    mentions: mentions
+                        .iter()
+                        .map(|(uid, pos, len)| crate::models::Mention {
+                            uid: uid.clone(),
+                            pos: *pos,
+                            len: *len,
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                if let Some(th) = self.threads.iter_mut().find(|t| t.key() == tref.key()) {
+                    th.last_message = Some(optimistic.clone());
+                }
+                self.messages_by_thread
+                    .entry(tref.key())
+                    .or_default()
+                    .push(optimistic);
+
+                // Standalone URL (no reply quote, no mentions) → try `/link` for a rich link
+                // preview, and fall back to plain `/messages` if link preview lookup fails.
+                let standalone_link = if quote_id.is_none() && mentions.is_empty() {
+                    crate::utils::extract_standalone_http_url(&text)
+                } else {
+                    None
+                };
+
+                let mut msg_payload = json!({ "text": text });
                 if let Some(qid) = quote_id {
-                    payload["quoteMsgId"] = json!(qid);
+                    msg_payload["quoteId"] = json!(qid);
+                }
+                if !mentions.is_empty() {
+                    msg_payload["mentions"] = json!(mentions
+                        .into_iter()
+                        .map(|(uid, pos, len)| json!({ "uid": uid, "pos": pos, "len": len }))
+                        .collect::<Vec<_>>());
                 }
                 if ttl_ms > 0 {
-                    payload["ttl"] = json!(ttl_ms);
+                    msg_payload["ttl"] = json!(ttl_ms);
                 }
 
+                let msg_endpoint = format!("/api/threads/{}/{}/messages", tref.kind, tref.id);
+                let link_endpoint = format!("/api/threads/{}/{}/link", tref.kind, tref.id);
+                let orig_text = text;
+                let tref_req = tref.clone();
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 Task::perform(
                     async move {
-                        b.request_empty(
-                            &s,
-                            "POST",
-                            &format!("/api/threads/{}/{}/messages", tref.kind, tref.id),
-                            Some(payload),
-                        )
-                        .await
-                        .map(|_| String::new())
+                        if let Some(link) = standalone_link {
+                            let mut link_payload = json!({ "link": link });
+                            if ttl_ms > 0 {
+                                link_payload["ttl"] = json!(ttl_ms);
+                            }
+                            if b.request_empty(&s, "POST", &link_endpoint, Some(link_payload))
+                                .await
+                                .is_ok()
+                            {
+                                return Ok(None);
+                            }
+                            // Link preview lookup failed (e.g. unreachable/private URL) — fall
+                            // back to sending the URL as a plain text message so nothing is lost.
+                        }
+                        let resp: Value = b
+                            .request_json(&s, "POST", &msg_endpoint, Some(msg_payload))
+                            .await?;
+                        let msg_id = resp
+                            .get("msgId")
+                            .and_then(|id| {
+                                id.as_str()
+                                    .map(str::to_string)
+                                    .or_else(|| id.as_i64().map(|n| n.to_string()))
+                            })
+                            .filter(|id| !id.is_empty());
+                        Ok(msg_id)
                     },
-                    Message::ActionResult,
+                    move |res| Message::SendMessageResult {
+                        tref: tref_req,
+                        temp_id,
+                        orig_text,
+                        orig_mentions: picked_mentions,
+                        orig_reply,
+                        res,
+                    },
                 )
+            }
+            Message::SendMessageResult {
+                tref,
+                temp_id,
+                orig_text,
+                orig_mentions,
+                orig_reply,
+                res,
+            } => {
+                let key = tref.key();
+                match res {
+                    Ok(real_id) => {
+                        if let Some(list) = self.messages_by_thread.get_mut(&key) {
+                            if let Some(rid) = real_id {
+                                let echo_already_present = list.iter().any(|m| m.id == rid);
+                                if echo_already_present {
+                                    list.retain(|m| m.id != temp_id);
+                                } else if let Some(slot) =
+                                    list.iter_mut().find(|m| m.id == temp_id)
+                                {
+                                    slot.id = rid;
+                                    slot.status = Some("sent".to_string());
+                                }
+                            } else if let Some(slot) = list.iter_mut().find(|m| m.id == temp_id) {
+                                slot.status = Some("sent".to_string());
+                            }
+                        }
+                        self.fetch_threads_task()
+                    }
+                    Err(err) => {
+                        if let Some(list) = self.messages_by_thread.get_mut(&key) {
+                            list.retain(|m| m.id != temp_id);
+                        }
+                        // Restore composer contents on failure if user hasn't started typing anew.
+                        if self.active_thread.as_ref().map(ThreadRef::key).as_deref()
+                            == Some(key.as_str())
+                            && self.composer_text.trim().is_empty()
+                        {
+                            self.composer_text = orig_text;
+                            self.composer_mentions = orig_mentions;
+                            if self.reply_to.is_none() {
+                                self.reply_to = orig_reply;
+                            }
+                        }
+                        self.show_toast(format!("Failed to send: {err}"));
+                        Task::none()
+                    }
+                }
             }
             Message::StartReply(msg) => {
                 self.reply_to = Some(msg);
@@ -1785,12 +2316,15 @@ impl ZaloApp {
                 self.reply_to = None;
                 Task::none()
             }
-            Message::InsertMention { name } => {
+            Message::InsertMention { uid, name } => {
                 if let Some(pos) = self.composer_text.rfind('@') {
                     self.composer_text.truncate(pos);
                     self.composer_text.push('@');
                     self.composer_text.push_str(&name);
                     self.composer_text.push(' ');
+                    if !uid.is_empty() {
+                        self.composer_mentions.push((uid, name));
+                    }
                 }
                 Task::none()
             }
@@ -1857,58 +2391,74 @@ impl ZaloApp {
                 let Some(tref) = self.active_thread.clone() else {
                     return Task::none();
                 };
-                let Ok(mut cb) = arboard::Clipboard::new() else {
-                    return Task::none();
-                };
-                // Ctrl+V reaches here even while a text field is focused. Clipboards holding text
-                // too (a spreadsheet range, a web page selection) are a text paste, handled by the
-                // field itself; only a picture alone is sent as an image.
-                if cb.get_text().is_ok_and(|t| !t.trim().is_empty()) {
-                    return Task::none();
-                }
-                let Ok(img_data) = cb.get_image() else {
-                    return Task::none();
-                };
-                let Some(rgba) = image::RgbaImage::from_raw(
-                    img_data.width as u32,
-                    img_data.height as u32,
-                    img_data.bytes.into_owned(),
-                ) else {
-                    return Task::none();
-                };
-                let mut png_bytes = Vec::new();
-                if image::DynamicImage::ImageRgba8(rgba)
-                    .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-                    .is_err()
-                {
-                    return Task::none();
-                }
-                let fname = format!("clipboard-{}.png", now_ms());
-                match self.backend.core.save_temp_bytes(&fname, &png_bytes) {
-                    Ok(path) => {
-                        let q: String = url::form_urlencoded::Serializer::new(String::new())
-                            .append_pair("name", &fname)
-                            .finish();
-                        let endpoint =
-                            format!("/api/threads/{}/{}/attachments?{q}", tref.kind, tref.id);
-                        let b = self.backend.clone();
-                        let s = self.settings.server.clone();
-                        self.show_toast("Sending pasted image…");
-                        Task::perform(
-                            async move {
-                                b.upload_file(&s, &endpoint, "image/png", &path)
-                                    .await
-                                    .map(|_| "Sent pasted image".to_string())
-                            },
-                            Message::ActionResult,
-                        )
-                    }
-                    Err(err) => {
-                        self.show_toast(err);
-                        Task::none()
-                    }
-                }
+                let core = std::sync::Arc::clone(&self.backend.core);
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || -> Result<Option<(String, PathBuf)>, String> {
+                            let Ok(mut cb) = arboard::Clipboard::new() else {
+                                return Ok(None);
+                            };
+                            // Ctrl+V reaches here even while a text field is focused. Clipboards holding
+                            // text too (a spreadsheet range, a web page selection) are a text paste,
+                            // handled by the field itself; only a picture alone is sent as an image.
+                            if cb.get_text().is_ok_and(|t| !t.trim().is_empty()) {
+                                return Ok(None);
+                            }
+                            let Ok(img_data) = cb.get_image() else {
+                                return Ok(None);
+                            };
+                            let Some(rgba) = image::RgbaImage::from_raw(
+                                img_data.width as u32,
+                                img_data.height as u32,
+                                img_data.bytes.into_owned(),
+                            ) else {
+                                return Ok(None);
+                            };
+                            let mut png_bytes = Vec::new();
+                            if image::DynamicImage::ImageRgba8(rgba)
+                                .write_to(
+                                    &mut std::io::Cursor::new(&mut png_bytes),
+                                    image::ImageFormat::Png,
+                                )
+                                .is_err()
+                            {
+                                return Ok(None);
+                            }
+                            let fname = format!("clipboard-{}.png", now_ms());
+                            let path = core.save_temp_bytes(&fname, &png_bytes)?;
+                            Ok(Some((fname, path)))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Clipboard read failed: {e}")))
+                    },
+                    move |res| Message::ClipboardImageReady { tref, res },
+                )
             }
+            Message::ClipboardImageReady { tref, res } => match res {
+                Ok(Some((fname, path))) => {
+                    let q: String = url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("name", &fname)
+                        .finish();
+                    let endpoint =
+                        format!("/api/threads/{}/{}/attachments?{q}", tref.kind, tref.id);
+                    let b = self.backend.clone();
+                    let s = self.settings.server.clone();
+                    self.show_toast("Sending pasted image…");
+                    Task::perform(
+                        async move {
+                            b.upload_file(&s, &endpoint, "image/png", &path)
+                                .await
+                                .map(|_| "Sent pasted image".to_string())
+                        },
+                        Message::ActionResult,
+                    )
+                }
+                Ok(None) => Task::none(),
+                Err(err) => {
+                    self.show_toast(err);
+                    Task::none()
+                }
+            },
             Message::ToggleVoiceRecording => {
                 let Some(tref) = self.active_thread.clone() else {
                     return Task::none();
@@ -2037,6 +2587,7 @@ impl ZaloApp {
 
             // ---- Message Actions ----
             Message::ToggleMessageActions(id) => {
+                self.custom_react_input.clear();
                 if self.expanded_msg_id.as_deref() == Some(id.as_str()) {
                     self.expanded_msg_id = None;
                 } else {
@@ -2054,8 +2605,10 @@ impl ZaloApp {
                 tref,
                 msg_id,
                 reaction,
+                custom,
             } => {
                 self.expanded_msg_id = None;
+                let payload = reaction_request_payload(&reaction, custom);
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 Task::perform(
@@ -2067,7 +2620,7 @@ impl ZaloApp {
                                 "/api/threads/{}/{}/messages/{}/reaction",
                                 tref.kind, tref.id, msg_id
                             ),
-                            Some(json!({ "reaction": reaction })),
+                            Some(payload),
                         )
                         .await
                         .map(|_| String::new())
@@ -2089,19 +2642,32 @@ impl ZaloApp {
                     tref,
                     msg_id,
                     reaction,
+                    custom: true,
                 })
             }
             Message::CopyText(txt) => {
                 // Copy from the focused-message overlay closes it, as on Android.
                 self.expanded_msg_id = None;
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    let _ = cb.set_text(txt);
-                    self.show_toast("Copied to clipboard.");
-                }
-                self.expanded_msg_id = None;
-                Task::none()
+                self.show_toast("Copied to clipboard.");
+                Task::perform(
+                    async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                let _ = cb.set_text(txt);
+                            }
+                        })
+                        .await;
+                    },
+                    |_| Message::Noop,
+                )
             }
             Message::OpenExternalUrl(url) => {
+                if let Some(invite) = crate::utils::extract_zalo_group_link(&url) {
+                    self.join_link_input = invite;
+                    self.join_link_error = None;
+                    self.join_link_busy = false;
+                    return Task::done(Message::OpenContacts(ContactsTab::JoinLink));
+                }
                 let _ = open::that(&url);
                 Task::none()
             }
@@ -2405,6 +2971,8 @@ impl ZaloApp {
                 self.composer_panel = ComposerPanel::None;
                 self.poll_question_input.clear();
                 self.poll_options_input = vec![String::new(), String::new()];
+                self.poll_hide_vote_preview = false;
+                self.poll_expiry_hours = None;
                 self.active_modal = Some(ActiveModal::CreatePoll);
                 Task::none()
             }
@@ -2436,6 +3004,14 @@ impl ZaloApp {
                 self.poll_anonymous = v;
                 Task::none()
             }
+            Message::SetPollHideVotePreview(v) => {
+                self.poll_hide_vote_preview = v;
+                Task::none()
+            }
+            Message::SetPollExpiryHours(hours) => {
+                self.poll_expiry_hours = hours;
+                Task::none()
+            }
             Message::SubmitCreatePoll => {
                 let Some(tref) = self.active_thread.clone() else {
                     return Task::none();
@@ -2454,13 +3030,18 @@ impl ZaloApp {
                 self.active_modal = None;
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
-                let body = json!({
+                let mut body = json!({
                     "question": q,
                     "options": opts,
                     "allowMultiple": self.poll_allow_multiple,
                     "allowAddOptions": self.poll_allow_add,
                     "anonymous": self.poll_anonymous,
+                    "hideVotePreview": self.poll_hide_vote_preview,
                 });
+                if let Some(hours) = self.poll_expiry_hours {
+                    let expires_at = now_ms().saturating_add((hours as i64) * 3_600_000);
+                    body["expiresAt"] = json!(expires_at);
+                }
                 Task::perform(
                     async move {
                         b.request_empty(
@@ -2710,6 +3291,78 @@ impl ZaloApp {
                     Message::ActionResult,
                 )
             }
+            Message::OpenAddGroupMembers {
+                group_id,
+                group_name,
+            } => {
+                self.add_group_member_targets.clear();
+                self.active_modal = Some(ActiveModal::AddGroupMembers {
+                    group_id,
+                    group_name,
+                });
+                self.fetch_friends_task()
+            }
+            Message::ToggleAddGroupMember(uid) => {
+                if !self.add_group_member_targets.remove(&uid) {
+                    self.add_group_member_targets.insert(uid);
+                }
+                Task::none()
+            }
+            Message::ConfirmAddGroupMembers => {
+                let Some(ActiveModal::AddGroupMembers { group_id, .. }) = self.active_modal.take()
+                else {
+                    return Task::none();
+                };
+                let members: Vec<String> =
+                    self.add_group_member_targets.drain().collect();
+                if members.is_empty() {
+                    return Task::none();
+                }
+                let b = self.backend.clone();
+                let s = self.settings.server.clone();
+                let count = members.len();
+                Task::perform(
+                    async move {
+                        let resp: Value = b
+                            .request_json(
+                                &s,
+                                "POST",
+                                &format!("/api/groups/{group_id}/members"),
+                                Some(json!({ "members": members })),
+                            )
+                            .await?;
+                        let failed = resp
+                            .get("failed")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        let added = count.saturating_sub(failed);
+                        Ok(if failed > 0 {
+                            format!("Added {added} member(s); {failed} could not be added.")
+                        } else {
+                            format!("Added {added} member(s) to group.")
+                        })
+                    },
+                    Message::ActionResult,
+                )
+            }
+            Message::RemoveGroupMember { group_id, user_id } => {
+                let b = self.backend.clone();
+                let s = self.settings.server.clone();
+                Task::perform(
+                    async move {
+                        b.request_empty(
+                            &s,
+                            "DELETE",
+                            &format!("/api/groups/{group_id}/members/{user_id}"),
+                            None,
+                        )
+                        .await
+                        .map(|_| "Member removed from group.".to_string())
+                    },
+                    Message::ActionResult,
+                )
+            }
             Message::LeaveGroup { group_id, silent } => {
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
@@ -2767,6 +3420,9 @@ impl ZaloApp {
             }
             Message::OpenContacts(tab) => {
                 self.list_menu_open = false;
+                if tab != ContactsTab::JoinLink {
+                    self.join_link_error = None;
+                }
                 self.active_modal = Some(ActiveModal::Contacts { tab });
                 Task::batch(vec![
                     self.fetch_friends_task(),
@@ -2923,30 +3579,102 @@ impl ZaloApp {
             }
             Message::JoinLinkInputChanged(v) => {
                 self.join_link_input = v;
+                self.join_link_error = None;
                 Task::none()
             }
             Message::JoinGroupByLink => {
-                let link = self.join_link_input.trim().to_string();
-                if link.is_empty() {
+                if self.join_link_busy {
                     return Task::none();
                 }
-                self.active_modal = None;
-                self.join_link_input.clear();
+                let raw = self.join_link_input.trim().to_string();
+                if raw.is_empty() {
+                    self.join_link_error =
+                        Some("Paste a Zalo group invite link (https://zalo.me/g/…).".to_string());
+                    return Task::none();
+                }
+                let Some(link) = crate::utils::extract_zalo_group_link(&raw) else {
+                    self.join_link_error = Some(
+                        "Not a valid Zalo group invite link. Expected https://zalo.me/g/…"
+                            .to_string(),
+                    );
+                    return Task::none();
+                };
+                self.join_link_input = link.clone();
+                self.join_link_error = None;
+                self.join_link_busy = true;
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 Task::perform(
                     async move {
-                        b.request_empty(
-                            &s,
-                            "POST",
-                            "/api/groups/join-link",
-                            Some(json!({ "link": link })),
-                        )
-                        .await
-                        .map(|_| "Joined group.".to_string())
+                        let resp: Value = b
+                            .request_json(
+                                &s,
+                                "POST",
+                                "/api/groups/join-link",
+                                Some(json!({ "link": link })),
+                            )
+                            .await?;
+                        let group_id = resp
+                            .get("groupId")
+                            .or_else(|| resp.get("grid"))
+                            .and_then(|v| {
+                                v.as_str()
+                                    .map(str::to_string)
+                                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                            })
+                            .filter(|id| !id.is_empty());
+                        Ok(group_id)
                     },
-                    Message::ActionResult,
+                    Message::JoinGroupByLinkResult,
                 )
+            }
+            Message::JoinGroupByLinkResult(res) => {
+                self.join_link_busy = false;
+                match res {
+                    Ok(group_id) => {
+                        self.active_modal = None;
+                        self.join_link_input.clear();
+                        self.join_link_error = None;
+                        self.show_toast("Joined group.");
+                        let mut tasks = vec![self.fetch_threads_task()];
+                        if let Some(gid) = group_id {
+                            let tref = ThreadRef::new("group", gid.clone());
+                            if !self.threads.iter().any(|t| t.key() == tref.key()) {
+                                self.threads.insert(
+                                    0,
+                                    ThreadSummary {
+                                        id: gid,
+                                        kind: "group".to_string(),
+                                        name: "Group chat".to_string(),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            tasks.push(Task::done(Message::SelectThread(tref)));
+                        }
+                        Task::batch(tasks)
+                    }
+                    Err(err) => {
+                        let (friendly, soft_ok) =
+                            crate::utils::format_join_group_link_error(&err);
+                        if soft_ok {
+                            self.active_modal = None;
+                            self.join_link_input.clear();
+                            self.join_link_error = None;
+                            self.show_toast(friendly);
+                        } else if matches!(
+                            self.active_modal,
+                            Some(ActiveModal::Contacts {
+                                tab: ContactsTab::JoinLink
+                            })
+                        ) {
+                            self.join_link_error = Some(friendly);
+                        } else {
+                            self.show_toast(friendly);
+                        }
+                        Task::none()
+                    }
+                }
             }
             Message::OpenForwardModal(msg_ids) => {
                 self.expanded_msg_id = None;
@@ -3309,6 +4037,8 @@ impl ZaloApp {
                 let s = self.settings.server.clone();
                 self.call_muted = false;
                 self.call_camera_on = video;
+                self.backend.call_media.set_muted(false);
+                self.backend.call_media.set_camera_on(video);
                 Task::perform(
                     async move {
                         b.request_json::<ActiveCall>(
@@ -3338,13 +4068,17 @@ impl ZaloApp {
             Message::AnswerCall { call_id, video } => {
                 self.call_muted = false;
                 self.call_camera_on = video;
+                self.backend.call_media.set_muted(false);
+                self.backend.call_media.set_camera_on(video);
+                self.backend.call_media.set_muted(false);
+                self.backend.call_media.set_camera_on(video);
                 if let Some(c) = &mut self.active_call {
                     c.state = "connecting".to_string();
                     c.video = video;
                 }
-                if let Some(c) = self.active_call.clone() {
-                    self.start_native_call_media(&c);
-                }
+                // Wait for `/api/calls/{id}/answer` to transition the core's active call (and the
+                // resulting `connected` CallEvent) before opening `/ws/call-audio`, avoiding a
+                // premature 1008 "No active call" close race.
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 Task::perform(
@@ -3363,6 +4097,7 @@ impl ZaloApp {
             }
             Message::DeclineCall(call_id) => {
                 self.backend.call_media.stop_call_media();
+                self.backend.set_call_active(false);
                 self.active_call = None;
                 self.call_video_frame = None;
                 let b = self.backend.clone();
@@ -3383,6 +4118,7 @@ impl ZaloApp {
             }
             Message::HangUpCall => {
                 self.backend.call_media.stop_call_media();
+                self.backend.set_call_active(false);
                 self.active_call = None;
                 self.call_video_frame = None;
                 let b = self.backend.clone();
@@ -3427,18 +4163,41 @@ impl ZaloApp {
                 )
             }
             Message::SelectInputDevice(d) => {
-                self.selected_input_device = Some(d);
+                self.selected_input_device = Some(d.clone());
+                self.backend.call_media.set_preferred_input_device(Some(d));
+                // If a call is already active, restart local media so the new microphone takes effect immediately.
+                if let Some(c) = self.active_call.clone() {
+                    if c.state == "connected" && self.backend.call_media.is_active() {
+                        self.start_native_call_media(&c);
+                    }
+                }
                 Task::none()
             }
             Message::SelectOutputDevice(d) => {
-                self.selected_output_device = Some(d);
+                self.selected_output_device = Some(d.clone());
+                self.backend.call_media.set_preferred_output_device(Some(d));
+                if let Some(c) = self.active_call.clone() {
+                    if c.state == "connected" && self.backend.call_media.is_active() {
+                        self.start_native_call_media(&c);
+                    }
+                }
                 Task::none()
             }
             Message::RefreshAudioDevices => {
-                self.input_devices = self.backend.call_media.list_input_devices();
-                self.output_devices = self.backend.call_media.list_output_devices();
-                self.show_toast("Audio devices refreshed.");
-                Task::none()
+                let b = self.backend.clone();
+                self.show_toast("Refreshing audio devices…");
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let inputs = b.call_media.list_input_devices();
+                            let outputs = b.call_media.list_output_devices();
+                            (inputs, outputs)
+                        })
+                        .await
+                        .unwrap_or_default()
+                    },
+                    |(inputs, outputs)| Message::AudioDevicesLoaded { inputs, outputs },
+                )
             }
 
             // ---- Settings ----
@@ -3966,6 +4725,25 @@ impl ZaloApp {
                     |(title, content)| Message::DebugLogLoaded { title, content },
                 )
             }
+            Message::ClearDebugLog(kind) => {
+                let path = match kind.as_str() {
+                    "call" => "/api/debug/call-log",
+                    "replay" => "/api/debug/replay-log",
+                    "socket" => "/api/debug/socket-log",
+                    _ => return Task::none(),
+                };
+                self.debug_log_text.clear();
+                let b = self.backend.clone();
+                let s = self.settings.server.clone();
+                Task::perform(
+                    async move {
+                        b.request_empty(&s, "DELETE", path, None)
+                            .await
+                            .map(|_| "Debug log cleared.".to_string())
+                    },
+                    Message::ActionResult,
+                )
+            }
             Message::DebugLogLoaded { title, content } => {
                 self.debug_log_title = title;
                 self.debug_log_text = content;
@@ -4008,6 +4786,7 @@ impl ZaloApp {
                 self.image_inflight.remove(&url);
                 if let Ok(decoded) = picture {
                     self.pictures.insert(url, decoded);
+                    self.chat_media_gen = self.chat_media_gen.wrapping_add(1);
                 }
                 Task::none()
             }
@@ -4281,6 +5060,9 @@ impl ZaloApp {
                             {
                                 self.labels = labels;
                             }
+                            if let Some(active) = self.active_thread.clone() {
+                                tasks.push(self.fetch_messages_task(active, None));
+                            }
                         }
                     } else {
                         tasks.push(self.fetch_status_task());
@@ -4329,6 +5111,22 @@ impl ZaloApp {
                     Err(err) => self.show_toast(format!("Restart failed: {err}")),
                 }
                 self.fetch_status_task()
+            }
+            Message::ResyncAfterLag => {
+                let mut tasks = vec![self.fetch_threads_task()];
+                if let Some(active) = self.active_thread.clone() {
+                    tasks.push(self.fetch_messages_task(active, None));
+                }
+                Task::batch(tasks)
+            }
+            Message::SystemAccentLoaded(hex) => {
+                self.system_accent_hex = hex;
+                Task::none()
+            }
+            Message::AudioDevicesLoaded { inputs, outputs } => {
+                self.input_devices = inputs;
+                self.output_devices = outputs;
+                Task::none()
             }
             Message::FinishQuit => Task::effect(Effect::Quit),
         }
@@ -4440,5 +5238,113 @@ fn guess_content_type(filename: &str) -> &'static str {
         "audio/mpeg"
     } else {
         "application/octet-stream"
+    }
+}
+
+/// Ensures messages authored by the logged-in user are marked `is_self = true` even when Zalo's
+/// group history endpoint returns the real `own_id` instead of `"0"`.
+fn normalize_own_message(msg: &mut ChatMessage, own_id: Option<&str>) {
+    if !msg.is_self {
+        if let Some(oid) = own_id {
+            if !oid.is_empty() && msg.from_id == oid {
+                msg.is_self = true;
+            }
+        }
+    }
+}
+
+/// Removes an optimistic `pending-*` placeholder when the matching echoed message from Zalo
+/// arrives (same trimmed text within 30s), preventing duplicate outgoing bubbles.
+fn reconcile_pending_placeholder(list: &mut Vec<ChatMessage>, incoming: &ChatMessage) {
+    let target_text = incoming.text.trim();
+    if let Some(pos) = list.iter().position(|m| {
+        m.is_self
+            && m.id.starts_with("pending-")
+            && (m.ts - incoming.ts).abs() <= 30_000
+            && (m.text.trim() == target_text
+                || incoming
+                    .attachment
+                    .as_ref()
+                    .and_then(|a| a.href.as_deref())
+                    .is_some_and(|href| href.trim() == m.text.trim()))
+    }) {
+        list.remove(pos);
+    }
+}
+
+/// Builds the JSON payload for `PUT /api/threads/{kind}/{id}/messages/{msgId}/reaction`.
+///
+/// `zalo-server` rejects any non-preset reaction unless `"custom": true` is sent. Setting it
+/// whenever `custom` is true OR `reaction` is non-empty and not one of `QUICK_REACTIONS` ensures
+/// both typed custom reactions and clicks on existing custom reaction chips succeed.
+fn reaction_request_payload(reaction: &str, custom: bool) -> Value {
+    let trimmed = reaction.trim();
+    let is_preset = crate::models::QUICK_REACTIONS
+        .iter()
+        .any(|(k, _)| *k == trimmed);
+    if !trimmed.is_empty() && (custom || !is_preset) {
+        json!({ "reaction": trimmed, "custom": true })
+    } else {
+        json!({ "reaction": trimmed })
+    }
+}
+
+#[cfg(test)]
+mod reaction_tests {
+    use super::*;
+
+    #[test]
+    fn reaction_payload_sets_custom_flag_for_non_presets_and_custom_input() {
+        assert_eq!(
+            reaction_request_payload("heart", false),
+            json!({ "reaction": "heart" })
+        );
+        assert_eq!(
+            reaction_request_payload("", false),
+            json!({ "reaction": "" })
+        );
+        assert_eq!(
+            reaction_request_payload("🔥", true),
+            json!({ "reaction": "🔥", "custom": true })
+        );
+        // Clicking an existing custom reaction chip (custom=false) still sets custom=true.
+        assert_eq!(
+            reaction_request_payload("🔥", false),
+            json!({ "reaction": "🔥", "custom": true })
+        );
+        // Typing literal "heart" in the custom reaction box sends custom=true (text reaction).
+        assert_eq!(
+            reaction_request_payload("heart", true),
+            json!({ "reaction": "heart", "custom": true })
+        );
+    }
+
+    #[test]
+    fn normalizes_own_group_messages_and_reconciles_pending_placeholders() {
+        let mut msg = ChatMessage {
+            id: "real-1".into(),
+            thread_id: "g1".into(),
+            thread_kind: "group".into(),
+            from_id: "me123".into(),
+            is_self: false,
+            text: "Hello group!".into(),
+            ts: 1_700_000_005_000,
+            ..Default::default()
+        };
+        normalize_own_message(&mut msg, Some("me123"));
+        assert!(msg.is_self);
+
+        let pending = ChatMessage {
+            id: "pending-1-1".into(),
+            thread_id: "g1".into(),
+            thread_kind: "group".into(),
+            is_self: true,
+            text: "Hello group!".into(),
+            ts: 1_700_000_000_000,
+            ..Default::default()
+        };
+        let mut list = vec![pending];
+        reconcile_pending_placeholder(&mut list, &msg);
+        assert!(list.is_empty());
     }
 }

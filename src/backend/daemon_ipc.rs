@@ -695,7 +695,19 @@ async fn run_daemon_ws(mut socket: WebSocket, state: DaemonIpcState) {
                             }
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            "Daemon IPC event broadcast lagged by {skipped} events; requesting GUI resync"
+                        );
+                        if let Ok(text) = serde_json::to_string(&DaemonPush::ZaloRaw {
+                            raw: r#"{"type":"threads"}"#.to_string(),
+                        }) {
+                            if socket.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -708,7 +720,19 @@ async fn run_daemon_ws(mut socket: WebSocket, state: DaemonIpcState) {
                             }
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            "Daemon IPC event broadcast lagged by {skipped} events; requesting GUI resync"
+                        );
+                        if let Ok(text) = serde_json::to_string(&DaemonPush::ZaloRaw {
+                            raw: r#"{"type":"threads"}"#.to_string(),
+                        }) {
+                            if socket.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }

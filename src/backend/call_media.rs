@@ -661,6 +661,7 @@ struct ActiveCallSession {
     reader_task: JoinHandle<()>,
     playback_task: JoinHandle<()>,
     audio_thread: Option<std::thread::JoinHandle<()>>,
+    camera_thread: Option<std::thread::JoinHandle<()>>,
     recorder: Option<Arc<CallRecorder>>,
     video_encoder: Mutex<Option<H264Encoder>>,
 }
@@ -678,6 +679,8 @@ pub struct NativeCallEngine {
     muted: Arc<AtomicBool>,
     camera_on: Arc<AtomicBool>,
     pli_requested: Arc<AtomicBool>,
+    preferred_input_device: Mutex<Option<String>>,
+    preferred_output_device: Mutex<Option<String>>,
     session: Mutex<Option<ActiveCallSession>>,
     voice_recording: Mutex<Option<ActiveVoiceRecording>>,
 }
@@ -690,8 +693,22 @@ impl NativeCallEngine {
             muted: Arc::new(AtomicBool::new(false)),
             camera_on: Arc::new(AtomicBool::new(false)),
             pli_requested: Arc::new(AtomicBool::new(false)),
+            preferred_input_device: Mutex::new(None),
+            preferred_output_device: Mutex::new(None),
             session: Mutex::new(None),
             voice_recording: Mutex::new(None),
+        }
+    }
+
+    pub fn set_preferred_input_device(&self, name: Option<String>) {
+        if let Ok(mut g) = self.preferred_input_device.lock() {
+            *g = name.filter(|s| !s.trim().is_empty());
+        }
+    }
+
+    pub fn set_preferred_output_device(&self, name: Option<String>) {
+        if let Ok(mut g) = self.preferred_output_device.lock() {
+            *g = name.filter(|s| !s.trim().is_empty());
         }
     }
 
@@ -918,6 +935,8 @@ impl NativeCallEngine {
         };
 
         // 3) Dedicated OS thread owning cpal input & output streams (gracefully degrades if headless).
+        let preferred_in = self.preferred_input_device.lock().ok().and_then(|g| g.clone());
+        let preferred_out = self.preferred_output_device.lock().ok().and_then(|g| g.clone());
         let audio_thread = {
             let stop = Arc::clone(&stop);
             let muted = Arc::clone(&self.muted);
@@ -936,7 +955,25 @@ impl NativeCallEngine {
                         speaker_pcm,
                         mic_mix_pcm,
                         has_recorder,
+                        preferred_in,
+                        preferred_out,
                     );
+                })
+                .ok()
+        };
+
+        // 4) Dedicated OS thread capturing webcam frames whenever `camera_on` is true, encoding
+        //    H.264 Annex B (with initial + PLI + periodic keyframes), and sending `0x04` packets.
+        let camera_thread = {
+            let stop = Arc::clone(&stop);
+            let camera_on = Arc::clone(&self.camera_on);
+            let pli_requested = Arc::clone(&self.pli_requested);
+            let audio = Arc::clone(&audio);
+
+            std::thread::Builder::new()
+                .name("zalo-call-camera".to_string())
+                .spawn(move || {
+                    run_call_camera_thread(stop, camera_on, pli_requested, audio);
                 })
                 .ok()
         };
@@ -947,6 +984,7 @@ impl NativeCallEngine {
             reader_task,
             playback_task,
             audio_thread,
+            camera_thread,
             recorder,
             video_encoder: Mutex::new(None),
         };
@@ -1014,6 +1052,9 @@ impl NativeCallEngine {
             if let Some(handle) = sess.audio_thread.take() {
                 let _ = handle.join();
             }
+            if let Some(handle) = sess.camera_thread.take() {
+                let _ = handle.join();
+            }
             if let Some(rec) = sess.recorder {
                 let _ = rec.stop();
             }
@@ -1059,7 +1100,8 @@ impl NativeCallEngine {
         let _ = self.stop_voice_recording();
 
         let host = cpal::default_host();
-        if host.default_input_device().is_none() {
+        let preferred_in = self.preferred_input_device.lock().ok().and_then(|g| g.clone());
+        if find_input_candidates(&host, preferred_in.as_deref()).is_empty() {
             return Err("No microphone input device available".to_string());
         }
 
@@ -1081,7 +1123,7 @@ impl NativeCallEngine {
         let thread = std::thread::Builder::new()
             .name("zalo-voice-record".to_string())
             .spawn(move || {
-                run_voice_record_cpal_thread(stop_for_thread, rec_for_thread);
+                run_voice_record_cpal_thread(stop_for_thread, rec_for_thread, preferred_in);
             })
             .map_err(|e| format!("Failed to spawn voice recorder thread: {e}"))?;
 
@@ -1122,6 +1164,165 @@ impl Drop for NativeCallEngine {
     }
 }
 
+fn run_call_camera_thread(
+    stop: Arc<AtomicBool>,
+    camera_on: Arc<AtomicBool>,
+    pli_requested: Arc<AtomicBool>,
+    audio: Arc<CallAudioChannel>,
+) {
+    while !stop.load(Ordering::Acquire) {
+        if !camera_on.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(80));
+            continue;
+        }
+
+        let mut encoder: Option<H264Encoder> = None;
+        let mut last_dims: Option<(usize, usize)> = None;
+        let mut last_keyframe = Instant::now() - Duration::from_secs(10);
+        let mut encode_err_logged = false;
+
+        let res = crate::backend::camera::run_camera_capture_session(
+            &stop,
+            &camera_on,
+            |width, height, rgba| {
+                // Reinitialize OpenH264 if webcam resolution changed.
+                if last_dims != Some((width, height)) {
+                    encoder = None;
+                    last_dims = Some((width, height));
+                    last_keyframe = Instant::now() - Duration::from_secs(10);
+                }
+                if encoder.is_none() {
+                    match create_h264_encoder() {
+                        Ok(enc) => encoder = Some(enc),
+                        Err(err) => {
+                            if !encode_err_logged {
+                                tracing::warn!("Failed to initialize outgoing H.264 encoder: {err}");
+                                encode_err_logged = true;
+                            }
+                            return;
+                        }
+                    }
+                }
+                let Some(enc) = encoder.as_mut() else {
+                    return;
+                };
+                // Force IDR on first frame, on peer PLI (`0x05`), or every 3 seconds for resilience.
+                let periodic_idr = last_keyframe.elapsed() >= Duration::from_secs(3);
+                let force_idr = pli_requested.swap(false, Ordering::AcqRel) || periodic_idr;
+                match encode_rgba_to_h264_annex_b(enc, width, height, rgba, force_idr) {
+                    Ok((annex_b, is_key)) if !annex_b.is_empty() => {
+                        if is_key {
+                            last_keyframe = Instant::now();
+                        }
+                        let mut packet = Vec::with_capacity(2 + annex_b.len());
+                        packet.push(0x04);
+                        packet.push(u8::from(is_key));
+                        packet.extend_from_slice(&annex_b);
+                        audio.send_owned(packet);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        if !encode_err_logged {
+                            tracing::warn!("Outgoing H.264 encode error: {err}");
+                            encode_err_logged = true;
+                        }
+                    }
+                }
+            },
+        );
+
+        if let Err(err) = res {
+            tracing::warn!("Call camera capture unavailable: {err}");
+            // Back off before retrying so a missing/busy webcam doesn't spin the CPU.
+            for _ in 0..25 {
+                if stop.load(Ordering::Acquire) || !camera_on.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        }
+    }
+}
+
+fn find_input_candidates(host: &cpal::Host, preferred: Option<&str>) -> Vec<cpal::Device> {
+    let mut out = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
+    if let Some(pref) = preferred {
+        if let Ok(devs) = host.input_devices() {
+            for dev in devs {
+                if let Ok(name) = dev.name() {
+                    if name == pref && seen_names.insert(name) {
+                        out.push(dev);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(def) = host.default_input_device() {
+        let name = def.name().unwrap_or_default();
+        if seen_names.insert(name) {
+            out.push(def);
+        }
+    }
+    // On Linux ALSA, `default` may occasionally point at a non-capture card while `pipewire` /
+    // `pulse` or another capture PCM succeeds; keep a short prioritized fallback list.
+    #[cfg(target_os = "linux")]
+    if let Ok(devs) = host.input_devices() {
+        let mut fallback: Vec<(u8, String, cpal::Device)> = Vec::new();
+        for dev in devs {
+            let Ok(name) = dev.name() else { continue };
+            if seen_names.contains(&name) {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            let prio = if lower == "pipewire" {
+                0
+            } else if lower == "pulse" {
+                1
+            } else if lower == "default" {
+                2
+            } else if lower.starts_with("sysdefault") {
+                3
+            } else {
+                continue;
+            };
+            fallback.push((prio, name, dev));
+        }
+        fallback.sort_by_key(|(p, _, _)| *p);
+        for (_, name, dev) in fallback {
+            if seen_names.insert(name) {
+                out.push(dev);
+            }
+        }
+    }
+    out
+}
+
+fn find_output_candidates(host: &cpal::Host, preferred: Option<&str>) -> Vec<cpal::Device> {
+    let mut out = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
+    if let Some(pref) = preferred {
+        if let Ok(devs) = host.output_devices() {
+            for dev in devs {
+                if let Ok(name) = dev.name() {
+                    if name == pref && seen_names.insert(name) {
+                        out.push(dev);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(def) = host.default_output_device() {
+        let name = def.name().unwrap_or_default();
+        if seen_names.insert(name) {
+            out.push(def);
+        }
+    }
+    out
+}
+
 fn run_call_cpal_thread(
     stop: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
@@ -1129,36 +1330,59 @@ fn run_call_cpal_thread(
     speaker_pcm: Arc<Mutex<VecDeque<i16>>>,
     mic_mix_pcm: Arc<Mutex<VecDeque<i16>>>,
     has_recorder: bool,
+    preferred_input: Option<String>,
+    preferred_output: Option<String>,
 ) {
     let host = cpal::default_host();
 
-    let output_stream = host
-        .default_output_device()
-        .and_then(|dev| build_call_output_stream(&dev, Arc::clone(&speaker_pcm)).ok());
-    if let Some(ref stream) = output_stream {
-        if let Err(err) = stream.play() {
-            tracing::warn!("Failed to start call audio output stream: {err}");
+    let mut output_stream = None;
+    for dev in find_output_candidates(&host, preferred_output.as_deref()) {
+        let dev_name = dev.name().unwrap_or_else(|_| "<unknown>".to_string());
+        match build_call_output_stream(&dev, Arc::clone(&speaker_pcm)) {
+            Ok(stream) => {
+                if let Err(err) = stream.play() {
+                    tracing::warn!("Failed to start call audio output stream ({dev_name}): {err}");
+                } else {
+                    tracing::info!("Call audio output started on '{dev_name}'");
+                    output_stream = Some(stream);
+                    break;
+                }
+            }
+            Err(err) => {
+                tracing::warn!("Failed to open call output device '{dev_name}': {err}");
+            }
         }
-    } else {
+    }
+    if output_stream.is_none() {
         tracing::info!("No audio output device available; running call playback in silent mode");
     }
 
-    let input_stream = host.default_input_device().and_then(|dev| {
-        build_call_input_stream(
+    let mut input_stream = None;
+    for dev in find_input_candidates(&host, preferred_input.as_deref()) {
+        let dev_name = dev.name().unwrap_or_else(|_| "<unknown>".to_string());
+        match build_call_input_stream(
             &dev,
             Arc::clone(&muted),
             Arc::clone(&audio),
             Arc::clone(&mic_mix_pcm),
             has_recorder,
-        )
-        .ok()
-    });
-    if let Some(ref stream) = input_stream {
-        if let Err(err) = stream.play() {
-            tracing::warn!("Failed to start call audio input stream: {err}");
+        ) {
+            Ok(stream) => {
+                if let Err(err) = stream.play() {
+                    tracing::warn!("Failed to start call audio input stream ({dev_name}): {err}");
+                } else {
+                    tracing::info!("Call audio microphone capture started on '{dev_name}'");
+                    input_stream = Some(stream);
+                    break;
+                }
+            }
+            Err(err) => {
+                tracing::warn!("Failed to open call input device '{dev_name}': {err}");
+            }
         }
-    } else {
-        tracing::info!("No microphone input device available; running call capture in headless mode");
+    }
+    if input_stream.is_none() {
+        tracing::warn!("No microphone input device could be opened; call capture running in headless mode");
     }
 
     while !stop.load(Ordering::Acquire) {
@@ -1169,13 +1393,65 @@ fn run_call_cpal_thread(
     drop(output_stream);
 }
 
+fn pick_supported_output_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, String> {
+    if let Ok(def) = device.default_output_config() {
+        return Ok(def);
+    }
+    let configs = device
+        .supported_output_configs()
+        .map_err(|e| format!("Failed to query supported output configs: {e}"))?;
+    configs
+        .filter(|c| c.channels() >= 1 && c.channels() <= 8)
+        .min_by_key(|c| (c.channels().abs_diff(2), c.sample_format() != SampleFormat::F32))
+        .map(|c| {
+            let rate = if c.min_sample_rate().0 <= 48_000 && 48_000 <= c.max_sample_rate().0 {
+                cpal::SampleRate(48_000)
+            } else {
+                c.max_sample_rate()
+            };
+            c.with_sample_rate(rate)
+        })
+        .ok_or_else(|| "No compatible output stream config found".to_string())
+}
+
+fn pick_supported_input_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, String> {
+    if let Ok(def) = device.default_input_config() {
+        return Ok(def);
+    }
+    let configs = device
+        .supported_input_configs()
+        .map_err(|e| format!("Failed to query supported input configs: {e}"))?;
+    configs
+        .filter(|c| c.channels() >= 1 && c.channels() <= 8)
+        .min_by_key(|c| {
+            (
+                c.channels().abs_diff(1),
+                !matches!(
+                    c.sample_format(),
+                    SampleFormat::F32 | SampleFormat::I16 | SampleFormat::I32
+                ),
+            )
+        })
+        .map(|c| {
+            let rate = if c.min_sample_rate().0 <= CALL_SAMPLE_RATE
+                && CALL_SAMPLE_RATE <= c.max_sample_rate().0
+            {
+                cpal::SampleRate(CALL_SAMPLE_RATE)
+            } else if c.min_sample_rate().0 <= 48_000 && 48_000 <= c.max_sample_rate().0 {
+                cpal::SampleRate(48_000)
+            } else {
+                c.min_sample_rate()
+            };
+            c.with_sample_rate(rate)
+        })
+        .ok_or_else(|| "No compatible input stream config found".to_string())
+}
+
 fn build_call_output_stream(
     device: &cpal::Device,
     speaker_pcm: Arc<Mutex<VecDeque<i16>>>,
 ) -> Result<cpal::Stream, String> {
-    let supported = device
-        .default_output_config()
-        .map_err(|e| format!("Failed to get default output config: {e}"))?;
+    let supported = pick_supported_output_config(device)?;
     let sample_format = supported.sample_format();
     let dst_rate = supported.sample_rate().0;
     let channels = supported.channels() as usize;
@@ -1254,7 +1530,201 @@ fn build_call_output_stream(
                 None,
             )
             .map_err(|e| format!("Failed to build u16 output stream: {e}")),
+        SampleFormat::I32 => device
+            .build_output_stream(
+                &config,
+                move |data: &mut [i32], _| {
+                    let frames = data.len() / channels.max(1);
+                    let mono = pull_mono_f32(frames);
+                    for (frame_idx, sample) in mono.into_iter().enumerate() {
+                        let v = (sample.clamp(-1.0, 1.0) as f64 * i32::MAX as f64).round() as i32;
+                        for ch in 0..channels {
+                            data[frame_idx * channels + ch] = v;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Failed to build i32 output stream: {e}")),
+        SampleFormat::U32 => device
+            .build_output_stream(
+                &config,
+                move |data: &mut [u32], _| {
+                    let frames = data.len() / channels.max(1);
+                    let mono = pull_mono_f32(frames);
+                    for (frame_idx, sample) in mono.into_iter().enumerate() {
+                        let norm = (sample.clamp(-1.0, 1.0) as f64 + 1.0) * 0.5;
+                        let v = (norm * u32::MAX as f64).round() as u32;
+                        for ch in 0..channels {
+                            data[frame_idx * channels + ch] = v;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Failed to build u32 output stream: {e}")),
+        SampleFormat::F64 => device
+            .build_output_stream(
+                &config,
+                move |data: &mut [f64], _| {
+                    let frames = data.len() / channels.max(1);
+                    let mono = pull_mono_f32(frames);
+                    for (frame_idx, sample) in mono.into_iter().enumerate() {
+                        let v = sample as f64;
+                        for ch in 0..channels {
+                            data[frame_idx * channels + ch] = v;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Failed to build f64 output stream: {e}")),
+        SampleFormat::I8 => device
+            .build_output_stream(
+                &config,
+                move |data: &mut [i8], _| {
+                    let frames = data.len() / channels.max(1);
+                    let mono = pull_mono_f32(frames);
+                    for (frame_idx, sample) in mono.into_iter().enumerate() {
+                        let v = (sample.clamp(-1.0, 1.0) * i8::MAX as f32).round() as i8;
+                        for ch in 0..channels {
+                            data[frame_idx * channels + ch] = v;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Failed to build i8 output stream: {e}")),
+        SampleFormat::U8 => device
+            .build_output_stream(
+                &config,
+                move |data: &mut [u8], _| {
+                    let frames = data.len() / channels.max(1);
+                    let mono = pull_mono_f32(frames);
+                    for (frame_idx, sample) in mono.into_iter().enumerate() {
+                        let norm = (sample.clamp(-1.0, 1.0) + 1.0) * 0.5;
+                        let v = (norm * u8::MAX as f32).round() as u8;
+                        for ch in 0..channels {
+                            data[frame_idx * channels + ch] = v;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Failed to build u8 output stream: {e}")),
         other => Err(format!("Unsupported output sample format: {other:?}")),
+    }
+}
+
+fn build_input_stream_any_format<F>(
+    device: &cpal::Device,
+    sample_format: SampleFormat,
+    config: &StreamConfig,
+    process_f32: F,
+) -> Result<cpal::Stream, String>
+where
+    F: Fn(&[f32]) + Send + 'static,
+{
+    let err_fn = |err| tracing::warn!("cpal input stream error: {err}");
+    match sample_format {
+        SampleFormat::F32 => device
+            .build_input_stream(config, move |data: &[f32], _| process_f32(data), err_fn, None)
+            .map_err(|e| format!("Failed to build f32 input stream: {e}")),
+        SampleFormat::I16 => device
+            .build_input_stream(
+                config,
+                move |data: &[i16], _| {
+                    let buf: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
+                    process_f32(&buf);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Failed to build i16 input stream: {e}")),
+        SampleFormat::U16 => device
+            .build_input_stream(
+                config,
+                move |data: &[u16], _| {
+                    let buf: Vec<f32> = data
+                        .iter()
+                        .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
+                        .collect();
+                    process_f32(&buf);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Failed to build u16 input stream: {e}")),
+        SampleFormat::I32 => device
+            .build_input_stream(
+                config,
+                move |data: &[i32], _| {
+                    let buf: Vec<f32> = data
+                        .iter()
+                        .map(|&s| (s as f64 / i32::MAX as f64) as f32)
+                        .collect();
+                    process_f32(&buf);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Failed to build i32 input stream: {e}")),
+        SampleFormat::U32 => device
+            .build_input_stream(
+                config,
+                move |data: &[u32], _| {
+                    let buf: Vec<f32> = data
+                        .iter()
+                        .map(|&s| ((s as f64 / u32::MAX as f64) * 2.0 - 1.0) as f32)
+                        .collect();
+                    process_f32(&buf);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Failed to build u32 input stream: {e}")),
+        SampleFormat::F64 => device
+            .build_input_stream(
+                config,
+                move |data: &[f64], _| {
+                    let buf: Vec<f32> = data.iter().map(|&s| s as f32).collect();
+                    process_f32(&buf);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Failed to build f64 input stream: {e}")),
+        SampleFormat::I8 => device
+            .build_input_stream(
+                config,
+                move |data: &[i8], _| {
+                    let buf: Vec<f32> = data.iter().map(|&s| s as f32 / i8::MAX as f32).collect();
+                    process_f32(&buf);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Failed to build i8 input stream: {e}")),
+        SampleFormat::U8 => device
+            .build_input_stream(
+                config,
+                move |data: &[u8], _| {
+                    let buf: Vec<f32> = data
+                        .iter()
+                        .map(|&s| (s as f32 / u8::MAX as f32) * 2.0 - 1.0)
+                        .collect();
+                    process_f32(&buf);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Failed to build u8 input stream: {e}")),
+        other => Err(format!("Unsupported input sample format: {other:?}")),
     }
 }
 
@@ -1265,9 +1735,7 @@ fn build_call_input_stream(
     mic_mix_pcm: Arc<Mutex<VecDeque<i16>>>,
     has_recorder: bool,
 ) -> Result<cpal::Stream, String> {
-    let supported = device
-        .default_input_config()
-        .map_err(|e| format!("Failed to get default input config: {e}"))?;
+    let supported = pick_supported_input_config(device)?;
     let sample_format = supported.sample_format();
     let src_rate = supported.sample_rate().0;
     let channels = supported.channels() as usize;
@@ -1309,124 +1777,51 @@ fn build_call_input_stream(
                     }
                 }
             }
-            if let Ok(encoded_len) = enc.encode(&frame_pcm, packet_buf) {
-                let mut wire = Vec::with_capacity(1 + encoded_len);
-                wire.push(0x02);
-                wire.extend_from_slice(&packet_buf[..encoded_len]);
-                audio.send_owned(wire);
+            match enc.encode(&frame_pcm, packet_buf) {
+                Ok(encoded_len) => {
+                    let mut wire = Vec::with_capacity(1 + encoded_len);
+                    wire.push(0x02);
+                    wire.extend_from_slice(&packet_buf[..encoded_len]);
+                    audio.send_owned(wire);
+                }
+                Err(err) => {
+                    tracing::warn!("Opus call audio encode failed: {err}");
+                }
             }
         }
     };
 
-    let err_fn = |err| tracing::warn!("cpal input stream error: {err}");
-
-    match sample_format {
-        SampleFormat::F32 => device
-            .build_input_stream(
-                &config,
-                move |data: &[f32], _| process_f32(data),
-                err_fn,
-                None,
-            )
-            .map_err(|e| format!("Failed to build f32 input stream: {e}")),
-        SampleFormat::I16 => device
-            .build_input_stream(
-                &config,
-                move |data: &[i16], _| {
-                    let f32_buf: Vec<f32> =
-                        data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                    process_f32(&f32_buf);
-                },
-                err_fn,
-                None,
-            )
-            .map_err(|e| format!("Failed to build i16 input stream: {e}")),
-        SampleFormat::U16 => device
-            .build_input_stream(
-                &config,
-                move |data: &[u16], _| {
-                    let f32_buf: Vec<f32> = data
-                        .iter()
-                        .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
-                        .collect();
-                    process_f32(&f32_buf);
-                },
-                err_fn,
-                None,
-            )
-            .map_err(|e| format!("Failed to build u16 input stream: {e}")),
-        other => Err(format!("Unsupported input sample format: {other:?}")),
-    }
+    build_input_stream_any_format(device, sample_format, &config, process_f32)
 }
 
-fn run_voice_record_cpal_thread(stop: Arc<AtomicBool>, recorder: Arc<CallRecorder>) {
+fn run_voice_record_cpal_thread(
+    stop: Arc<AtomicBool>,
+    recorder: Arc<CallRecorder>,
+    preferred_input: Option<String>,
+) {
     let host = cpal::default_host();
-    let Some(device) = host.default_input_device() else {
-        return;
-    };
-    let Ok(supported) = device.default_input_config() else {
-        return;
-    };
-    let sample_format = supported.sample_format();
-    let src_rate = supported.sample_rate().0;
-    let channels = supported.channels() as usize;
-    let config: StreamConfig = supported.into();
-
-    let err_fn = |err| tracing::warn!("Voice recorder cpal error: {err}");
-
-    let stream = match sample_format {
-        SampleFormat::F32 => device.build_input_stream(
-            &config,
-            move |data: &[f32], _| {
-                let pcm = resample_interleaved_f32_to_mono_i16(
-                    data,
-                    channels,
-                    src_rate,
-                    CALL_SAMPLE_RATE,
-                );
-                let _ = recorder.push_pcm_i16(&pcm);
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => device.build_input_stream(
-            &config,
-            move |data: &[i16], _| {
-                let f32_buf: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                let pcm = resample_interleaved_f32_to_mono_i16(
-                    &f32_buf,
-                    channels,
-                    src_rate,
-                    CALL_SAMPLE_RATE,
-                );
-                let _ = recorder.push_pcm_i16(&pcm);
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::U16 => device.build_input_stream(
-            &config,
-            move |data: &[u16], _| {
-                let f32_buf: Vec<f32> = data
-                    .iter()
-                    .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
-                    .collect();
-                let pcm = resample_interleaved_f32_to_mono_i16(
-                    &f32_buf,
-                    channels,
-                    src_rate,
-                    CALL_SAMPLE_RATE,
-                );
-                let _ = recorder.push_pcm_i16(&pcm);
-            },
-            err_fn,
-            None,
-        ),
-        _ => return,
-    };
-
-    if let Ok(stream) = stream {
-        let _ = stream.play();
+    let mut stream = None;
+    for device in find_input_candidates(&host, preferred_input.as_deref()) {
+        let Ok(supported) = pick_supported_input_config(&device) else {
+            continue;
+        };
+        let sample_format = supported.sample_format();
+        let src_rate = supported.sample_rate().0;
+        let channels = supported.channels() as usize;
+        let config: StreamConfig = supported.into();
+        let rec = Arc::clone(&recorder);
+        if let Ok(s) = build_input_stream_any_format(&device, sample_format, &config, move |data| {
+            let pcm =
+                resample_interleaved_f32_to_mono_i16(data, channels, src_rate, CALL_SAMPLE_RATE);
+            let _ = rec.push_pcm_i16(&pcm);
+        }) {
+            if s.play().is_ok() {
+                stream = Some(s);
+                break;
+            }
+        }
+    }
+    if let Some(stream) = stream {
         while !stop.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(30));
         }

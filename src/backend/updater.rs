@@ -184,20 +184,35 @@ pub fn select_release_asset(assets: &[GitHubAsset], portable: bool) -> Option<&G
     }
 }
 
-/// Selects a Linux x86_64/aarch64 bundle: `*linux*<arch>*.tar.gz` or `.AppImage`, preferring
-/// the current architecture and falling back to any `*linux*` bundle.
+/// Selects a Linux bundle matching the current CPU architecture (`x86_64`/`amd64`,
+/// `aarch64`/`arm64`), falling back only to an arch-neutral `*linux*` bundle (never a different
+/// architecture's binary).
 pub fn select_linux_release_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
     let is_bundle = |n: &str| {
         n.contains("linux") && (n.ends_with(".tar.gz") || n.ends_with(".appimage"))
     };
-    let arch = std::env::consts::ARCH;
+    let arch_aliases: &[&str] = match std::env::consts::ARCH {
+        "x86_64" => &["x86_64", "amd64", "x64"],
+        "aarch64" => &["aarch64", "arm64"],
+        other => &[other],
+    };
+    let other_arches: &[&str] = match std::env::consts::ARCH {
+        "x86_64" => &["aarch64", "arm64", "armv7", "riscv64", "i686", "x86-32"],
+        "aarch64" => &["x86_64", "amd64", "x64", "armv7", "riscv64", "i686"],
+        _ => &["x86_64", "amd64", "aarch64", "arm64"],
+    };
     assets
         .iter()
         .find(|a| {
             let n = a.name.to_ascii_lowercase();
-            is_bundle(&n) && n.contains(arch)
+            is_bundle(&n) && arch_aliases.iter().any(|tag| n.contains(tag))
         })
-        .or_else(|| assets.iter().find(|a| is_bundle(&a.name.to_ascii_lowercase())))
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                is_bundle(&n) && !other_arches.iter().any(|tag| n.contains(tag))
+            })
+        })
 }
 
 /// Selects the best Windows release asset for installer vs. portable mode.
@@ -495,6 +510,8 @@ mod tests {
             select_linux_release_asset(&assets).map(|a| a.name.clone()),
             Some(format!("zalom3ui-linux-{arch}.tar.gz"))
         );
+        // Must not fall back to another CPU architecture's Linux bundle.
+        assert!(select_linux_release_asset(&assets[..2]).is_none());
         assert!(select_linux_release_asset(&assets[..1]).is_none());
     }
 

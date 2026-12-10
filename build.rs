@@ -23,7 +23,15 @@ fn main() {
         let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
         if target_env == "msvc" {
             println!("cargo:rustc-link-arg-bin=zalom3ui-windows=delayimp.lib");
-            for dll in ["d3d11.dll", "dxgi.dll", "dcomp.dll", "dwrite.dll"] {
+            for dll in [
+                "d3d11.dll",
+                "dxgi.dll",
+                "dcomp.dll",
+                "dwrite.dll",
+                "mfplat.dll",
+                "mf.dll",
+                "mfreadwrite.dll",
+            ] {
                 println!("cargo:rustc-link-arg-bin=zalom3ui-windows=/DELAYLOAD:{dll}");
             }
         }

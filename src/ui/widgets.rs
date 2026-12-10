@@ -30,8 +30,8 @@ use crate::ui::icons::{soft_burst_svg, svg_icon, svg_shape, ICON_PEOPLE, ICON_PE
 use crate::ui::motion::Motion;
 use crate::ui::pictures::Picture;
 use crate::ui::theme::{
-    avatar_colors, elevation_shadow, expressive_group_radius, hex, inverse_on_surface,
-    inverse_surface, Color, M3Palette, Radius, SCRIM,
+    avatar_colors_for_theme, elevation_shadow, expressive_group_radius, hex, inverse_on_surface,
+    inverse_surface, with_alpha, Color, M3Palette, Radius, SCRIM,
 };
 use crate::ui::typography as ty;
 use crate::ui::{Message, ZaloApp};
@@ -374,7 +374,11 @@ impl RenderOnce for Pressable {
                     release(&state_for_up_out, cx);
                 });
             if let Some(handler) = on_click {
-                el = el.on_click(move |ev, window, cx| handler(ev, window, cx));
+                let state_for_click = state.clone();
+                el = el.on_click(move |ev, window, cx| {
+                    release(&state_for_click, cx);
+                    handler(ev, window, cx);
+                });
             }
         } else {
             el = el.opacity(0.38);
@@ -563,7 +567,7 @@ pub fn fab(
     message: Message,
     cx: &Context<ZaloApp>,
 ) -> Pressable {
-    pressable(id, p.on_primary_container)
+    let mut b = pressable(id, p.on_primary_container)
         .surface(p.primary_container)
         .radius(16.0)
         .pressed_radius(10.0)
@@ -574,7 +578,11 @@ pub fn fab(
         .justify_center()
         .shadow(elevation_shadow(p, 3))
         .on_click_msg(message, cx)
-        .child(svg_icon(icon, 24.0, p.on_primary_container))
+        .child(svg_icon(icon, 24.0, p.on_primary_container));
+    if !p.dark {
+        b = b.border_1().border_color(with_alpha(p.primary, 0.30));
+    }
+    b
 }
 
 // ============================================================================
@@ -857,7 +865,7 @@ impl RenderOnce for M3Switch {
         let target = if on { 1.0_f32 } else { 0.0 };
         let pressed_down = pressed.clone();
         let pressed_up = pressed.clone();
-        let pressed_out = pressed;
+        let pressed_out = pressed.clone();
 
         let mut el = div()
             .id(id.clone())
@@ -890,7 +898,16 @@ impl RenderOnce for M3Switch {
                     })
                 });
             if let Some(handler) = on_click {
-                el = el.on_click(move |ev, window, cx| handler(ev, window, cx));
+                let pressed_click = pressed.clone();
+                el = el.on_click(move |ev, window, cx| {
+                    pressed_click.update(cx, |v, cx| {
+                        if *v {
+                            *v = false;
+                            cx.notify();
+                        }
+                    });
+                    handler(ev, window, cx);
+                });
             }
         }
 
@@ -1119,6 +1136,7 @@ impl RenderOnce for M3Select {
             .border_1()
             .border_color(if is_open { p.primary } else { p.outline_variant })
             .on_click(Rc::new(move |_, _, cx| {
+                cx.stop_propagation();
                 toggle.update(cx, |o, cx| {
                     *o = !*o;
                     cx.notify();
@@ -1136,6 +1154,8 @@ impl RenderOnce for M3Select {
         if menu.should_render() {
             let t = menu.progress;
             let mut list = col()
+                .id(SharedString::from(format!("{id}-popup")))
+                .occlude()
                 .py(px(8.0))
                 .w_full()
                 .bg(p.surface_container)
@@ -1156,6 +1176,7 @@ impl RenderOnce for M3Select {
                         .items_center()
                         .when(is_sel, |el| el.bg(p.secondary_container))
                         .on_click(Rc::new(move |_, _, cx| {
+                            cx.stop_propagation();
                             close.update(cx, |o, cx| {
                                 *o = false;
                                 cx.notify();
@@ -1319,7 +1340,7 @@ pub fn avatar(
             .object_fit(ObjectFit::Cover)
             .into_any_element();
     }
-    let colors = avatar_colors(key);
+    let colors = avatar_colors_for_theme(key, p.dark);
     let inner: AnyElement = if is_group && name.trim().is_empty() {
         svg_icon(ICON_PEOPLE, size * 0.5, colors.content).into_any_element()
     } else {
@@ -1336,13 +1357,23 @@ pub fn avatar(
         .into_any_element()
 }
 
-/// A picture cropped to fill `width x height` with rounded corners.
+/// A picture cropped to fill `width x height` with rounded corners (avatars, album tiles).
 pub fn rounded_image(image: Picture, width: f32, height: f32, radius: Radius) -> AnyElement {
     with_radius(img(ImageSource::Render(image)), radius)
         .w(px(width))
         .h(px(height))
         .flex_none()
         .object_fit(ObjectFit::Cover)
+        .into_any_element()
+}
+
+/// A picture fitted inside `width x height` without cropping, clipped only to `radius`.
+pub fn rounded_image_contain(image: Picture, width: f32, height: f32, radius: Radius) -> AnyElement {
+    with_radius(img(ImageSource::Render(image)), radius)
+        .w(px(width))
+        .h(px(height))
+        .flex_none()
+        .object_fit(ObjectFit::Contain)
         .into_any_element()
 }
 
@@ -1454,10 +1485,12 @@ pub fn wavy_progress(id: impl Into<ElementId>, progress: f32, p: &M3Palette) -> 
 // Overlays: dialog, sheet, menu, snackbar
 // ============================================================================
 
-/// Full-window scrim (fades with `progress`) that dismisses on click.
+/// Full-window scrim (fades with `progress`) that dismisses on click and blocks
+/// mouse/hover/scroll events from bleeding into layers underneath.
 fn scrim(id: &str, progress: f32, message: Message, cx: &Context<ZaloApp>) -> Stateful<Div> {
     div()
         .id(SharedString::from(id.to_string()))
+        .occlude()
         .absolute()
         .inset_0()
         .bg(SCRIM.alpha(SCRIM.a * progress))
@@ -1557,18 +1590,26 @@ pub fn dropdown_menu(
     cx: &Context<ZaloApp>,
 ) -> AnyElement {
     let t = progress.clamp(0.0, 1.0);
-    let mut menu = col().w(px(220.0)).py(px(8.0));
+    let mut menu = col().w(px(220.0)).max_w(px(280.0)).py(px(8.0));
     for (idx, (label, enabled, message)) in items.into_iter().enumerate() {
         let fg = if enabled { p.on_surface } else { p.on_surface.alpha(0.38) };
         menu = menu.child(
             pressable(SharedString::from(format!("{id}-item-{idx}")), fg)
+                .w_full()
                 .h(px(48.0))
                 .px(px(12.0))
                 .flex()
                 .items_center()
                 .disabled(!enabled)
                 .on_click_msg(message, cx)
-                .child(ty::label_large(label).font_weight(ty::REGULAR).text_color(fg)),
+                .child(
+                    ty::label_large(label)
+                        .font_weight(ty::REGULAR)
+                        .text_color(fg)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate(),
+                ),
         );
     }
     div()
@@ -1577,6 +1618,7 @@ pub fn dropdown_menu(
         .child(
             div()
                 .id(SharedString::from(format!("{id}-away")))
+                .occlude()
                 .absolute()
                 .inset_0()
                 .on_click(ZaloApp::on_click(on_dismiss, cx)),
@@ -1588,6 +1630,8 @@ pub fn dropdown_menu(
                 .absolute()
                 .top(px(top - (1.0 - t) * 8.0))
                 .right(px(8.0))
+                .max_w(px(360.0))
+                .overflow_hidden()
                 .opacity(t)
                 .bg(p.surface_container)
                 .text_color(p.on_surface)
