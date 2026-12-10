@@ -16,7 +16,7 @@ use gpui_kit::{
 
 use crate::ui::icons::{
     svg_icon, svg_icon_rotated, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_COPY,
-    ICON_FINGERPRINT, ICON_LOCK, ICON_SYNC,
+    ICON_FINGERPRINT, ICON_LOCK, ICON_PHOTO, ICON_SYNC,
 };
 use crate::ui::motion::{self, Enter};
 use crate::ui::theme::{Color, M3Palette};
@@ -1192,6 +1192,32 @@ fn lightbox(
                     )
                     .into_any_element()
             }
+        }
+        // A failed (or unfetchable) picture shows a static error with Retry instead of an endless
+        // spinner, which would otherwise redraw every frame until the viewer is closed.
+        None if !app.image_inflight.contains(url)
+            && (app.image_failed.contains(url)
+                || !(url.starts_with("http://") || url.starts_with("https://"))) =>
+        {
+            col()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(16.0))
+                .child(svg_icon(ICON_PHOTO, 48.0, white.alpha(0.6)))
+                .child(ty::body_large("Couldn\u{2019}t load image").text_color(white.alpha(0.8)))
+                .child(button(
+                    "lightbox-retry",
+                    "Retry",
+                    ButtonKind::Outlined,
+                    &lightbox_outline_palette(p),
+                    Message::OpenLightbox {
+                        url: url.to_string(),
+                        title: title.to_string(),
+                    },
+                    cx,
+                ))
+                .into_any_element()
         }
         None => col()
             .size_full()

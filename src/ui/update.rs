@@ -369,6 +369,7 @@ impl ZaloApp {
         self.pictures.forget_textures();
         self.image_inflight.clear();
         self.image_inflight.shrink_to_fit();
+        self.image_failed.clear();
         crate::ui::icons::clear_raster_svg_cache();
         crate::ui::login::clear_qr_cache();
 
@@ -617,6 +618,7 @@ impl ZaloApp {
         {
             return None;
         }
+        self.image_failed.remove(url);
         let cache = self.backend.media_cache.clone();
         let url_owned = url.to_string();
         Some(Task::perform(
@@ -4759,6 +4761,7 @@ impl ZaloApp {
                 // Drop decoded pictures (those on screen are fetched again) and the backend RAM cache.
                 self.pictures.clear();
                 self.image_inflight.clear();
+                self.image_failed.clear();
                 self.backend.media_cache.clear_memory();
 
                 let b = self.backend.clone();
@@ -4784,9 +4787,16 @@ impl ZaloApp {
             }
             Message::ImageLoaded { url, picture } => {
                 self.image_inflight.remove(&url);
-                if let Ok(decoded) = picture {
-                    self.pictures.insert(url, decoded);
-                    self.chat_media_gen = self.chat_media_gen.wrapping_add(1);
+                match picture {
+                    Ok(decoded) => {
+                        self.image_failed.remove(&url);
+                        self.pictures.insert(url, decoded);
+                        self.chat_media_gen = self.chat_media_gen.wrapping_add(1);
+                    }
+                    Err(err) => {
+                        tracing::debug!("Picture failed to load ({url}): {err}");
+                        self.image_failed.insert(url);
+                    }
                 }
                 Task::none()
             }

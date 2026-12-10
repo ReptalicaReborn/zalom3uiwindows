@@ -786,6 +786,8 @@ pub struct ZaloApp {
     /// Downloaded pictures by URL, decoded and kept under a memory budget (see `pictures.rs`).
     pub pictures: pictures::PictureStore,
     pub image_inflight: HashSet<String>,
+    /// Pictures whose last download or decode failed (shown as an error, not a spinner).
+    pub image_failed: HashSet<String>,
     pub lightbox_gallery: Vec<(String, String)>,
     pub lightbox_index: usize,
     pub lightbox_zoom: f32,
@@ -1061,6 +1063,7 @@ impl ZaloApp {
             storage_breakdown: StorageBreakdown::default(),
             pictures: pictures::PictureStore::default(),
             image_inflight: HashSet::new(),
+            image_failed: HashSet::new(),
             lightbox_gallery: Vec::new(),
             lightbox_index: 0,
             lightbox_zoom: 1.0,

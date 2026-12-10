@@ -266,7 +266,7 @@ pub fn view_call_overlay(
                 .child(answer_button)
                 .with_animation(
                     "call-answer-bob",
-                    Animation::new(Duration::from_millis(1100)).repeat(),
+                    Animation::new(Duration::from_millis(1100)).repeat().with_max_fps(30.0),
                     |el, t| {
                         let wave = (t * std::f32::consts::TAU).sin();
                         el.relative().top(px(-4.0 * wave))
@@ -457,34 +457,34 @@ fn pulse_hero(avatar_el: AnyElement, strong: bool, p: &M3Palette, motion: Motion
         .items_center()
         .justify_center();
     if !motion.reduced {
+        // One animation draws all three rings so they share a single (capped) frame timer;
+        // separate capped animations each wake the window on their own unaligned schedule.
         let cycle = if strong { 2400 } else { 3200 };
-        for k in 0..3 {
-            let color = p.primary;
-            hero = hero.child(
-                div()
-                    .absolute()
-                    .inset(px(0.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .rounded_full()
-                            .bg(color.alpha(0.0))
-                            .with_animation(
-                                SharedString::from(format!("call-ring-{k}")),
-                                Animation::new(Duration::from_millis(cycle)).repeat(),
-                                move |el, t| {
-                                    let ph = (t + k as f32 / 3.0).fract();
-                                    let e = 1.0 - (1.0 - ph).powi(2);
-                                    let size = AVATAR + (PULSE_BOX - AVATAR) * e;
-                                    let alpha = (1.0 - ph) * if strong { 0.30 } else { 0.18 };
-                                    el.size(px(size)).bg(color.alpha(alpha))
-                                },
-                            ),
-                    ),
-            );
-        }
+        let color = p.primary;
+        hero = hero.child(
+            div()
+                .absolute()
+                .inset(px(0.0))
+                .with_animation(
+                    "call-rings",
+                    Animation::new(Duration::from_millis(cycle)).repeat().with_max_fps(30.0),
+                    move |el, t| {
+                        el.children((0..3).map(|k| {
+                            let ph = (t + k as f32 / 3.0).fract();
+                            let e = 1.0 - (1.0 - ph).powi(2);
+                            let size = AVATAR + (PULSE_BOX - AVATAR) * e;
+                            let alpha = (1.0 - ph) * if strong { 0.30 } else { 0.18 };
+                            div()
+                                .absolute()
+                                .inset(px(0.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(div().rounded_full().size(px(size)).bg(color.alpha(alpha)))
+                        }))
+                    },
+                ),
+        );
     }
     hero.child(avatar_el)
 }
