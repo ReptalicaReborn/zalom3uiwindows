@@ -43,13 +43,14 @@ jobs:
         run: cargo check --bins
 
       - name: Build Linux release binary
-        run: cargo build --release --bin zalom3ui-windows
+        run: cargo build --profile release-linux --bin zalom3ui-windows
 
       - name: Package Linux tarball
         run: |
           pkg=zalom3ui-linux-x86_64
           mkdir -p "$pkg/icons"
-          cp target/release/zalom3ui-windows "$pkg/"
+          cp target/release-linux/zalom3ui-windows "$pkg/"
+          strip --strip-all "$pkg/zalom3ui-windows"
           cp packaging/linux/install.sh packaging/linux/zalom3ui.desktop "$pkg/"
           cp icons/32x32.png icons/128x128.png icons/128x128@2x.png "$pkg/icons/"
           cp README.md "$pkg/"

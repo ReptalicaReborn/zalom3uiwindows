@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,8 +41,80 @@ pub const CALL_CHANNELS: u16 = 1;
 pub const CALL_FRAME_SAMPLES: usize = 320;
 pub const CALL_BITRATE_BPS: i32 = 20_000;
 const WAV_BITS_PER_SAMPLE: u16 = 16;
-const MAX_SPEAKER_RING_SAMPLES: usize = CALL_SAMPLE_RATE as usize; // 1 second cap
 const MAX_MIC_MIX_SAMPLES: usize = CALL_SAMPLE_RATE as usize / 2;
+
+/// Latest decoded remote video frame stored in `NativeCallEngine`.
+#[derive(Debug, Clone)]
+pub struct CallVideoFrame {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+}
+
+/// Safe, lock-free single-producer single-consumer ring buffer for 16-bit PCM samples.
+pub(crate) struct PcmRingBuffer {
+    buf: Box<[AtomicI16]>,
+    mask: usize,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+impl PcmRingBuffer {
+    pub(crate) fn new(min_capacity: usize) -> Self {
+        let cap = min_capacity.next_power_of_two().max(64);
+        let mut storage = Vec::with_capacity(cap);
+        storage.resize_with(cap, || AtomicI16::new(0));
+        Self {
+            buf: storage.into_boxed_slice(),
+            mask: cap - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn push_slice(&self, samples: &[i16]) -> usize {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        let cap = self.buf.len();
+        let avail = cap.saturating_sub(tail.wrapping_sub(head));
+        let count = samples.len().min(avail);
+        if count == 0 {
+            return 0;
+        }
+        for (i, &sample) in samples[..count].iter().enumerate() {
+            self.buf[tail.wrapping_add(i) & self.mask].store(sample, Ordering::Relaxed);
+        }
+        self.tail.store(tail.wrapping_add(count), Ordering::Release);
+        count
+    }
+
+    pub(crate) fn pop(&self) -> Option<i16> {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let sample = self.buf[head & self.mask].load(Ordering::Relaxed);
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        Some(sample)
+    }
+
+    pub(crate) fn pop_slice(&self, dst: &mut [i16]) -> usize {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let avail = tail.wrapping_sub(head);
+        let count = dst.len().min(avail);
+        if count == 0 {
+            return 0;
+        }
+        for (i, slot) in dst[..count].iter_mut().enumerate() {
+            *slot = self.buf[head.wrapping_add(i) & self.mask].load(Ordering::Relaxed);
+        }
+        self.head.store(head.wrapping_add(count), Ordering::Release);
+        count
+    }
+}
 
 /// Wideband Opus VOIP encoder accepting 16 kHz mono 20 ms (320-sample) frames.
 ///
@@ -52,7 +124,15 @@ const MAX_MIC_MIX_SAMPLES: usize = CALL_SAMPLE_RATE as usize / 2;
 /// downshifts on low-frequency/silent speech frames.
 pub struct OpusCallEncoder {
     inner: mousiki::Encoder,
+    /// Reused 48 kHz scratch frame (20 ms = 960 samples) so encoding never allocates.
+    pcm_48k: [i16; OPUS_INTERNAL_FRAME_SAMPLES],
+    /// Last 16 kHz sample of the previous frame, so the 3x upsampler interpolates across frame
+    /// boundaries instead of holding the final sample (which produced a 50 Hz buzz).
+    prev_sample: i16,
 }
+
+/// 20 ms at the encoder's internal 48 kHz rate.
+const OPUS_INTERNAL_FRAME_SAMPLES: usize = CALL_FRAME_SAMPLES * 3;
 
 impl OpusCallEncoder {
     pub fn new() -> Result<Self, String> {
@@ -69,7 +149,11 @@ impl OpusCallEncoder {
         .dtx(false)
         .build()
         .map_err(|e| format!("Failed to initialize Opus encoder: {e:?}"))?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            pcm_48k: [0; OPUS_INTERNAL_FRAME_SAMPLES],
+            prev_sample: 0,
+        })
     }
 
     /// Encodes a 20 ms 16 kHz mono frame (`320` i16 samples) into a Wideband Opus packet.
@@ -80,11 +164,29 @@ impl OpusCallEncoder {
                 pcm_16k.len()
             ));
         }
-        let pcm_48k = resample_linear_i16(pcm_16k, CALL_SAMPLE_RATE, 48_000);
+        self.prev_sample = upsample_3x_linear_i16(self.prev_sample, pcm_16k, &mut self.pcm_48k);
         self.inner
-            .encode(&pcm_48k, packet)
+            .encode(&self.pcm_48k, packet)
             .map_err(|e| format!("Opus encode failed: {e:?}"))
     }
+}
+
+/// Upsamples `input` by exactly 3x into `out` (`out.len() == 3 * input.len()`) with linear
+/// interpolation continuing from `prev` (the last sample of the previous block). Output lags the
+/// input by one 16 kHz sample, which keeps every block boundary continuous. Returns the new `prev`.
+fn upsample_3x_linear_i16(prev: i16, input: &[i16], out: &mut [i16]) -> i16 {
+    debug_assert_eq!(out.len(), input.len() * 3);
+    let mut s0 = prev as i32;
+    for (&x, dst) in input.iter().zip(out.chunks_exact_mut(3)) {
+        let s1 = x as i32;
+        let d = s1 - s0;
+        dst[0] = s0 as i16;
+        // Rounded thirds; the result lies between s0 and s1 so it always fits in i16.
+        dst[1] = (s0 + (d + d.signum()) / 3) as i16;
+        dst[2] = (s0 + (2 * d + d.signum()) / 3) as i16;
+        s0 = s1;
+    }
+    s0 as i16
 }
 
 /// Creates an Opus VOIP encoder matching Zalỏ's call-audio contract (16 kHz mono, 20 kbps, FEC on).
@@ -660,6 +762,8 @@ struct ActiveCallSession {
     audio: Arc<CallAudioChannel>,
     reader_task: JoinHandle<()>,
     playback_task: JoinHandle<()>,
+    capture_task: JoinHandle<()>,
+    video_decode_thread: Option<std::thread::JoinHandle<()>>,
     audio_thread: Option<std::thread::JoinHandle<()>>,
     camera_thread: Option<std::thread::JoinHandle<()>>,
     recorder: Option<Arc<CallRecorder>>,
@@ -681,6 +785,9 @@ pub struct NativeCallEngine {
     pli_requested: Arc<AtomicBool>,
     preferred_input_device: Mutex<Option<String>>,
     preferred_output_device: Mutex<Option<String>>,
+    latest_video: Arc<Mutex<Option<CallVideoFrame>>>,
+    video_notify_pending: Arc<AtomicBool>,
+    video_seq: Arc<AtomicU64>,
     session: Mutex<Option<ActiveCallSession>>,
     voice_recording: Mutex<Option<ActiveVoiceRecording>>,
 }
@@ -695,9 +802,19 @@ impl NativeCallEngine {
             pli_requested: Arc::new(AtomicBool::new(false)),
             preferred_input_device: Mutex::new(None),
             preferred_output_device: Mutex::new(None),
+            latest_video: Arc::new(Mutex::new(None)),
+            video_notify_pending: Arc::new(AtomicBool::new(false)),
+            video_seq: Arc::new(AtomicU64::new(0)),
             session: Mutex::new(None),
             voice_recording: Mutex::new(None),
         }
+    }
+
+    /// Returns the latest decoded remote video frame and clears the coalesced notification flag.
+    pub fn take_latest_video_frame(&self) -> Option<CallVideoFrame> {
+        let guard = self.latest_video.lock().ok()?;
+        self.video_notify_pending.store(false, Ordering::Release);
+        guard.clone()
     }
 
     pub fn set_preferred_input_device(&self, name: Option<String>) {
@@ -768,13 +885,16 @@ impl NativeCallEngine {
         let stop = Arc::new(AtomicBool::new(false));
         let seen_remote_audio = Arc::new(AtomicBool::new(false));
         let jitter = Arc::new(Mutex::new(JitterBuffer::new(3, 25)));
-        let speaker_pcm = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(
-            CALL_FRAME_SAMPLES * 8,
-        )));
+        let speaker_ring = Arc::new(PcmRingBuffer::new(16_384));
+        let mic_ring = Arc::new(PcmRingBuffer::new(16_384));
         let mic_mix_pcm = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(
             CALL_FRAME_SAMPLES * 8,
         )));
 
+        if let Ok(mut slot) = self.latest_video.lock() {
+            *slot = None;
+        }
+        self.video_notify_pending.store(false, Ordering::Release);
         self.active.store(true, Ordering::Release);
         self.camera_on.store(video, Ordering::Release);
         self.pli_requested.store(false, Ordering::Release);
@@ -784,6 +904,84 @@ impl NativeCallEngine {
             audio.send_owned(vec![0x06]);
         }
 
+        // Bounded sync channel offloading H.264 Annex B decoding onto a dedicated OS thread.
+        let (video_tx, video_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+
+        let video_decode_thread = {
+            let stop = Arc::clone(&stop);
+            let audio = Arc::clone(&audio);
+            let latest_video = Arc::clone(&self.latest_video);
+            let video_notify_pending = Arc::clone(&self.video_notify_pending);
+            let video_seq = Arc::clone(&self.video_seq);
+
+            std::thread::Builder::new()
+                .name("zalo-call-h264-dec".to_string())
+                .spawn(move || {
+                    let mut h264_decoder: Option<H264Decoder> = None;
+                    let mut last_pli_sent = Instant::now() - Duration::from_secs(5);
+
+                    loop {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let annex_b = match video_rx.recv_timeout(Duration::from_millis(50)) {
+                            Ok(buf) => buf,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if h264_decoder.is_none() {
+                            match H264Decoder::new() {
+                                Ok(dec) => h264_decoder = Some(dec),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Failed to initialize OpenH264 decoder: {err}"
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(dec) = h264_decoder.as_mut() {
+                            match decode_h264_annex_b_to_rgba(dec, &annex_b) {
+                                Ok(Some((width, height, rgba))) => {
+                                    let seq = video_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let frame = CallVideoFrame {
+                                        seq,
+                                        width,
+                                        height,
+                                        rgba: Arc::from(rgba),
+                                    };
+                                    if let Ok(mut slot) = latest_video.lock() {
+                                        *slot = Some(frame);
+                                    }
+                                    if video_notify_pending
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .is_ok()
+                                    {
+                                        let _ = event_tx.send(BackendEvent::CallVideoFrameReady);
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    tracing::debug!("H.264 decode error: {err}");
+                                    if last_pli_sent.elapsed() >= Duration::from_secs(1) {
+                                        audio.send_owned(vec![0x06]);
+                                        last_pli_sent = Instant::now();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                .ok()
+        };
+
         // 1) Async reader task consuming `0x01` (Opus), `0x03` (H.264 Annex B), `0x05` (PLI).
         let reader_task = {
             let audio = Arc::clone(&audio);
@@ -792,10 +990,8 @@ impl NativeCallEngine {
             let jitter = Arc::clone(&jitter);
             let seen_remote_audio = Arc::clone(&seen_remote_audio);
             let pli_requested = Arc::clone(&self.pli_requested);
-            let event_tx = event_tx.clone();
 
             tokio::spawn(async move {
-                let mut h264_decoder: Option<H264Decoder> = None;
                 let mut last_pli_sent = Instant::now() - Duration::from_secs(5);
 
                 while !stop.load(Ordering::Acquire) {
@@ -814,36 +1010,12 @@ impl NativeCallEngine {
                                     seen_remote_audio.store(true, Ordering::Release);
                                 }
                                 0x03 if frame.len() >= 6 => {
-                                    if h264_decoder.is_none() {
-                                        match H264Decoder::new() {
-                                            Ok(dec) => h264_decoder = Some(dec),
-                                            Err(err) => {
-                                                tracing::warn!(
-                                                    "Failed to initialize OpenH264 decoder: {err}"
-                                                );
-                                            }
-                                        }
-                                    }
-                                    if let Some(dec) = h264_decoder.as_mut() {
-                                        match decode_h264_annex_b_to_rgba(dec, &frame[6..]) {
-                                            Ok(Some((width, height, rgba))) => {
-                                                let _ = event_tx.send(
-                                                    BackendEvent::CallVideoFrame {
-                                                        width,
-                                                        height,
-                                                        rgba,
-                                                    },
-                                                );
-                                            }
-                                            Ok(None) => {}
-                                            Err(err) => {
-                                                tracing::debug!("H.264 decode error: {err}");
-                                                if last_pli_sent.elapsed() >= Duration::from_secs(1)
-                                                {
-                                                    audio.send_owned(vec![0x06]);
-                                                    last_pli_sent = Instant::now();
-                                                }
-                                            }
+                                    if let Err(std::sync::mpsc::TrySendError::Full(_)) =
+                                        video_tx.try_send(frame[6..].to_vec())
+                                    {
+                                        if last_pli_sent.elapsed() >= Duration::from_secs(1) {
+                                            audio.send_owned(vec![0x06]);
+                                            last_pli_sent = Instant::now();
                                         }
                                     }
                                 }
@@ -864,12 +1036,12 @@ impl NativeCallEngine {
             })
         };
 
-        // 2) 20 ms Opus decode pacer popping from JitterBuffer → speaker ring buffer (+ optional WAV mix).
+        // 2) 20 ms Opus decode pacer popping from JitterBuffer → lock-free speaker ring (+ optional WAV mix).
         let playback_task = {
             let stop = Arc::clone(&stop);
             let jitter = Arc::clone(&jitter);
             let seen_remote_audio = Arc::clone(&seen_remote_audio);
-            let speaker_pcm = Arc::clone(&speaker_pcm);
+            let speaker_ring = Arc::clone(&speaker_ring);
             let mic_mix_pcm = Arc::clone(&mic_mix_pcm);
             let recorder = recorder.clone();
 
@@ -906,14 +1078,7 @@ impl NativeCallEngine {
                     }
                     let slice = &pcm[..decoded_samples.min(CALL_FRAME_SAMPLES)];
 
-                    if let Ok(mut ring) = speaker_pcm.lock() {
-                        for &s in slice {
-                            ring.push_back(s);
-                        }
-                        while ring.len() > MAX_SPEAKER_RING_SAMPLES {
-                            ring.pop_front();
-                        }
-                    }
+                    speaker_ring.push_slice(slice);
 
                     if let Some(rec) = &recorder {
                         let mut mixed = Vec::with_capacity(slice.len());
@@ -934,27 +1099,93 @@ impl NativeCallEngine {
             })
         };
 
+        // 2b) 10 ms capture pacer draining lock-free mic_ring → OpusCallEncoder → `0x02` wire frames.
+        let capture_task = {
+            let stop = Arc::clone(&stop);
+            let muted = Arc::clone(&self.muted);
+            let audio = Arc::clone(&audio);
+            let mic_ring = Arc::clone(&mic_ring);
+            let mic_mix_pcm = Arc::clone(&mic_mix_pcm);
+            let has_recorder = recorder.is_some();
+
+            tokio::spawn(async move {
+                let mut encoder = match create_opus_encoder() {
+                    Ok(enc) => enc,
+                    Err(err) => {
+                        tracing::error!("{err}");
+                        return;
+                    }
+                };
+
+                let mut interval = tokio::time::interval(Duration::from_millis(10));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut frame = [0i16; CALL_FRAME_SAMPLES];
+                let mut fill = 0usize;
+                let mut packet_buf = vec![0u8; 1275];
+
+                while !stop.load(Ordering::Acquire) {
+                    interval.tick().await;
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    loop {
+                        let n = mic_ring.pop_slice(&mut frame[fill..]);
+                        if n == 0 {
+                            break;
+                        }
+                        fill += n;
+                        if fill < CALL_FRAME_SAMPLES {
+                            break;
+                        }
+                        fill = 0;
+
+                        if muted.load(Ordering::Acquire) {
+                            frame.fill(0);
+                        }
+
+                        if has_recorder {
+                            if let Ok(mut q) = mic_mix_pcm.lock() {
+                                for &s in &frame {
+                                    q.push_back(s);
+                                }
+                                while q.len() > MAX_MIC_MIX_SAMPLES {
+                                    q.pop_front();
+                                }
+                            }
+                        }
+
+                        match encoder.encode(&frame, &mut packet_buf) {
+                            Ok(encoded_len) => {
+                                let mut wire = Vec::with_capacity(1 + encoded_len);
+                                wire.push(0x02);
+                                wire.extend_from_slice(&packet_buf[..encoded_len]);
+                                audio.send_owned(wire);
+                            }
+                            Err(err) => {
+                                tracing::warn!("Opus call audio encode failed: {err}");
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
         // 3) Dedicated OS thread owning cpal input & output streams (gracefully degrades if headless).
         let preferred_in = self.preferred_input_device.lock().ok().and_then(|g| g.clone());
         let preferred_out = self.preferred_output_device.lock().ok().and_then(|g| g.clone());
         let audio_thread = {
             let stop = Arc::clone(&stop);
-            let muted = Arc::clone(&self.muted);
-            let audio = Arc::clone(&audio);
-            let speaker_pcm = Arc::clone(&speaker_pcm);
-            let mic_mix_pcm = Arc::clone(&mic_mix_pcm);
-            let has_recorder = recorder.is_some();
+            let speaker_ring = Arc::clone(&speaker_ring);
+            let mic_ring = Arc::clone(&mic_ring);
 
             std::thread::Builder::new()
                 .name("zalo-call-audio".to_string())
                 .spawn(move || {
                     run_call_cpal_thread(
                         stop,
-                        muted,
-                        audio,
-                        speaker_pcm,
-                        mic_mix_pcm,
-                        has_recorder,
+                        speaker_ring,
+                        mic_ring,
                         preferred_in,
                         preferred_out,
                     );
@@ -983,6 +1214,8 @@ impl NativeCallEngine {
             audio,
             reader_task,
             playback_task,
+            capture_task,
+            video_decode_thread,
             audio_thread,
             camera_thread,
             recorder,
@@ -1049,6 +1282,10 @@ impl NativeCallEngine {
             sess.audio.close();
             sess.reader_task.abort();
             sess.playback_task.abort();
+            sess.capture_task.abort();
+            if let Some(handle) = sess.video_decode_thread.take() {
+                let _ = handle.join();
+            }
             if let Some(handle) = sess.audio_thread.take() {
                 let _ = handle.join();
             }
@@ -1059,6 +1296,11 @@ impl NativeCallEngine {
                 let _ = rec.stop();
             }
         }
+
+        if let Ok(mut slot) = self.latest_video.lock() {
+            *slot = None;
+        }
+        self.video_notify_pending.store(false, Ordering::Release);
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -1325,11 +1567,8 @@ fn find_output_candidates(host: &cpal::Host, preferred: Option<&str>) -> Vec<cpa
 
 fn run_call_cpal_thread(
     stop: Arc<AtomicBool>,
-    muted: Arc<AtomicBool>,
-    audio: Arc<CallAudioChannel>,
-    speaker_pcm: Arc<Mutex<VecDeque<i16>>>,
-    mic_mix_pcm: Arc<Mutex<VecDeque<i16>>>,
-    has_recorder: bool,
+    speaker_ring: Arc<PcmRingBuffer>,
+    mic_ring: Arc<PcmRingBuffer>,
     preferred_input: Option<String>,
     preferred_output: Option<String>,
 ) {
@@ -1338,7 +1577,7 @@ fn run_call_cpal_thread(
     let mut output_stream = None;
     for dev in find_output_candidates(&host, preferred_output.as_deref()) {
         let dev_name = dev.name().unwrap_or_else(|_| "<unknown>".to_string());
-        match build_call_output_stream(&dev, Arc::clone(&speaker_pcm)) {
+        match build_call_output_stream(&dev, Arc::clone(&speaker_ring)) {
             Ok(stream) => {
                 if let Err(err) = stream.play() {
                     tracing::warn!("Failed to start call audio output stream ({dev_name}): {err}");
@@ -1360,13 +1599,7 @@ fn run_call_cpal_thread(
     let mut input_stream = None;
     for dev in find_input_candidates(&host, preferred_input.as_deref()) {
         let dev_name = dev.name().unwrap_or_else(|_| "<unknown>".to_string());
-        match build_call_input_stream(
-            &dev,
-            Arc::clone(&muted),
-            Arc::clone(&audio),
-            Arc::clone(&mic_mix_pcm),
-            has_recorder,
-        ) {
+        match build_call_input_stream(&dev, Arc::clone(&mic_ring)) {
             Ok(stream) => {
                 if let Err(err) = stream.play() {
                     tracing::warn!("Failed to start call audio input stream ({dev_name}): {err}");
@@ -1447,48 +1680,76 @@ fn pick_supported_input_config(device: &cpal::Device) -> Result<cpal::SupportedS
         .ok_or_else(|| "No compatible input stream config found".to_string())
 }
 
+struct OutputResampler {
+    ring: Arc<PcmRingBuffer>,
+    cur: f32,
+    next: f32,
+    frac: f64,
+    step: f64,
+    primed: bool,
+}
+
+impl OutputResampler {
+    fn new(ring: Arc<PcmRingBuffer>, dst_rate: u32) -> Self {
+        Self {
+            ring,
+            cur: 0.0,
+            next: 0.0,
+            frac: 0.0,
+            step: CALL_SAMPLE_RATE as f64 / dst_rate.max(1) as f64,
+            primed: false,
+        }
+    }
+
+    #[inline]
+    fn pop_f32(&self) -> f32 {
+        self.ring
+            .pop()
+            .map_or(0.0, |s| (s as f32 / i16::MAX as f32).clamp(-1.0, 1.0))
+    }
+
+    #[inline]
+    fn next_sample(&mut self) -> f32 {
+        if !self.primed {
+            let Some(s0) = self.ring.pop() else {
+                return 0.0;
+            };
+            self.cur = (s0 as f32 / i16::MAX as f32).clamp(-1.0, 1.0);
+            self.next = self.pop_f32();
+            self.frac = 0.0;
+            self.primed = true;
+        }
+        let out = self.cur + (self.next - self.cur) * (self.frac as f32);
+        self.frac += self.step;
+        while self.frac >= 1.0 {
+            self.frac -= 1.0;
+            self.cur = self.next;
+            self.next = self.pop_f32();
+        }
+        out
+    }
+}
+
 fn build_call_output_stream(
     device: &cpal::Device,
-    speaker_pcm: Arc<Mutex<VecDeque<i16>>>,
+    speaker_ring: Arc<PcmRingBuffer>,
 ) -> Result<cpal::Stream, String> {
     let supported = pick_supported_output_config(device)?;
     let sample_format = supported.sample_format();
     let dst_rate = supported.sample_rate().0;
-    let channels = supported.channels() as usize;
+    let channels = (supported.channels() as usize).max(1);
     let config: StreamConfig = supported.into();
 
     let err_fn = |err| tracing::warn!("cpal output stream error: {err}");
-
-    let pull_mono_f32 = move |out_frames: usize| -> Vec<f32> {
-        let needed_src =
-            (((out_frames as f64) * (CALL_SAMPLE_RATE as f64) / (dst_rate.max(1) as f64)).ceil()
-                as usize)
-                .max(1);
-        let mut src_f32 = Vec::with_capacity(needed_src);
-        if let Ok(mut ring) = speaker_pcm.lock() {
-            for _ in 0..needed_src {
-                let s = ring.pop_front().unwrap_or(0);
-                src_f32.push(s as f32 / i16::MAX as f32);
-            }
-        } else {
-            src_f32.resize(needed_src, 0.0);
-        }
-        let mut resampled = resample_linear_f32(&src_f32, CALL_SAMPLE_RATE, dst_rate);
-        resampled.resize(out_frames, 0.0);
-        resampled
-    };
+    let mut resampler = OutputResampler::new(speaker_ring, dst_rate);
 
     match sample_format {
         SampleFormat::F32 => device
             .build_output_stream(
                 &config,
                 move |data: &mut [f32], _| {
-                    let frames = data.len() / channels.max(1);
-                    let mono = pull_mono_f32(frames);
-                    for (frame_idx, sample) in mono.into_iter().enumerate() {
-                        for ch in 0..channels {
-                            data[frame_idx * channels + ch] = sample;
-                        }
+                    for frame in data.chunks_exact_mut(channels) {
+                        frame.fill(resampler.next_sample());
                     }
                 },
                 err_fn,
@@ -1499,13 +1760,10 @@ fn build_call_output_stream(
             .build_output_stream(
                 &config,
                 move |data: &mut [i16], _| {
-                    let frames = data.len() / channels.max(1);
-                    let mono = pull_mono_f32(frames);
-                    for (frame_idx, sample) in mono.into_iter().enumerate() {
+                    for frame in data.chunks_exact_mut(channels) {
+                        let sample = resampler.next_sample();
                         let v = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
-                        for ch in 0..channels {
-                            data[frame_idx * channels + ch] = v;
-                        }
+                        frame.fill(v);
                     }
                 },
                 err_fn,
@@ -1516,14 +1774,10 @@ fn build_call_output_stream(
             .build_output_stream(
                 &config,
                 move |data: &mut [u16], _| {
-                    let frames = data.len() / channels.max(1);
-                    let mono = pull_mono_f32(frames);
-                    for (frame_idx, sample) in mono.into_iter().enumerate() {
-                        let norm = (sample.clamp(-1.0, 1.0) + 1.0) * 0.5;
+                    for frame in data.chunks_exact_mut(channels) {
+                        let norm = (resampler.next_sample().clamp(-1.0, 1.0) + 1.0) * 0.5;
                         let v = (norm * u16::MAX as f32).round() as u16;
-                        for ch in 0..channels {
-                            data[frame_idx * channels + ch] = v;
-                        }
+                        frame.fill(v);
                     }
                 },
                 err_fn,
@@ -1534,13 +1788,10 @@ fn build_call_output_stream(
             .build_output_stream(
                 &config,
                 move |data: &mut [i32], _| {
-                    let frames = data.len() / channels.max(1);
-                    let mono = pull_mono_f32(frames);
-                    for (frame_idx, sample) in mono.into_iter().enumerate() {
-                        let v = (sample.clamp(-1.0, 1.0) as f64 * i32::MAX as f64).round() as i32;
-                        for ch in 0..channels {
-                            data[frame_idx * channels + ch] = v;
-                        }
+                    for frame in data.chunks_exact_mut(channels) {
+                        let sample = resampler.next_sample().clamp(-1.0, 1.0) as f64;
+                        let v = (sample * i32::MAX as f64).round() as i32;
+                        frame.fill(v);
                     }
                 },
                 err_fn,
@@ -1551,14 +1802,10 @@ fn build_call_output_stream(
             .build_output_stream(
                 &config,
                 move |data: &mut [u32], _| {
-                    let frames = data.len() / channels.max(1);
-                    let mono = pull_mono_f32(frames);
-                    for (frame_idx, sample) in mono.into_iter().enumerate() {
-                        let norm = (sample.clamp(-1.0, 1.0) as f64 + 1.0) * 0.5;
+                    for frame in data.chunks_exact_mut(channels) {
+                        let norm = (resampler.next_sample().clamp(-1.0, 1.0) as f64 + 1.0) * 0.5;
                         let v = (norm * u32::MAX as f64).round() as u32;
-                        for ch in 0..channels {
-                            data[frame_idx * channels + ch] = v;
-                        }
+                        frame.fill(v);
                     }
                 },
                 err_fn,
@@ -1569,13 +1816,8 @@ fn build_call_output_stream(
             .build_output_stream(
                 &config,
                 move |data: &mut [f64], _| {
-                    let frames = data.len() / channels.max(1);
-                    let mono = pull_mono_f32(frames);
-                    for (frame_idx, sample) in mono.into_iter().enumerate() {
-                        let v = sample as f64;
-                        for ch in 0..channels {
-                            data[frame_idx * channels + ch] = v;
-                        }
+                    for frame in data.chunks_exact_mut(channels) {
+                        frame.fill(resampler.next_sample() as f64);
                     }
                 },
                 err_fn,
@@ -1586,13 +1828,10 @@ fn build_call_output_stream(
             .build_output_stream(
                 &config,
                 move |data: &mut [i8], _| {
-                    let frames = data.len() / channels.max(1);
-                    let mono = pull_mono_f32(frames);
-                    for (frame_idx, sample) in mono.into_iter().enumerate() {
+                    for frame in data.chunks_exact_mut(channels) {
+                        let sample = resampler.next_sample();
                         let v = (sample.clamp(-1.0, 1.0) * i8::MAX as f32).round() as i8;
-                        for ch in 0..channels {
-                            data[frame_idx * channels + ch] = v;
-                        }
+                        frame.fill(v);
                     }
                 },
                 err_fn,
@@ -1603,14 +1842,10 @@ fn build_call_output_stream(
             .build_output_stream(
                 &config,
                 move |data: &mut [u8], _| {
-                    let frames = data.len() / channels.max(1);
-                    let mono = pull_mono_f32(frames);
-                    for (frame_idx, sample) in mono.into_iter().enumerate() {
-                        let norm = (sample.clamp(-1.0, 1.0) + 1.0) * 0.5;
+                    for frame in data.chunks_exact_mut(channels) {
+                        let norm = (resampler.next_sample().clamp(-1.0, 1.0) + 1.0) * 0.5;
                         let v = (norm * u8::MAX as f32).round() as u8;
-                        for ch in 0..channels {
-                            data[frame_idx * channels + ch] = v;
-                        }
+                        frame.fill(v);
                     }
                 },
                 err_fn,
@@ -1625,169 +1860,188 @@ fn build_input_stream_any_format<F>(
     device: &cpal::Device,
     sample_format: SampleFormat,
     config: &StreamConfig,
-    process_f32: F,
+    mut process_f32: F,
 ) -> Result<cpal::Stream, String>
 where
-    F: Fn(&[f32]) + Send + 'static,
+    F: FnMut(&[f32]) + Send + 'static,
 {
     let err_fn = |err| tracing::warn!("cpal input stream error: {err}");
     match sample_format {
         SampleFormat::F32 => device
             .build_input_stream(config, move |data: &[f32], _| process_f32(data), err_fn, None)
             .map_err(|e| format!("Failed to build f32 input stream: {e}")),
-        SampleFormat::I16 => device
-            .build_input_stream(
-                config,
-                move |data: &[i16], _| {
-                    let buf: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                    process_f32(&buf);
-                },
-                err_fn,
-                None,
-            )
-            .map_err(|e| format!("Failed to build i16 input stream: {e}")),
-        SampleFormat::U16 => device
-            .build_input_stream(
-                config,
-                move |data: &[u16], _| {
-                    let buf: Vec<f32> = data
-                        .iter()
-                        .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
-                        .collect();
-                    process_f32(&buf);
-                },
-                err_fn,
-                None,
-            )
-            .map_err(|e| format!("Failed to build u16 input stream: {e}")),
-        SampleFormat::I32 => device
-            .build_input_stream(
-                config,
-                move |data: &[i32], _| {
-                    let buf: Vec<f32> = data
-                        .iter()
-                        .map(|&s| (s as f64 / i32::MAX as f64) as f32)
-                        .collect();
-                    process_f32(&buf);
-                },
-                err_fn,
-                None,
-            )
-            .map_err(|e| format!("Failed to build i32 input stream: {e}")),
-        SampleFormat::U32 => device
-            .build_input_stream(
-                config,
-                move |data: &[u32], _| {
-                    let buf: Vec<f32> = data
-                        .iter()
-                        .map(|&s| ((s as f64 / u32::MAX as f64) * 2.0 - 1.0) as f32)
-                        .collect();
-                    process_f32(&buf);
-                },
-                err_fn,
-                None,
-            )
-            .map_err(|e| format!("Failed to build u32 input stream: {e}")),
-        SampleFormat::F64 => device
-            .build_input_stream(
-                config,
-                move |data: &[f64], _| {
-                    let buf: Vec<f32> = data.iter().map(|&s| s as f32).collect();
-                    process_f32(&buf);
-                },
-                err_fn,
-                None,
-            )
-            .map_err(|e| format!("Failed to build f64 input stream: {e}")),
-        SampleFormat::I8 => device
-            .build_input_stream(
-                config,
-                move |data: &[i8], _| {
-                    let buf: Vec<f32> = data.iter().map(|&s| s as f32 / i8::MAX as f32).collect();
-                    process_f32(&buf);
-                },
-                err_fn,
-                None,
-            )
-            .map_err(|e| format!("Failed to build i8 input stream: {e}")),
-        SampleFormat::U8 => device
-            .build_input_stream(
-                config,
-                move |data: &[u8], _| {
-                    let buf: Vec<f32> = data
-                        .iter()
-                        .map(|&s| (s as f32 / u8::MAX as f32) * 2.0 - 1.0)
-                        .collect();
-                    process_f32(&buf);
-                },
-                err_fn,
-                None,
-            )
-            .map_err(|e| format!("Failed to build u8 input stream: {e}")),
+        SampleFormat::I16 => {
+            let mut buf = Vec::<f32>::new();
+            device
+                .build_input_stream(
+                    config,
+                    move |data: &[i16], _| {
+                        buf.clear();
+                        buf.extend(data.iter().map(|&s| s as f32 / i16::MAX as f32));
+                        process_f32(&buf);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("Failed to build i16 input stream: {e}"))
+        }
+        SampleFormat::U16 => {
+            let mut buf = Vec::<f32>::new();
+            device
+                .build_input_stream(
+                    config,
+                    move |data: &[u16], _| {
+                        buf.clear();
+                        buf.extend(
+                            data.iter()
+                                .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0),
+                        );
+                        process_f32(&buf);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("Failed to build u16 input stream: {e}"))
+        }
+        SampleFormat::I32 => {
+            let mut buf = Vec::<f32>::new();
+            device
+                .build_input_stream(
+                    config,
+                    move |data: &[i32], _| {
+                        buf.clear();
+                        buf.extend(
+                            data.iter()
+                                .map(|&s| (s as f64 / i32::MAX as f64) as f32),
+                        );
+                        process_f32(&buf);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("Failed to build i32 input stream: {e}"))
+        }
+        SampleFormat::U32 => {
+            let mut buf = Vec::<f32>::new();
+            device
+                .build_input_stream(
+                    config,
+                    move |data: &[u32], _| {
+                        buf.clear();
+                        buf.extend(
+                            data.iter()
+                                .map(|&s| ((s as f64 / u32::MAX as f64) * 2.0 - 1.0) as f32),
+                        );
+                        process_f32(&buf);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("Failed to build u32 input stream: {e}"))
+        }
+        SampleFormat::F64 => {
+            let mut buf = Vec::<f32>::new();
+            device
+                .build_input_stream(
+                    config,
+                    move |data: &[f64], _| {
+                        buf.clear();
+                        buf.extend(data.iter().map(|&s| s as f32));
+                        process_f32(&buf);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("Failed to build f64 input stream: {e}"))
+        }
+        SampleFormat::I8 => {
+            let mut buf = Vec::<f32>::new();
+            device
+                .build_input_stream(
+                    config,
+                    move |data: &[i8], _| {
+                        buf.clear();
+                        buf.extend(data.iter().map(|&s| s as f32 / i8::MAX as f32));
+                        process_f32(&buf);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("Failed to build i8 input stream: {e}"))
+        }
+        SampleFormat::U8 => {
+            let mut buf = Vec::<f32>::new();
+            device
+                .build_input_stream(
+                    config,
+                    move |data: &[u8], _| {
+                        buf.clear();
+                        buf.extend(
+                            data.iter()
+                                .map(|&s| (s as f32 / u8::MAX as f32) * 2.0 - 1.0),
+                        );
+                        process_f32(&buf);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("Failed to build u8 input stream: {e}"))
+        }
         other => Err(format!("Unsupported input sample format: {other:?}")),
     }
 }
 
 fn build_call_input_stream(
     device: &cpal::Device,
-    muted: Arc<AtomicBool>,
-    audio: Arc<CallAudioChannel>,
-    mic_mix_pcm: Arc<Mutex<VecDeque<i16>>>,
-    has_recorder: bool,
+    mic_ring: Arc<PcmRingBuffer>,
 ) -> Result<cpal::Stream, String> {
     let supported = pick_supported_input_config(device)?;
     let sample_format = supported.sample_format();
     let src_rate = supported.sample_rate().0;
-    let channels = supported.channels() as usize;
+    let channels = (supported.channels() as usize).max(1);
     let config: StreamConfig = supported.into();
 
-    let encoder = create_opus_encoder()?;
-    let state = Arc::new(Mutex::new((
-        encoder,
-        Vec::<i16>::with_capacity(CALL_FRAME_SAMPLES * 2),
-        vec![0u8; 1275],
-    )));
+    let inv_ch = 1.0f32 / channels as f32;
+    let step = src_rate.max(1) as f64 / CALL_SAMPLE_RATE as f64;
+    let mut prev_sample = 0.0f32;
+    let mut has_prev = false;
+    let mut pos = 0.0f64;
 
     let process_f32 = move |interleaved_f32: &[f32]| {
-        let pcm_16k =
-            resample_interleaved_f32_to_mono_i16(interleaved_f32, channels, src_rate, CALL_SAMPLE_RATE);
-        if pcm_16k.is_empty() {
+        if interleaved_f32.is_empty() {
             return;
         }
-        let is_muted = muted.load(Ordering::Acquire);
-        let Ok(mut guard) = state.lock() else {
-            return;
-        };
-        let (ref mut enc, ref mut acc, ref mut packet_buf) = *guard;
-        if is_muted {
-            acc.resize(acc.len() + pcm_16k.len(), 0);
-        } else {
-            acc.extend_from_slice(&pcm_16k);
+        let mut batch = [0i16; 256];
+        let mut batch_len = 0usize;
+
+        for frame in interleaved_f32.chunks_exact(channels) {
+            let mut sum = 0.0f32;
+            for &s in frame {
+                sum += s;
+            }
+            let cur = (sum * inv_ch).clamp(-1.0, 1.0);
+            if !has_prev {
+                prev_sample = cur;
+                has_prev = true;
+                pos = 0.0;
+                continue;
+            }
+            while pos < 1.0 {
+                let interp = prev_sample + (cur - prev_sample) * (pos as f32);
+                batch[batch_len] = (interp.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+                batch_len += 1;
+                if batch_len == batch.len() {
+                    mic_ring.push_slice(&batch);
+                    batch_len = 0;
+                }
+                pos += step;
+            }
+            pos -= 1.0;
+            prev_sample = cur;
         }
 
-        while acc.len() >= CALL_FRAME_SAMPLES {
-            let frame_pcm: Vec<i16> = acc.drain(..CALL_FRAME_SAMPLES).collect();
-            if has_recorder {
-                if let Ok(mut q) = mic_mix_pcm.lock() {
-                    for &s in &frame_pcm {
-                        q.push_back(s);
-                    }
-                    while q.len() > MAX_MIC_MIX_SAMPLES {
-                        q.pop_front();
-                    }
-                }
-            }
-            match enc.encode(&frame_pcm, packet_buf) {
-                Ok(encoded_len) => {
-                    let mut wire = Vec::with_capacity(1 + encoded_len);
-                    wire.push(0x02);
-                    wire.extend_from_slice(&packet_buf[..encoded_len]);
-                    audio.send_owned(wire);
-                }
-                Err(err) => {
-                    tracing::warn!("Opus call audio encode failed: {err}");
-                }
-            }
+        if batch_len > 0 {
+            mic_ring.push_slice(&batch[..batch_len]);
         }
     };
 
@@ -2031,5 +2285,68 @@ mod tests {
         assert_eq!(closed, AudioPoll::Closed);
 
         server_task.abort();
+    }
+
+    #[test]
+    fn pcm_ring_buffer_basic_push_pop_and_empty() {
+        let ring = PcmRingBuffer::new(10);
+        assert_eq!(ring.buf.len(), 64);
+
+        // Empty pops return None / 0.
+        assert_eq!(ring.pop(), None);
+        let mut out = [99i16; 4];
+        assert_eq!(ring.pop_slice(&mut out), 0);
+        assert_eq!(out, [99i16; 4]);
+
+        // Basic push_slice + pop + pop_slice.
+        let input = [10i16, -20, 300, -4000, i16::MIN, i16::MAX];
+        assert_eq!(ring.push_slice(&input), input.len());
+        assert_eq!(ring.pop(), Some(10));
+        assert_eq!(ring.pop(), Some(-20));
+
+        let mut rest = [0i16; 8];
+        assert_eq!(ring.pop_slice(&mut rest), 4);
+        assert_eq!(&rest[..4], &[300, -4000, i16::MIN, i16::MAX]);
+        assert_eq!(ring.pop(), None);
+    }
+
+    #[test]
+    fn pcm_ring_buffer_wrap_around_and_backpressure() {
+        let ring = PcmRingBuffer::new(64);
+        assert_eq!(ring.buf.len(), 64);
+
+        // Fill to full capacity (64) and verify backpressure drops excess without overwriting.
+        let first: Vec<i16> = (0..64).collect();
+        assert_eq!(ring.push_slice(&first), 64);
+        assert_eq!(ring.push_slice(&[999, 1000, 1001]), 0);
+
+        // Drain 40 samples, leaving 40..64 in the ring.
+        let mut chunk = [0i16; 40];
+        assert_eq!(ring.pop_slice(&mut chunk), 40);
+        assert_eq!(chunk.as_slice(), (0..40).collect::<Vec<i16>>().as_slice());
+
+        // Push 50 samples across the power-of-2 wrap boundary; only 40 fit.
+        let second: Vec<i16> = (100..150).collect();
+        assert_eq!(ring.push_slice(&second), 40);
+        assert_eq!(ring.push_slice(&[777]), 0);
+
+        // Drain all 64 samples (24 tail from `first` + 40 wrapped from `second`).
+        let mut full = [0i16; 64];
+        assert_eq!(ring.pop_slice(&mut full), 64);
+        let mut expected: Vec<i16> = (40..64).collect();
+        expected.extend(100..140);
+        assert_eq!(full.as_slice(), expected.as_slice());
+        assert_eq!(ring.pop(), None);
+
+        // Multiple consecutive wrap-around cycles.
+        for cycle in 0..8i16 {
+            let base = cycle * 100;
+            let data: Vec<i16> = (0..45).map(|i| base + i).collect();
+            assert_eq!(ring.push_slice(&data), 45);
+            let mut got = [0i16; 45];
+            assert_eq!(ring.pop_slice(&mut got), 45);
+            assert_eq!(got.as_slice(), data.as_slice());
+        }
+        assert_eq!(ring.pop(), None);
     }
 }

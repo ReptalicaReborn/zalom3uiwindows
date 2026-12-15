@@ -22,11 +22,11 @@ fi
 
 src="${1:-}"
 if [[ -z "$src" ]]; then
-    for c in "$here/zalom3ui-windows" "$repo/target/release/zalom3ui-windows"; do
+    for c in "$here/zalom3ui-windows" "$repo/target/release-linux/zalom3ui-windows" "$repo/target/release/zalom3ui-windows"; do
         [[ -x "$c" ]] && { src="$c"; break; }
     done
 fi
-[[ -n "$src" && -x "$src" ]] || { echo "Binary not found; build it with: cargo build --release" >&2; exit 1; }
+[[ -n "$src" && -x "$src" ]] || { echo "Binary not found; build it with: cargo build --profile release-linux --bin zalom3ui-windows" >&2; exit 1; }
 
 icons_src="$here/icons"; [[ -d "$icons_src" ]] || icons_src="$repo/icons"
 
@@ -34,6 +34,7 @@ icons_src="$here/icons"; [[ -d "$icons_src" ]] || icons_src="$repo/icons"
 [[ -x "$bin_dir/zalom3ui" ]] && "$bin_dir/zalom3ui" --quit-daemon 2>/dev/null || true
 
 install -Dm755 "$src" "$bin_dir/zalom3ui"
+command -v strip >/dev/null && strip --strip-all "$bin_dir/zalom3ui" || true
 install -Dm644 "$icons_src/32x32.png" "$icons_dir/32x32/apps/zalom3ui.png"
 install -Dm644 "$icons_src/128x128.png" "$icons_dir/128x128/apps/zalom3ui.png"
 install -Dm644 "$icons_src/128x128@2x.png" "$icons_dir/256x256/apps/zalom3ui.png"

@@ -102,6 +102,7 @@ pub enum ActiveModal {
     Lightbox { url: String, title: String },
     MuteThread(ThreadRef),
     DeleteThread(ThreadRef),
+    RemoveMember { group_id: String, user_id: String, name: String },
     ScheduleSend,
     SetReminder {
         thread_key: String,
@@ -287,6 +288,9 @@ pub enum Message {
 
     // Threads & global search
     ThreadsLoaded(Result<Vec<ThreadSummary>, String>),
+    // Only completions of WS-triggered fetches may release their refresh slots.
+    WsThreadsLoaded(Result<Vec<ThreadSummary>, String>),
+    WsMessagesLoaded(ThreadRef, Result<Vec<ChatMessage>, String>),
     SetThreadFilter(ThreadFilter),
     SelectLabelFilter(Option<i64>),
     LabelsLoaded(Result<Vec<ChatLabel>, String>),
@@ -443,10 +447,8 @@ pub enum Message {
     },
     ToggleAddGroupMember(String),
     ConfirmAddGroupMembers,
-    RemoveGroupMember {
-        group_id: String,
-        user_id: String,
-    },
+    OpenRemoveMember { group_id: String, user_id: String, name: String },
+    ConfirmRemoveMember,
     LeaveGroup { group_id: String, silent: bool },
     ExportChat {
         tref: ThreadRef,
@@ -645,6 +647,28 @@ pub enum Message {
     FinishQuit,
 }
 
+/// A single derived value, shared across renders until its inputs change.
+struct Memo<K, V>(std::cell::RefCell<Option<(K, V)>>);
+
+impl<K, V> Default for Memo<K, V> {
+    fn default() -> Self {
+        Self(std::cell::RefCell::new(None))
+    }
+}
+
+impl<K: PartialEq, V: Clone> Memo<K, V> {
+    fn get(&self, key: K, build: impl FnOnce() -> V) -> V {
+        if let Some((prev, value)) = self.0.borrow().as_ref() {
+            if *prev == key {
+                return value.clone();
+            }
+        }
+        let value = build();
+        self.0.replace(Some((key, value.clone())));
+        value
+    }
+}
+
 pub struct ZaloApp {
     pub backend: DesktopBackend,
     pub _tray: Option<TrayHandle>,
@@ -776,7 +800,7 @@ pub struct ZaloApp {
     pub active_call: Option<ActiveCall>,
     pub call_muted: bool,
     pub call_camera_on: bool,
-    pub call_video_frame: Option<(u32, u32, Vec<u8>)>,
+    pub call_video_frame: Option<crate::backend::call_media::CallVideoFrame>,
     pub input_devices: Vec<String>,
     pub output_devices: Vec<String>,
     pub selected_input_device: Option<String>,
@@ -824,7 +848,16 @@ pub struct ZaloApp {
     pub chat_scrolled_up: bool,
     /// Incoming messages that arrived in the active thread while `chat_scrolled_up`.
     pub chat_unread_below: usize,
-    /// Incremented whenever an image finishes decoding so virtualized chat rows re-measure cleanly.
+    // Revisions track collection writes. Cheap view options are part of the cache keys.
+    chat_layout_rev: u64,
+    chat_layout: chat::LayoutCache,
+    chat_search: chat::SearchCache,
+    chat_media_urls: update::MediaUrls,
+    thread_items: thread_list::ItemsCache,
+    unread_count: Memo<u64, usize>,
+    thread_list_rev: u64,
+    ws_refreshes: update::WsRefreshes,
+    /// Re-measure virtualized rows when an image used by the active chat finishes decoding.
     pub chat_media_gen: u64,
     /// Snapshots kept while an overlay animates out after its state was cleared.
     pub last_modal: Option<ActiveModal>,
@@ -1080,6 +1113,14 @@ impl ZaloApp {
             chat_list_prepended: std::cell::Cell::new(false),
             chat_scrolled_up: false,
             chat_unread_below: 0,
+            chat_layout_rev: 1,
+            chat_layout: Default::default(),
+            chat_search: Default::default(),
+            chat_media_urls: Default::default(),
+            thread_items: Default::default(),
+            unread_count: Default::default(),
+            thread_list_rev: 1,
+            ws_refreshes: Default::default(),
             chat_media_gen: 0,
             last_modal: None,
             last_toast: None,
@@ -1478,6 +1519,17 @@ impl Render for ZaloApp {
         // ---- Window-derived state ----
         let viewport = window.viewport_size();
         self.window_width = f32::from(viewport.width);
+        // Fractional compositor transforms can smear RGB subpixel coverage.
+        #[cfg(target_os = "linux")]
+        {
+            typography::DISPLAY_SCALE.set(window.scale_factor());
+            let mode = if window.scale_factor().fract() != 0.0 {
+                gpui_kit::TextRenderingMode::Grayscale
+            } else {
+                gpui_kit::TextRenderingMode::PlatformDefault
+            };
+            cx.set_text_rendering_mode(mode);
+        }
         self.window_height = f32::from(viewport.height);
         self.system_dark = matches!(
             window.appearance(),
@@ -1533,7 +1585,7 @@ impl Render for ZaloApp {
         let active_thread_summary = self
             .active_thread
             .as_ref()
-            .and_then(|tr| self.threads.iter().find(|t| t.key() == tr.key()))
+            .and_then(|tr| self.threads.iter().find(|t| t.kind == tr.kind && t.id == tr.id))
             .cloned();
         if let Some(t) = &active_thread_summary {
             self.last_open_thread = Some(t.clone());
@@ -1767,10 +1819,7 @@ fn workspace(
 
     let list_width = thread_list::list_pane_width(app.window_width);
     let divider = || div().w(px(1.0)).h_full().flex_none().bg(p.outline_variant);
-    // Only dock the 320px Chat Info drawer beside the chat when there is enough room for all 3
-    // panes without crushing the chat column; on medium windows (700..1020px), show Chat Info in
-    // the right pane cleanly instead.
-    let can_dock_info = app.window_width >= 1020.0;
+    let can_dock_info = chat::can_dock_info(app.window_width);
 
     let center: AnyElement = match active_thread {
         Some(t) => {
@@ -1784,13 +1833,13 @@ fn workspace(
                         .size_full()
                         .child(chat::view_chat_pane(app, t, &cp, false, window, cx)),
                     SharedString::from(format!("chat-pane-{}", t.key())),
-                    Enter::Rise(14.0),
+                    Enter::Rise(8.0),
                     motion,
                 )
                 .into_any_element()
             }
         }
-        None => chat::view_no_chat_selected(p).into_any_element(),
+        None => chat::view_no_chat_selected(p, cx).into_any_element(),
     };
 
     // The info drawer grows from the end edge on the spatial spring and collapses when closed.

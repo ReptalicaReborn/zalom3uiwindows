@@ -24,8 +24,8 @@ gpui-kit = "0.12"
 raw-window-handle = "0.6"
 
 # Async runtime, HTTP/WS (Remote Server + Built-in Android Relay Server)
-tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tokio = { version = "1", features = ["rt-multi-thread", "rt", "net", "time", "sync", "io-util", "macros", "signal", "fs"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "stream"] }
@@ -89,3 +89,9 @@ panic = "unwind"
 # Preserve PE debug/symbol metadata on Windows MSVC builds to avoid Microsoft Defender
 # stripped-PE ML false positives on unsigned binaries.
 strip = "none"
+
+# Linux release profile: strip ELF symbols/debug info (Cargo has no per-OS profile, so Linux
+# builds opt into this via `--profile release-linux`). Windows keeps plain `--release` above.
+[profile.release-linux]
+inherits = "release"
+strip = "symbols"

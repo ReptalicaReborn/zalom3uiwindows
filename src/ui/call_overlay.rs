@@ -37,7 +37,7 @@ const PULSE_BOX: f32 = 184.0;
 thread_local! {
     /// The last call that was on screen, so the overlay can animate out after `active_call` clears.
     static LAST_CALL: RefCell<Option<ActiveCall>> = const { RefCell::new(None) };
-    /// The GPU-ready copy of the newest remote video frame, keyed by size and a content fingerprint.
+    /// The GPU-ready copy of the newest remote video frame, keyed by size and frame sequence number.
     static VIDEO: RefCell<Option<VideoCache>> = const { RefCell::new(None) };
 }
 
@@ -120,9 +120,10 @@ pub fn view_call_overlay(
     let want_video = call.video && connected;
     let mut hero_done = false;
     if want_video {
-        if let Some((w, h, rgba)) = app.call_video_frame.as_ref() {
-            if let Some(image) = video_image(window, *w, *h, rgba) {
-                let (fit_w, fit_h) = crate::ui::pictures::fit_in_box(*w, *h, 480.0, 320.0);
+        if let Some(frame) = app.call_video_frame.as_ref() {
+            if let Some(image) = video_image(window, frame) {
+                let (fit_w, fit_h) =
+                    crate::ui::pictures::fit_in_box(frame.width, frame.height, 480.0, 320.0);
                 content = content.child(
                     div()
                         .w_full()
@@ -542,26 +543,20 @@ fn device_picker(
 // Remote video frame -> GPUI image
 // ============================================================================
 
-/// A cheap content fingerprint: the length plus ~256 sampled bytes.
-fn fingerprint(rgba: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ rgba.len() as u64;
-    let step = (rgba.len() / 256).max(1);
-    let mut i = 0;
-    while i < rgba.len() {
-        h ^= rgba[i] as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-        i += step;
-    }
-    h
-}
-
 /// The remote frame as a `RenderImage` (BGRA, as GPUI uploads it), reused while the frame is
 /// unchanged; the previous texture is released when a new frame replaces it.
-fn video_image(window: &mut Window, w: u32, h: u32, rgba: &[u8]) -> Option<Arc<RenderImage>> {
-    if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
+fn video_image(
+    window: &mut Window,
+    frame: &crate::backend::call_media::CallVideoFrame,
+) -> Option<Arc<RenderImage>> {
+    let w = frame.width;
+    let h = frame.height;
+    let rgba = &frame.rgba;
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if w == 0 || h == 0 || rgba.len() < expected {
         return None;
     }
-    let key = (w, h, fingerprint(rgba));
+    let key = (w, h, frame.seq);
     if let Some(hit) = VIDEO.with(|v| {
         v.borrow()
             .as_ref()
@@ -570,7 +565,7 @@ fn video_image(window: &mut Window, w: u32, h: u32, rgba: &[u8]) -> Option<Arc<R
     }) {
         return Some(hit);
     }
-    let mut bgra = rgba[..(w as usize) * (h as usize) * 4].to_vec();
+    let mut bgra = rgba[..expected].to_vec();
     for px4 in bgra.chunks_exact_mut(4) {
         px4.swap(0, 2);
     }

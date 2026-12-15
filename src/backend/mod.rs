@@ -66,11 +66,7 @@ pub enum BackendEvent {
         caller_name: String,
         video: bool,
     },
-    CallVideoFrame {
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
-    },
+    CallVideoFrameReady,
     TrayAction(tray::TrayCommand),
     Toast(String),
     /// Daemon asked this GUI window to raise/focus itself (optionally waking an incoming call).
@@ -290,8 +286,7 @@ impl DesktopBackend {
 
     /// Loads strongly-typed `DesktopSettings` from `settings.json` (falling back to defaults).
     pub fn load_desktop_settings(&self) -> DesktopSettings {
-        let raw = self.settings.load();
-        serde_json::from_value::<DesktopSettings>(raw).unwrap_or_default()
+        (*self.settings.desktop_settings()).clone()
     }
 
     /// Saves strongly-typed `DesktopSettings` atomically while preserving `relayConfig` & `serverSettings`.

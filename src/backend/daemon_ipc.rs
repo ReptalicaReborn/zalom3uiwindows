@@ -250,9 +250,8 @@ impl DaemonIpcState {
         let _ = self.push_tx.send(msg);
     }
 
-    fn load_desktop_settings(&self) -> DesktopSettings {
-        let raw = self.settings.load();
-        serde_json::from_value::<DesktopSettings>(raw).unwrap_or_default()
+    fn load_desktop_settings(&self) -> Arc<DesktopSettings> {
+        self.settings.desktop_settings()
     }
 }
 
@@ -611,7 +610,7 @@ async fn handle_bootstrap(State(state): State<DaemonIpcState>) -> Json<DaemonBoo
         .unwrap_or_default();
 
     Json(DaemonBootstrapDto {
-        settings,
+        settings: (*settings).clone(),
         status,
         threads,
         labels,
@@ -679,7 +678,7 @@ async fn run_daemon_ws(mut socket: WebSocket, state: DaemonIpcState) {
                                 Some(DaemonPush::IncomingCallWake { call_id, caller_name, video })
                             }
                             BackendEvent::Toast(message) => Some(DaemonPush::Toast { message }),
-                            BackendEvent::CallVideoFrame { .. }
+                            BackendEvent::CallVideoFrameReady
                             | BackendEvent::TrayAction(_)
                             | BackendEvent::ActivateWindow { .. }
                             | BackendEvent::SettingsSynced(_)
@@ -803,7 +802,7 @@ async fn handle_gui_push(state: &DaemonIpcState, registered_pid: &AtomicU32, msg
 }
 
 async fn handle_get_settings(State(state): State<DaemonIpcState>) -> Json<DesktopSettings> {
-    Json(state.load_desktop_settings())
+    Json((*state.load_desktop_settings()).clone())
 }
 
 async fn handle_put_settings(

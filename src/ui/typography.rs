@@ -274,12 +274,34 @@ pub fn register_fonts(cx: &mut gpui_kit::App) {
     }
 }
 
-/// A text container in the M3 style: Roboto at `size` px, `weight`, `line_height` px.
+#[cfg(target_os = "linux")]
+thread_local! {
+    // GPUI builds text and virtualized rows on the window's UI thread.
+    pub(super) static DISPLAY_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+fn snap_size(size: f32, scale: f32) -> f32 {
+    if scale > 0.0 && scale.fract() != 0.0 {
+        (size * scale).round() / scale
+    } else {
+        size
+    }
+}
+
+pub fn text_px(size: f32) -> gpui_kit::Pixels {
+    #[cfg(target_os = "linux")]
+    let scale = DISPLAY_SCALE.get();
+    #[cfg(not(target_os = "linux"))]
+    let scale = 1.0;
+    px(snap_size(size, scale))
+}
+
+/// A text container in the M3 style with logical font size and line height.
 pub fn styled(s: impl Into<SharedString>, size: f32, weight: FontWeight, line_height: f32) -> Div {
     div()
         .font(styled_font(weight))
-        .text_size(px(size))
-        .line_height(px(line_height))
+        .text_size(text_px(size))
+        .line_height(text_px(line_height))
         .child(s.into())
 }
 
@@ -346,6 +368,18 @@ pub fn label_small(s: impl Into<SharedString>) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_text_sizes_align_to_device_pixels() {
+        for scale in [1.25, 4.0 / 3.0, 1.5] {
+            for size in [11.0, 14.0, 15.5, 16.0, 22.0] {
+                let physical = snap_size(size, scale) * scale;
+                assert!((physical - physical.round()).abs() < 0.0001);
+            }
+        }
+        assert_eq!(snap_size(15.5, 1.0), 15.5);
+        assert_eq!(snap_size(15.5, 2.0), 15.5);
+    }
 
     #[test]
     fn sfnt_table_probe_detects_colrv1_and_cbdt() {

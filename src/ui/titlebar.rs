@@ -92,7 +92,7 @@ pub fn wrap(
         .w_full()
         .flex()
         .items_center()
-        .bg(p.surface_container)
+        .bg(if p.amoled { p.background } else { p.surface_container })
         .border_b_1()
         .border_color(p.outline_variant)
         .child(drag_area)

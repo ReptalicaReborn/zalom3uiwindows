@@ -194,7 +194,7 @@ pub fn view_chat_info(
     let is_vip = app.settings.vip_chats.contains(&key);
     actions.push((ICON_STAR, "VIP", is_vip, Message::ToggleVipChat(key.clone())));
     let count = actions.len();
-    let mut quick = row().w_full().px(px(16.0)).gap(px(2.0));
+    let mut quick = row().w_full().px(px(8.0)).gap(px(4.0));
     for (idx, (icon, label, checked, msg)) in actions.into_iter().enumerate() {
         quick = quick.child(quick_action(
             rid(&format!("quick-{idx}")),
@@ -586,8 +586,8 @@ pub fn view_chat_info(
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(10.0))
-        .px(px(16.0))
+        .gap(px(8.0))
+        .px(px(12.0))
         .pb(px(16.0))
         .child(accent_default_chip(
             rid("accent-default"),
@@ -1160,7 +1160,7 @@ fn quick_action(
     } else {
         (p.secondary_container, p.on_secondary_container)
     };
-    let pill = 28.0;
+    let pill = 16.0;
     let radius = if checked || count <= 1 {
         Radius::all(pill)
     } else if index == 0 {
@@ -1184,7 +1184,7 @@ fn quick_action(
         .gap(px(4.0))
         .text_color(fg)
         .on_click_msg(msg, cx)
-        .child(svg_icon(icon, 18.0, fg))
+        .child(svg_icon(icon, 20.0, fg))
         .child(
             ty::label_small(label)
                 .text_color(fg)
@@ -1213,7 +1213,7 @@ fn accent_default_chip(
         .radius(if selected { 14.0 } else { 22.0 })
         .motion(motion)
         .h(px(44.0))
-        .px(px(14.0))
+        .px(px(8.0))
         .flex_none()
         .flex()
         .flex_row()
@@ -1323,7 +1323,7 @@ fn member_row(
     if can_manage_deputies && !is_creator {
         r = r.child(text_button(
             SharedString::from(format!("{id}-dep")),
-            if is_deputy { "Remove deputy" } else { "Make deputy" },
+            if is_deputy { "Demote" } else { "Promote" },
             p,
             motion,
             Message::ToggleGroupDeputy {
@@ -1341,7 +1341,8 @@ fn member_row(
                 ICON_PERSON_REMOVE,
                 p.error,
                 p,
-                Message::RemoveGroupMember {
+                Message::OpenRemoveMember {
+                    name: name.to_string(),
                     group_id: group_id.to_string(),
                     user_id: user_id.to_string(),
                 },

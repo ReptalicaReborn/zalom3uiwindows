@@ -322,6 +322,17 @@ pub fn view_modal(
         ActiveModal::SavedMessages => (saved_messages(app, p, cx), 540.0),
         ActiveModal::Lightbox { url, title } => return lightbox(app, url, title, p, progress, cx),
         ActiveModal::MuteThread(tref) => (mute(app, tref, p, cx), 360.0),
+        ActiveModal::RemoveMember { name, .. } => (
+            dialog_body()
+                .child(headline("Remove group member?", p))
+                .child(muted(format!("Remove {name} from this group?"), p))
+                .child(actions(vec![
+                    text_button("member-cancel", "Cancel", p.primary, Message::CloseModal, app, cx),
+                    text_button("member-remove", "Remove", p.error, Message::ConfirmRemoveMember, app, cx),
+                ]))
+                .into_any_element(),
+            400.0,
+        ),
         ActiveModal::DeleteThread(tref) => (delete(app, tref, p, cx), 400.0),
         ActiveModal::ScheduleSend => (schedule(app, p, window, cx), 420.0),
         ActiveModal::SetReminder {
@@ -360,90 +371,44 @@ fn contacts(
     let motion = app.motion();
     let hide = app.settings.hide_avatars;
     let selected_idx = CONTACT_TABS.iter().position(|(t, _)| *t == tab).unwrap_or(0);
-
-    // Tab strip with a pill that slides between tabs on the spatial spring.
-    let vw = f32::from(window.viewport_size().width);
-    let inner_w = ((vw - 48.0).min(620.0) - 48.0).max(260.0);
-    let compact = inner_w < 430.0;
-    let tab_w = (inner_w / CONTACT_TABS.len() as f32).max(52.0).floor();
-    let mut strip = div()
-        .relative()
-        .w(px(tab_w * CONTACT_TABS.len() as f32))
-        .h(px(40.0))
-        .flex_none()
-        .flex()
-        .flex_row()
-        .child(
-            div()
-                .absolute()
-                .top(px(0.0))
-                .h(px(40.0))
-                .w(px(tab_w))
-                .rounded_full()
-                .bg(p.primary_container)
-                .with_spring(
-                    "contacts-tab-pill",
-                    SpringAnimation::new(motion.spatial())
-                        .to(selected_idx as f32)
-                        .from(selected_idx as f32),
-                    move |el, v: f32| el.left(px(v * tab_w)),
-                ),
-        );
-    for (i, (t, label)) in CONTACT_TABS.iter().enumerate() {
-        let selected = *t == tab;
-        let text = if compact {
-            match t {
-                ContactsTab::Friends => format!("Friends"),
-                ContactsTab::Received => format!("Req ({})", app.friend_requests.len()),
-                ContactsTab::Sent => "Sent".to_string(),
-                ContactsTab::FindPhone => "Find".to_string(),
-                ContactsTab::NewGroup => "Group".to_string(),
-                ContactsTab::JoinLink => "Join".to_string(),
-            }
-        } else {
-            match t {
-                ContactsTab::Friends => format!("{label} ({})", app.friends.len()),
-                ContactsTab::Received => format!("{label} ({})", app.friend_requests.len()),
+    let body_height = (f32::from(window.viewport_size().height) - 272.0).clamp(180.0, 340.0);
+    // Keep people and group actions on separate rows when space is tight.
+    let compact = f32::from(window.viewport_size().width) < 660.0;
+    let columns = if compact { 3 } else { 6 };
+    let mut tabs = col().w_full().flex_none().gap(px(4.0));
+    for chunk in CONTACT_TABS.chunks(columns) {
+        let mut line = row().w_full().gap(px(4.0));
+        for &(t, label) in chunk {
+            let selected = t == tab;
+            let text = match t {
+                ContactsTab::Received if !app.friend_requests.is_empty() =>
+                    format!("Requests · {}", app.friend_requests.len()),
+                ContactsTab::NewGroup => "New group".to_string(),
+                ContactsTab::FindPhone => "Find friend".to_string(),
+                ContactsTab::JoinLink => "Join group".to_string(),
                 _ => label.to_string(),
+            };
+            let fg = if selected { p.on_primary_container } else { p.on_surface_variant };
+            let mut item = pressable(sid(format!("contacts-tab-{label}")), fg)
+                .radius(12.0).motion(motion)
+                .flex_1().min_w(px(0.0)).h(px(38.0))
+                .flex().items_center().justify_center()
+                .on_click_msg(Message::OpenContacts(t), &*cx);
+            if selected {
+                item = item.surface(p.primary_container);
             }
-        };
-        let fg = if selected { p.on_primary_container } else { p.on_surface_variant };
-        let label_el = if compact {
-            ty::label_small(text)
-        } else {
-            ty::label_large(text)
-        };
-        strip = strip.child(
-            pressable(sid(format!("contacts-tab-{i}")), fg)
-                .radius(20.0)
-                .motion(motion)
-                .w(px(tab_w))
-                .h(px(40.0))
-                .px(px(2.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click_msg(Message::OpenContacts(*t), &*cx)
-                .child(
-                    label_el
-                        .text_color(fg)
-                        .font_weight(if selected { ty::BOLD } else { ty::MEDIUM })
-                        .max_w_full()
-                        .truncate(),
-                ),
-        );
+            line = line.child(item.child(
+                ty::label_medium(text).text_color(fg)
+                    .font_weight(if selected { ty::BOLD } else { ty::MEDIUM })
+                    .max_w_full().truncate(),
+            ));
+        }
+        tabs = tabs.child(line);
     }
-    let tabs = widgets::hscroll_area("contacts-tabs")
-        .w_full()
-        .flex_none()
-        .rounded_full()
-        .bg(p.surface_container_high)
-        .child(strip);
 
     let body: AnyElement = match tab {
         ContactsTab::Friends => {
-            let mut list = scroll_area("contacts-friends").h(px(340.0)).gap(px(2.0));
+            let mut list = scroll_area("contacts-friends").h(px(body_height)).gap(px(2.0));
             for f in &app.friends {
                 list = list.child(
                     pressable(sid(format!("friend-{}", f.id)), p.on_surface)
@@ -480,7 +445,7 @@ fn contacts(
             list.into_any_element()
         }
         ContactsTab::Received => {
-            let mut list = scroll_area("contacts-received").h(px(340.0)).gap(px(8.0));
+            let mut list = scroll_area("contacts-received").h(px(body_height)).gap(px(8.0));
             for req in &app.friend_requests {
                 list = list.child(
                     list_card(p)
@@ -519,7 +484,7 @@ fn contacts(
             list.into_any_element()
         }
         ContactsTab::Sent => {
-            let mut list = scroll_area("contacts-sent").h(px(340.0)).gap(px(8.0));
+            let mut list = scroll_area("contacts-sent").h(px(body_height)).gap(px(8.0));
             for req in &app.sent_requests {
                 list = list.child(
                     list_card(p)
@@ -554,7 +519,7 @@ fn contacts(
                 window,
                 cx,
             );
-            let mut c = col().h(px(340.0)).gap(px(12.0)).child(
+            let mut c = col().h(px(body_height)).gap(px(12.0)).child(
                 row()
                     .gap(px(8.0))
                     .child(div().flex_1().min_w(px(0.0)).child(input))
@@ -641,7 +606,7 @@ fn contacts(
                 );
             }
             col()
-                .h(px(340.0))
+                .h(px(body_height))
                 .gap(px(10.0))
                 .child(name)
                 .child(list)
@@ -671,7 +636,7 @@ fn contacts(
                 "Join group"
             };
             let mut body_col = col()
-                .h(px(340.0))
+                .h(px(body_height))
                 .gap(px(12.0))
                 .child(muted(
                     "Paste a Zalo group invite link (https://zalo.me/g/\u{2026})",
