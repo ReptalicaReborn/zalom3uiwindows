@@ -770,6 +770,8 @@ impl ZaloApp {
                     if let Ok(st) = serde_json::from_value::<SessionStatus>(st_val.clone()) {
                         let was_logged_in = self.status.is_logged_in();
                         self.status = st;
+                        let avatar = self.status.own_avatar.clone()
+                            .and_then(|url| self.queue_image_fetch(&url));
                         if self.status.is_logged_in() && !was_logged_in {
                             let mut tasks = vec![
                                 self.fetch_threads_task(),
@@ -780,7 +782,10 @@ impl ZaloApp {
                             ];
                             // A chat opened while the saved session reconnected wasn't marked read yet.
                             tasks.extend(self.mark_open_chat_read());
+                            tasks.extend(avatar);
                             return Task::batch(tasks);
+                        } else if let Some(fetch) = avatar {
+                            return fetch;
                         }
                     }
                 }
@@ -1181,7 +1186,7 @@ impl ZaloApp {
                         self.expanded_msg_id = None;
                     } else if self.settings_open {
                         // A subpage goes back to the category list first.
-                        if self.settings_page != SettingsPage::Top {
+                        if self.settings_page != SettingsPage::Top && self.window_width < super::settings::SPLIT_WIDTH {
                             self.settings_page = SettingsPage::Top;
                         } else {
                             self.settings_open = false;
@@ -3348,7 +3353,15 @@ impl ZaloApp {
                     Message::ActionResult,
                 )
             }
-            Message::RemoveGroupMember { group_id, user_id } => {
+            Message::OpenRemoveMember { group_id, user_id, name } => {
+                self.active_modal = Some(ActiveModal::RemoveMember { group_id, user_id, name });
+                Task::none()
+            }
+            Message::ConfirmRemoveMember => {
+                let Some(ActiveModal::RemoveMember { group_id, user_id, .. }) = self.active_modal.clone() else {
+                    return Task::none();
+                };
+                self.active_modal = None;
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 Task::perform(

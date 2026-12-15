@@ -1,16 +1,15 @@
 //! Chat list pane, matching `ThreadListScreen.kt` on Android:
 //! - `MediumFlexibleTopAppBar`: own avatar (opens Settings), Contacts with a request badge, Search, and an
-//!   overflow menu (Mark all read, Join group by link, Saved messages, History sync, Settings), above a
-//!   large bold "Zalỏ" title.
+//!   overflow menu (Mark all read, Join group by link, Saved messages, History sync, Settings).
 //! - `SearchTopBar` while searching (`Ctrl+K`): back arrow and a 44px pill field, with Chats / Contacts /
 //!   Messages hits (diacritic-folded matching, highlighted message snippets).
 //! - Error-container status card, connected `All / Unread · N / Groups` toggle bar and label filter chips.
-//! - Full-bleed 72px `ConversationRow`s (56px avatar, bold unread names, primary times, `Draft:`/typing
+//! - Compact `ConversationRow`s (46px avatar, bold unread names, primary times, `Draft:`/typing
 //!   lines, delivery checks, `@` and unread badges); the open chat is a rounded `surfaceContainerHighest`
 //!   card that fades in on a spring.
 //! - Right-click a chat for the Android long-press bottom sheet (Pin, Mute, VIP, Read/Unread, Hide, Delete…).
 //! - "Message requests (N)" and "Hidden chats (N)" rows that switch the list, as on Android.
-//! - Pencil FAB (`primaryContainer`), or a SoftBurst in "ultra expressive" mode.
+//! - The compose action stays in the header so it never obscures a chat.
 //!
 //! The rows are virtualized with GPUI's `list`; everything (banner, filters, headers, rows) is a list
 //! item so the whole pane scrolls like the Compose `LazyColumn`.
@@ -23,21 +22,21 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     div, list, px, AnimationExt as _, AnyElement, Context, Div, Entity, HighlightStyle,
-    InteractiveElement as _, IntoElement, StatefulInteractiveElement as _, ListAlignment, ListState, MouseButton, MouseDownEvent,
+    InteractiveElement as _, IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent,
     ParentElement as _, Radians, SharedString, SpringAnimation, Styled as _, StyledText, Svg,
     Transformation, Window,
 };
 
 use crate::models::{DeliveryState, ThreadSummary};
 use crate::ui::icons::{
-    delivery_icon_svg, soft_burst_svg, svg_icon, svg_raw, svg_shape, ICON_BACK, ICON_CAMPAIGN,
+    delivery_icon_svg, svg_icon, svg_raw, ICON_BACK, ICON_CAMPAIGN,
     ICON_CHAT, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_DELETE, ICON_DRAFTS, ICON_EDIT, ICON_EYE_OFF,
     ICON_MARK_UNREAD, ICON_MORE_VERT, ICON_MUTE, ICON_PEOPLE, ICON_PIN, ICON_PIN_OUTLINED,
     ICON_SEARCH, ICON_STAR, ICON_UNMUTE, ICON_VISIBILITY, ICON_WIFI_OFF,
 };
 use crate::ui::motion::{self, Motion};
 use crate::ui::runtime::InputOptions;
-use crate::ui::theme::{hex, M3Palette};
+use crate::ui::theme::M3Palette;
 use crate::ui::typography::{self as ty, BOLD, MEDIUM, SEMIBOLD};
 use crate::ui::widgets::{
     avatar, bare_input, bottom_sheet, button, col, connected_button_group, count_badge, divider,
@@ -52,7 +51,7 @@ pub const GLOBAL_SEARCH_INPUT_ID: &str = "global-search";
 
 /// Width of the chat list beside the open chat: about a third of the window, like `listPaneWidth` on tablets.
 pub fn list_pane_width(window_width: f32) -> f32 {
-    (window_width * 0.36).clamp(320.0, 440.0)
+    (window_width * 0.30).clamp(300.0, 380.0)
 }
 
 // ============================================================================
@@ -291,7 +290,6 @@ fn build_chat_items(app: &ZaloApp) -> Vec<Item> {
             expanded: false,
         });
     }
-    // Room under the last chat so the FAB never covers it (Android adds 120dp).
     items.push(Item::Footer);
     items
 }
@@ -414,7 +412,7 @@ pub fn view_thread_list(
     let mut header = div()
         .w_full()
         .flex_none()
-        .h(px(112.0 - 48.0 * t))
+        .h(px(56.0 + 8.0 * t))
         .overflow_hidden()
         .relative();
     if t < 1.0 {
@@ -453,47 +451,6 @@ pub fn view_thread_list(
                 .child(header)
                 .child(div().flex_1().min_h(px(0.0)).w_full().child(body)),
         );
-
-    // FAB: rises and fades away while searching.
-    let fab_presence =
-        motion::presence("tl-fab", !app.search_open, motion::duration::SHORT4, window, cx);
-    if fab_presence.should_render() {
-        let ft = fab_presence.progress.clamp(0.0, 1.0);
-        let button = if p.ultra_expressive {
-            let c = hex(0xFF9EA8);
-            div()
-                .id("tl-fab")
-                .size(px(116.0))
-                .relative()
-                .cursor_pointer()
-                .on_click(ZaloApp::on_click(Message::OpenContacts(ContactsTab::Friends), cx))
-                .child(svg_shape(soft_burst_svg(c), 116.0, 116.0, c))
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(svg_icon(ICON_EDIT, 54.0, hex(0x1F1114))),
-                )
-                .into_any_element()
-        } else {
-            fab("tl-fab", ICON_EDIT, &p, Message::OpenContacts(ContactsTab::Friends), cx)
-                .motion(motion)
-                .into_any_element()
-        };
-        pane = pane.child(
-            div()
-                .id("tl-fab-wrap")
-                .occlude()
-                .absolute()
-                .right(px(16.0))
-                .bottom(px(16.0 - (1.0 - ft) * 28.0))
-                .opacity(ft)
-                .child(button),
-        );
-    }
 
     // Overflow menu (animates out).
     let menu = motion::presence(
@@ -587,7 +544,11 @@ fn medium_top_bar(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> Di
         .items_center()
         .justify_center()
         .motion(motion)
-        .on_click_msg(Message::OpenContacts(ContactsTab::Friends), cx)
+        .on_click_msg(Message::OpenContacts(if pending > 0 {
+            ContactsTab::Received
+        } else {
+            ContactsTab::FindPhone
+        }), cx)
         .child(svg_icon(ICON_PEOPLE, 24.0, p.on_surface_variant));
     if pending > 0 {
         let label = if pending > 99 { "99+".to_string() } else { pending.to_string() };
@@ -622,11 +583,13 @@ fn medium_top_bar(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> Di
 
     let action_row = row()
         .w_full()
-        .h(px(64.0))
+        .h(px(56.0))
         .px(px(8.0))
         .gap(px(4.0))
         .child(avatar_btn)
         .child(spacer())
+        .child(fab("tl-compose", ICON_EDIT, p, Message::OpenContacts(ContactsTab::Friends), cx)
+            .size(px(40.0)).radius(14.0).motion(motion))
         .child(contacts)
         .child(icon_button(
             "tl-search",
@@ -638,12 +601,7 @@ fn medium_top_bar(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> Di
         ))
         .child(more);
 
-    let title = div()
-        .px(px(16.0))
-        .pb(px(12.0))
-        .child(ty::headline_medium("Zalỏ").text_color(p.on_surface));
-
-    col().w_full().child(action_row).child(title)
+    col().w_full().child(action_row)
 }
 
 /// `SearchTopBar`: back arrow and a 44px pill field in `surfaceContainerHigh`.
@@ -765,7 +723,7 @@ fn render_item(
             .p(px(24.0))
             .child(ty::body_large(format!("No results for “{q}”")).text_color(p.on_surface_variant))
             .into_any_element(),
-        Item::Footer => div().h(px(120.0)).w_full().into_any_element(),
+        Item::Footer => div().h(px(12.0)).w_full().into_any_element(),
     }
 }
 
@@ -814,7 +772,7 @@ fn filters_row(app: &ZaloApp, env: &Env, unread_chats: usize, cx: &mut Context<Z
     div()
         .w_full()
         .px(px(16.0))
-        .py(px(8.0))
+        .pt(px(2.0)).pb(px(8.0))
         .child(connected_button_group(
             "tl-filter",
             vec![
@@ -943,7 +901,7 @@ fn thread_row(
     let selected = app.active_thread.as_ref().is_some_and(|a| a.key() == key);
     let is_group = thread.kind == "group";
     let unread = thread.unread > 0;
-    let row_bg = if selected { p.surface_container_highest } else { p.background };
+    let row_bg = if selected { p.secondary_container } else { p.background };
 
     let typing = app
         .typing_by_thread
@@ -958,7 +916,7 @@ fn thread_row(
 
     // Top line: name (+ muted bell) … delivery checks, time, VIP star, pin.
     let mut top_line = row().w_full().gap(px(4.0)).child(
-        ty::title_medium(display_name(app, thread))
+        ty::styled(display_name(app, thread), 15.0, MEDIUM, 21.0)
             .font_weight(if unread { BOLD } else { MEDIUM })
             .text_color(p.on_surface)
             .min_w(px(0.0))
@@ -1118,7 +1076,7 @@ fn thread_row(
         app.image(&thread.avatar),
         &key,
         is_group,
-        56.0,
+        46.0,
         app.settings.hide_avatars,
         p,
     );
@@ -1131,7 +1089,7 @@ fn thread_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(14.0))
+        .gap(px(10.0))
         .motion(env.motion)
         .on_click_msg(Message::SelectThread(thread.thread_ref()), cx)
         .child(avatar_el)
@@ -1144,7 +1102,7 @@ fn thread_row(
                 .child(bottom_line),
         );
 
-    // The open chat is a 16px rounded surfaceContainerHighest card that fades in on a spring.
+    // The open chat is a 16px rounded secondaryContainer card that fades in on a spring.
     let highlight = div()
         .absolute()
         .inset_0()
@@ -1153,7 +1111,7 @@ fn thread_row(
             SharedString::from(format!("tl-hl-{key}")),
             SpringAnimation::new(env.motion.effects()).to(selected),
             {
-                let c = p.surface_container_highest;
+                let c = p.secondary_container;
                 move |el: Div, v: gpui_kit::AnimationPhase| el.bg(c.alpha(v.0.clamp(0.0, 1.0)))
             },
         );
@@ -1276,7 +1234,7 @@ fn hit_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(14.0))
+        .gap(px(10.0))
         .motion(env.motion)
         .on_click_msg(Message::SelectThread(tref.clone()), cx)
         .child(avatar(
@@ -1402,7 +1360,7 @@ fn thread_actions_sheet(
     let mut title_col = col()
         .flex_1()
         .min_w(px(0.0))
-        .child(ty::title_medium(display_name(app, thread)).truncate().text_color(p.on_surface));
+        .child(ty::styled(display_name(app, thread), 15.0, MEDIUM, 21.0).truncate().text_color(p.on_surface));
     if !subtitle_parts.is_empty() {
         title_col = title_col.child(
             ty::body_small(subtitle_parts.join(" · ")).text_color(p.on_surface_variant),

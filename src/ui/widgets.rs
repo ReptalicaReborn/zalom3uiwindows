@@ -918,7 +918,7 @@ impl RenderOnce for M3Switch {
                 let tc = t.clamp(0.0, 1.0);
                 let track = crate::ui::theme::lerp_color(p.surface_container_highest, p.primary, tc);
                 let border = crate::ui::theme::lerp_color(p.outline, p.primary, tc);
-                let thumb_color = crate::ui::theme::lerp_color(p.outline, p.on_primary, tc);
+                let thumb_color = crate::ui::theme::lerp_color(p.on_surface_variant, p.on_primary, tc);
                 let size = if is_pressed { 28.0 } else { 16.0 + 8.0 * tc };
                 let center_x = 16.0 + 20.0 * t;
                 el.bg(track).border_2().border_color(border).child(
@@ -1219,7 +1219,7 @@ pub fn search_field(input: &Entity<InputState>, icon: &'static str, p: &M3Palett
             div()
                 .flex_1()
                 .min_w(px(0.0))
-                .text_size(px(15.5))
+                .text_size(ty::text_px(15.5))
                 .child(Input::new(input).appearance(false).bordered(false)),
         )
 }
@@ -1268,7 +1268,7 @@ impl RenderOnce for TextField {
         }
         inner = inner.child(
             div()
-                .text_size(px(15.5))
+                .text_size(ty::text_px(15.5))
                 .child(Input::new(&input).appearance(false).bordered(false)),
         );
         row()
@@ -1292,7 +1292,7 @@ pub fn bare_text_area(input: &Entity<TextareaState>) -> Div {
     div()
         .flex_1()
         .min_w(px(0.0))
-        .text_size(px(15.5))
+        .text_size(ty::text_px(15.5))
         .child(Textarea::new(input).appearance(false).bordered(false))
 }
 
@@ -1301,7 +1301,7 @@ pub fn bare_input(input: &Entity<InputState>) -> Div {
     div()
         .flex_1()
         .min_w(px(0.0))
-        .text_size(px(15.5))
+        .text_size(ty::text_px(15.5))
         .child(Input::new(input).appearance(false).bordered(false))
 }
 

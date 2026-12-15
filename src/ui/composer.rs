@@ -111,7 +111,7 @@ fn composer_drawer(content: impl IntoElement, bg: Color, radius: f32) -> Div {
     )
 }
 
-/// `AttachmentTile`: a 60px rounded square with an icon, and a label under it.
+/// `AttachmentTile`: a 44px rounded square with an icon, and a label under it.
 #[allow(clippy::too_many_arguments)]
 fn attachment_tile(
     id: &'static str,
@@ -128,33 +128,33 @@ fn attachment_tile(
         .radius(20.0)
         .pressed_radius(12.0)
         .motion(motion)
-        .px(px(6.0))
+        .px(px(1.0))
         .py(px(8.0))
         .flex()
         .flex_col()
         .items_center()
         .gap(px(8.0))
-        .flex_none()
+        .flex_1().min_w(px(0.0))
         .on_click_msg(msg, cx)
         .child(
             div()
-                .size(px(60.0))
-                .rounded(px(20.0))
+                .size(px(44.0))
+                .rounded(px(14.0))
                 .bg(bg)
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(svg_icon(icon, 28.0, fg)),
+                .child(svg_icon(icon, 22.0, fg)),
         )
-        .child(ty::label_medium(label).text_color(p.on_surface).whitespace_nowrap())
+        .child(ty::label_small(label).text_color(p.on_surface).max_w_full().truncate())
 }
 
 /// `ReplyPreview`: inside the composer field, a `surfaceContainerHighest` card with a primary bar.
 fn reply_preview(reply: &ChatMessage, p: &M3Palette, motion: Motion, cx: &Context<ZaloApp>) -> Div {
     let who = if reply.is_self {
-        "You".to_string()
+        "yourself".to_string()
     } else if reply.from_name.is_empty() {
-        "Message".to_string()
+        "a message".to_string()
     } else {
         reply.from_name.clone()
     };
@@ -178,7 +178,7 @@ fn reply_preview(reply: &ChatMessage, p: &M3Palette, motion: Motion, cx: &Contex
                     .min_w(px(0.0))
                     .px(px(10.0))
                     .gap(px(1.0))
-                    .child(ty::label_large(who).text_color(p.primary).truncate())
+                    .child(ty::label_large(format!("Replying to {who}")).text_color(p.primary).truncate())
                     .child(ty::body_small(body).text_color(p.on_surface).truncate()),
             )
             .child(
@@ -547,7 +547,7 @@ pub fn view_composer(
                 .w_full()
                 .items_end()
                 .child(emoji_btn)
-                .child(widgets::bare_text_area(&input).py(px(12.0)).mr(px(16.0))),
+                .child(widgets::bare_text_area(&input).py(px(6.0)).mr(px(16.0))),
         );
         pill.into_any_element()
     };
@@ -646,12 +646,12 @@ fn drawer_panel(
     match panel {
         ComposerPanel::None => div(),
         ComposerPanel::Attachments => {
-            let mut tiles = hscroll_area("composer-attach-tiles").gap(px(8.0)).px(px(8.0)).py(px(4.0));
+            let mut tiles = row().w_full().max_w(px(520.0)).gap(px(4.0)).py(px(4.0));
             tiles = tiles
                 .child(attachment_tile(
                     "tile-photo",
                     ICON_PHOTO,
-                    "Photo & file",
+                    "Files",
                     p.primary_container,
                     p.on_primary_container,
                     Message::PickAttachmentFile,
@@ -711,7 +711,7 @@ fn drawer_panel(
                     cx,
                 ));
             }
-            composer_drawer(tiles, p.surface_container_low, 28.0)
+            composer_drawer(row().w_full().justify_center().child(tiles), p.surface_container_low, 18.0)
         }
         ComposerPanel::ContactCard => {
             let mut chips = hscroll_area("composer-contact-chips").gap(px(6.0));

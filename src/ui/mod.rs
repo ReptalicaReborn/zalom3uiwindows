@@ -102,6 +102,7 @@ pub enum ActiveModal {
     Lightbox { url: String, title: String },
     MuteThread(ThreadRef),
     DeleteThread(ThreadRef),
+    RemoveMember { group_id: String, user_id: String, name: String },
     ScheduleSend,
     SetReminder {
         thread_key: String,
@@ -443,10 +444,8 @@ pub enum Message {
     },
     ToggleAddGroupMember(String),
     ConfirmAddGroupMembers,
-    RemoveGroupMember {
-        group_id: String,
-        user_id: String,
-    },
+    OpenRemoveMember { group_id: String, user_id: String, name: String },
+    ConfirmRemoveMember,
     LeaveGroup { group_id: String, silent: bool },
     ExportChat {
         tref: ThreadRef,
@@ -1478,6 +1477,17 @@ impl Render for ZaloApp {
         // ---- Window-derived state ----
         let viewport = window.viewport_size();
         self.window_width = f32::from(viewport.width);
+        // Fractional compositor transforms can smear RGB subpixel coverage.
+        #[cfg(target_os = "linux")]
+        {
+            typography::DISPLAY_SCALE.set(window.scale_factor());
+            let mode = if window.scale_factor().fract() != 0.0 {
+                gpui_kit::TextRenderingMode::Grayscale
+            } else {
+                gpui_kit::TextRenderingMode::PlatformDefault
+            };
+            cx.set_text_rendering_mode(mode);
+        }
         self.window_height = f32::from(viewport.height);
         self.system_dark = matches!(
             window.appearance(),
@@ -1767,10 +1777,7 @@ fn workspace(
 
     let list_width = thread_list::list_pane_width(app.window_width);
     let divider = || div().w(px(1.0)).h_full().flex_none().bg(p.outline_variant);
-    // Only dock the 320px Chat Info drawer beside the chat when there is enough room for all 3
-    // panes without crushing the chat column; on medium windows (700..1020px), show Chat Info in
-    // the right pane cleanly instead.
-    let can_dock_info = app.window_width >= 1020.0;
+    let can_dock_info = chat::can_dock_info(app.window_width);
 
     let center: AnyElement = match active_thread {
         Some(t) => {
@@ -1784,13 +1791,13 @@ fn workspace(
                         .size_full()
                         .child(chat::view_chat_pane(app, t, &cp, false, window, cx)),
                     SharedString::from(format!("chat-pane-{}", t.key())),
-                    Enter::Rise(14.0),
+                    Enter::Rise(8.0),
                     motion,
                 )
                 .into_any_element()
             }
         }
-        None => chat::view_no_chat_selected(p).into_any_element(),
+        None => chat::view_no_chat_selected(p, cx).into_any_element(),
     };
 
     // The info drawer grows from the end edge on the spatial spring and collapses when closed.

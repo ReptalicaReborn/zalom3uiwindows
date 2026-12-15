@@ -1,7 +1,4 @@
-//! Settings (`SettingsScreen.kt`): the category list plus the eight subpages, in a single centered
-//! column under a top bar. Moving between pages is a shared-axis-X transition (the incoming page
-//! slides in 40px from the end edge while fading; going back slides in from the start edge).
-//!
+//! Settings keeps navigation visible beside the active page on wide windows.
 //! Subpages: Appearance (live preview, 4x Easter egg, accents, theme mode…), Privacy (app lock PIN,
 //! screen privacy), Notifications & calls (device pickers), Chats (storage), Extras (every optional
 //! feature), Connection (core mode, Android relay with scannable QR, desktop integration), Account
@@ -85,28 +82,44 @@ fn page_key(page: SettingsPage) -> &'static str {
     }
 }
 
-/// The full-screen Settings page (category list or a subpage).
+/// Width needed for the category rail and a usable detail pane.
+pub(super) const SPLIT_WIDTH: f32 = 920.0;
+
+const NAV_WIDTH: f32 = 308.0;
+const WIDE_CONNECTION: f32 = 1280.0;
+
 pub fn view_settings(
     app: &ZaloApp,
     p: &M3Palette,
     window: &mut Window,
     cx: &mut Context<ZaloApp>,
 ) -> AnyElement {
-    let page = app.settings_page;
+    let split = app.window_width >= SPLIT_WIDTH;
+    let page = match app.settings_page {
+        SettingsPage::Top if split => SettingsPage::Appearance,
+        page => page,
+    };
     let motion = app.motion();
 
-    let back = if page == SettingsPage::Top {
+    let back = if split || page == SettingsPage::Top {
         Message::OpenSettings(false)
     } else {
         Message::SelectSettingsPage(SettingsPage::Top)
     };
-    let mut action_row = row()
-        .h(px(64.0))
-        .w_full()
-        .flex_none()
+    let mut title = row()
         .px(px(4.0))
         .child(icon_button("settings-back", ICON_BACK, p.on_surface, p, back, cx).motion(motion))
-        .child(spacer());
+        .child(ty::headline_small(if split { "Settings" } else { page_title(page) })
+            .text_color(p.on_surface));
+    let mut action_row = row().h(px(60.0)).w_full().flex_none();
+    if split {
+        title = title.w(px(NAV_WIDTH)).flex_none();
+        action_row = action_row.child(title)
+            .child(ty::headline_small(page_title(page)).pl(px(17.0)).text_color(p.on_surface));
+    } else {
+        action_row = action_row.child(title);
+    }
+    action_row = action_row.child(spacer());
     if p.ultra_expressive {
         action_row = action_row.child(div().px(px(12.0)).child(four_x_badge(42.0, true)));
     }
@@ -126,36 +139,25 @@ pub fn view_settings(
     // Shared axis X: subpages come in from the end edge, the category list from the start edge.
     let dx = if page == SettingsPage::Top { -40.0 } else { 40.0 };
     let key = page_key(page);
-    let page_content = col()
-        .w_full()
-        .child(
-            div()
-                .w_full()
-                .px(px(16.0))
-                .pb(px(12.0))
-                .child(ty::headline_medium(page_title(page)).text_color(p.on_surface)),
-        )
-        .child(div().w_full().px(px(16.0)).pt(px(8.0)).pb(px(32.0)).child(body));
+    let page_content = div().w_full().px(px(16.0)).pt(px(8.0)).pb(px(32.0)).child(body);
     let animated = motion::enter(page_content, format!("settings-page-{key}"), Enter::Slide(dx), motion);
 
     let scroll = scroll_area(format!("settings-scroll-{key}"))
         .flex_1()
         .min_h(px(0.0))
         .w_full()
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .justify_center()
-                .child(div().w_full().max_w(px(720.0)).child(animated)),
-        );
+        .child(animated);
 
-    col()
-        .size_full()
-        .bg(p.background)
-        .child(action_row)
-        .child(scroll)
+    let mut content = row().w_full().flex_1().min_h(px(0.0));
+    if split {
+        let nav = scroll_area("settings-categories").w(px(NAV_WIDTH)).h_full().flex_none()
+            .px(px(12.0)).py(px(8.0)).child(view_top_page(app, p, cx));
+        content = content.child(nav).child(div().w(px(1.0)).h_full().bg(p.outline_variant));
+    }
+    content = content.child(col().flex_1().min_w(px(0.0)).h_full().child(scroll));
+    row().size_full().bg(p.background).justify_center()
+        .child(col().size_full().max_w(px(if split { 1440.0 } else { 720.0 }))
+            .child(action_row).child(content))
         .into_any_element()
 }
 
@@ -215,19 +217,33 @@ fn group(items: Vec<Item>, app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloAp
                     .into_any_element()
             }
             Item::Nav { key, icon, title, sub, page } => {
-                group_row(format!("set-nav-{key}"), idx, count, p, Message::SelectSettingsPage(page), cx)
-                    .motion(motion)
-                    .child(svg_icon(icon, 24.0, p.on_surface_variant))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap(px(2.0))
-                            .child(ty::body_large(title).text_color(p.on_surface))
-                            .child(ty::body_medium(sub).text_color(p.on_surface_variant).truncate()),
-                    )
-                    .child(svg_icon(ICON_CHEVRON_RIGHT, 24.0, p.on_surface_variant))
-                    .into_any_element()
+                let selected = app.window_width >= SPLIT_WIDTH && (app.settings_page == page
+                    || (app.settings_page == SettingsPage::Top && page == SettingsPage::Appearance));
+                let mut nav = group_row(format!("set-nav-{key}"), idx, count, p, Message::SelectSettingsPage(page), cx);
+                if selected {
+                    nav = nav.surface(p.primary_container);
+                }
+                if app.window_width >= SPLIT_WIDTH {
+                    let fg = if selected { p.on_primary_container } else { p.on_surface };
+                    nav.motion(motion).min_h(px(48.0)).py(px(8.0))
+                        .child(svg_icon(icon, 22.0, fg))
+                        .child(ty::body_large(title).text_color(fg))
+                        .into_any_element()
+                } else {
+                    nav
+                        .motion(motion)
+                        .child(svg_icon(icon, 24.0, p.on_surface_variant))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(ty::body_large(title).text_color(p.on_surface))
+                                .child(ty::body_medium(sub).text_color(p.on_surface_variant).truncate()),
+                        )
+                        .child(svg_icon(ICON_CHEVRON_RIGHT, 24.0, p.on_surface_variant))
+                        .into_any_element()
+                }
             }
             Item::Body(el) => el,
         });
@@ -241,7 +257,7 @@ fn body(py: f32) -> Div {
 }
 
 fn header(title: &'static str, p: &M3Palette) -> AnyElement {
-    section_header(title, p).px(px(0.0)).into_any_element()
+    section_header(title, p).px(px(4.0)).pt(px(4.0)).pb(px(0.0)).into_any_element()
 }
 
 fn page_col(children: Vec<AnyElement>) -> AnyElement {
@@ -325,7 +341,7 @@ fn field(
     row()
         .min_h(px(40.0))
         .px(px(14.0))
-        .rounded(px(16.0))
+        .rounded(px(10.0))
         .bg(p.surface_container_highest)
         .child(bare_input(&input))
 }
@@ -347,7 +363,7 @@ fn view_top_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> Any
                 .w_full()
                 .p(px(16.0))
                 .gap(px(16.0))
-                .rounded(px(24.0))
+                .rounded(px(18.0))
                 .bg(p.surface_container_low)
                 .child(widgets::avatar(&name, image, &key, false, 64.0, app.settings.hide_avatars, p))
                 .child(
@@ -475,7 +491,7 @@ fn view_appearance_page(
         div()
             .w_full()
             .p(px(16.0))
-            .rounded(px(24.0))
+            .rounded(px(18.0))
             .border_1()
             .border_color(p.outline_variant)
             .flex()
@@ -1192,7 +1208,7 @@ fn view_connection_page(
     let mode = connected_button_group(
         "settings-core-mode",
         vec![
-            ("This PC (In-process core)".into(), srv.on_device, Message::SetServerOnDevice(true)),
+            ("This PC".into(), srv.on_device, Message::SetServerOnDevice(true)),
             ("Remote server".into(), !srv.on_device, Message::SetServerOnDevice(false)),
         ],
         p,
@@ -1206,7 +1222,7 @@ fn view_connection_page(
                 row()
                     .gap(px(8.0))
                     .child(svg_icon(if srv.on_device { ICON_COMPUTER } else { ICON_CLOUD }, 18.0, p.primary))
-                    .child(ty::body_large("Core mode").text_color(p.on_surface)),
+                    .child(ty::body_large("Connect through").text_color(p.on_surface)),
             )
             .child(mode)
             .into_any_element(),
@@ -1238,6 +1254,12 @@ fn view_connection_page(
         ));
     }
 
+    // Keep labels visible after the user fills the fields.
+    let labeled = |title: &'static str, input: Div| {
+        col().gap(px(5.0))
+            .child(ty::label_medium(title).text_color(p.on_surface_variant))
+            .child(input.w_full())
+    };
     // Android relay.
     let relay = app.relay_status.as_ref();
     let relay_enabled = relay.is_some_and(|r| r.enabled);
@@ -1245,29 +1267,25 @@ fn view_connection_page(
     let clients = relay.map(|r| r.connected_clients).unwrap_or(0);
 
     let host = field(
-        app, "settings-relay-host", &app.relay_host_input, "Bind host (0.0.0.0)", false,
+        app, "settings-relay-host", &app.relay_host_input, "0.0.0.0", false,
         Message::RelayHostChanged, None, p, window, cx,
-    )
-    .w(px(150.0))
-    .flex_none();
+    );
     let port = field(
-        app, "settings-relay-port", &app.relay_port_input, "Port (3000)", false,
+        app, "settings-relay-port", &app.relay_port_input, "3000", false,
         Message::RelayPortChanged, None, p, window, cx,
-    )
-    .w(px(96.0))
-    .flex_none();
+    );
     let custom = field(
-        app, "settings-relay-url", &app.relay_custom_url_input, "Custom public URL (optional)", false,
+        app, "settings-relay-url", &app.relay_custom_url_input, "https://example.com", false,
         Message::RelayCustomUrlChanged, None, p, window, cx,
-    )
-    .flex_1()
-    .min_w(px(160.0));
+    );
 
     let mut rb = body(14.0)
         .gap(px(12.0))
         .child(
             pressable("settings-relay-toggle", p.on_surface)
-                .radius(16.0)
+                .radius(10.0)
+                .py(px(6.0))
+                .px(px(6.0))
                 .motion(motion)
                 .w_full()
                 .flex()
@@ -1286,26 +1304,21 @@ fn view_connection_page(
                             ty::body_small(if relay_running {
                                 format!("Running · {clients} Android client(s) connected")
                             } else {
-                                "Share this PC's Zalỏ session with your Android app over LAN or Tailscale".to_string()
+                                "Share this session with your Android app over LAN or Tailscale".to_string()
                             })
                             .text_color(if relay_running { p.primary } else { p.on_surface_variant }),
                         ),
                 )
                 .child(m3_switch("settings-relay-sw", relay_enabled, p, motion, Message::Noop, cx)),
         )
-        .child(
-            row()
-                .w_full()
-                .flex_wrap()
-                .gap(px(6.0))
-                .child(host)
-                .child(port)
-                .child(custom)
-                .child(small_button(
-                    "settings-relay-apply", None, "Apply", ButtonKind::Tonal, p, app,
-                    Message::ApplyRelayConfig { regenerate_token: false }, cx,
-                )),
-        );
+        .child(row().w_full().gap(px(12.0))
+            .child(labeled("Bind address", host).flex_1().min_w(px(0.0)))
+            .child(labeled("Port", port).w(px(104.0)).flex_none()))
+        .child(labeled("Public URL (optional)", custom).w_full())
+        .child(row().w_full().justify_end().child(small_button(
+            "settings-relay-apply", None, "Apply changes", ButtonKind::Tonal, p, app,
+            Message::ApplyRelayConfig { regenerate_token: false }, cx,
+        )));
 
     if let Some(r) = relay {
         if let Some(err) = &r.error {
@@ -1378,8 +1391,8 @@ fn view_connection_page(
     let desktop = vec![
         toggle(
             "eco",
-            "Eco Tray Mode (Minimize to system tray)",
-            "Closing the window hides Zalỏ to the system tray instead of quitting",
+            "Keep running when closed",
+            "Hide Zalỏ in the system tray and keep receiving messages",
             app.settings.eco_tray_mode,
             Message::SetEcoTrayMode,
         ),
@@ -1393,7 +1406,7 @@ fn view_connection_page(
         toggle(
             "start-minimized",
             "Start minimized to tray",
-            "Boot directly into Eco Tray without opening a window",
+            "Start Zalỏ in the background without opening a window",
             app.settings.start_minimized,
             Message::SetStartMinimized,
         ),
@@ -1404,8 +1417,8 @@ fn view_connection_page(
                 .py(px(12.0))
                 .gap(px(12.0))
                 .child(label(
-                    "Zalo listener",
-                    if paused { "Paused — not receiving realtime events" } else { "Active — receiving messages and calls" },
+                    "Live updates",
+                    if paused { "Paused — messages and calls are on hold" } else { "Active — receiving messages and calls" },
                     p,
                 ))
                 .child(small_button(
@@ -1422,14 +1435,22 @@ fn view_connection_page(
         ),
     ];
 
-    page_col(vec![
-        header("Server Connection", p),
-        group(conn, app, p, cx),
-        header("Android Relay Server", p),
-        group(vec![Item::Body(rb.into_any_element())], app, p, cx),
-        header("Desktop Integration", p),
-        group(desktop, app, p, cx),
-    ])
+    let network = col().w_full().gap(px(8.0))
+        .child(header("Server", p))
+        .child(group(conn, app, p, cx))
+        .child(header("Android relay", p))
+        .child(group(vec![Item::Body(rb.into_any_element())], app, p, cx));
+    let desktop = col().w_full().gap(px(8.0))
+        .child(header("Desktop integration", p))
+        .child(group(desktop, app, p, cx));
+    if app.window_width >= WIDE_CONNECTION {
+        row().w_full().items_start().gap(px(20.0))
+            .child(network.flex_1().min_w(px(0.0)))
+            .child(desktop.flex_1().min_w(px(0.0)))
+            .into_any_element()
+    } else {
+        col().w_full().gap(px(12.0)).child(network).child(desktop).into_any_element()
+    }
 }
 
 // ============================================================================

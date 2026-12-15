@@ -90,6 +90,12 @@ pub fn populate(app: &mut ZaloApp, view: &str) {
         ThemeMode::Light
     };
 
+    if std::env::var_os("ZALO_DEMO_GOLD_BLACK").is_some() {
+        app.settings.appearance.theme_mode = ThemeMode::Dark;
+        app.settings.appearance.dynamic_color = false;
+        app.settings.appearance.accent = crate::models::ChatAccent::Gold;
+        app.settings.appearance.amoled_black = true;
+    }
     let linh = ThreadRef::new("user", "linh");
     let team = ThreadRef::new("group", "team");
     let mom = ThreadRef::new("user", "mom");

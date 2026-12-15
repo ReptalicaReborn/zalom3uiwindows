@@ -79,6 +79,12 @@ const ICON_ARROW_DOWN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBo
 /// Width of the chat info drawer (`chat_info.rs`).
 const INFO_DRAWER_WIDTH: f32 = 320.0;
 
+/// Reserve room for the composer and message column after both dividers.
+pub(super) fn can_dock_info(width: f32) -> bool {
+    width - list_pane_width(width) - INFO_DRAWER_WIDTH - 2.0 >= 440.0
+}
+
+
 /// A logical row in the chat timeline: either a single message or a multi-photo album grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MessageDisplayItem {
@@ -569,24 +575,33 @@ impl ChatEnv {
 }
 
 /// The empty center pane shown before any chat is picked (`NoChatSelected`).
-pub fn view_no_chat_selected(p: &M3Palette) -> AnyElement {
-    div()
+pub fn view_no_chat_selected(p: &M3Palette, cx: &Context<ZaloApp>) -> AnyElement {
+    use super::ContactsTab;
+    let action = |id: &'static str, icon, label: &'static str, tab, kind| {
+        super::widgets::button_with_icon(
+            id, Some(icon), label, kind, p, Message::OpenContacts(tab), cx,
+        ).w_full()
+    };
+    col()
         .size_full()
         .bg(p.chat.chat_bg)
-        .flex()
         .items_center()
         .justify_center()
-        .child(
-            div()
-                .px(px(14.0))
-                .py(px(6.0))
-                .rounded(px(16.0))
-                .bg(p.surface_container_high)
-                .child(
-                    ty::body_medium("Select a chat to start messaging")
-                        .text_color(p.on_surface_variant),
-                ),
-        )
+        .gap(px(12.0))
+        .child(div().size(px(64.0)).rounded(px(20.0))
+            .flex().items_center().justify_center()
+            .bg(p.primary_container)
+            .child(svg_icon(super::icons::ICON_CHAT, 32.0, p.on_primary_container)))
+        .child(ty::headline_small("Start a conversation").text_color(p.on_surface))
+        .child(ty::body_medium("Select a chat or press Ctrl+K to search.")
+            .text_color(p.on_surface_variant))
+        .child(col().w(px(240.0)).pt(px(10.0)).gap(px(8.0))
+            .child(action("welcome-new-chat", super::icons::ICON_EDIT, "New chat",
+                ContactsTab::Friends, ButtonKind::Filled))
+            .child(action("welcome-group", super::icons::ICON_PEOPLE, "Create group",
+                ContactsTab::NewGroup, ButtonKind::Tonal))
+            .child(action("welcome-invite", ICON_LINK, "Join group by link",
+                ContactsTab::JoinLink, ButtonKind::Tonal)))
         .into_any_element()
 }
 
@@ -612,7 +627,7 @@ pub fn view_chat_pane(
         app.window_width
             - list_pane_width(app.window_width)
             - 1.0
-            - if app.chat_info_open && app.window_width >= 1020.0 {
+            - if app.chat_info_open && can_dock_info(app.window_width) {
                 INFO_DRAWER_WIDTH + 1.0
             } else {
                 0.0
@@ -993,12 +1008,14 @@ fn chat_top_bar(
         .gap(px(4.0))
         .bg(p.chat.chat_bg)
         .border_b_1()
-        .border_color(p.outline_variant)
-        .child(
+        .border_color(p.outline_variant);
+    if app.window_width < 700.0 {
+        bar = bar.child(
             icon_button("chat-back", ICON_BACK, p.on_surface, p, Message::CloseActiveThread, cx)
                 .motion(motion),
-        )
-        .child(title_btn);
+        );
+    }
+    bar = bar.child(title_btn);
 
     if !is_group {
         bar = bar
@@ -1444,6 +1461,8 @@ fn apply_bubble_card(
 /// Renders message text with `StyledText` span highlights for in-chat search matches,
 /// `@mentions`, and inline `http(s)://` URLs, or plain `ty::body_large` with zero overhead.
 fn highlighted_body_text(
+    msg_id: &str,
+    cx: &Context<ZaloApp>,
     body: &str,
     base_color: Color,
     is_self: bool,
@@ -1459,12 +1478,9 @@ fn highlighted_body_text(
         .iter()
         .filter_map(|m| utf16_span_to_utf8_range(body, m.pos, m.len))
         .collect();
-    let url_ranges: Vec<(usize, usize)> = extract_http_urls(body)
-        .into_iter()
-        .map(|(s, e, _)| (s, e))
-        .collect();
+    let mut links = extract_http_urls(body);
 
-    if search_ranges.is_empty() && mention_ranges.is_empty() && url_ranges.is_empty() {
+    if search_ranges.is_empty() && mention_ranges.is_empty() && links.is_empty() {
         return ty::body_large(soft_wrap_long_tokens(body, 22))
             .w_full()
             .min_w(px(0.0))
@@ -1509,7 +1525,7 @@ fn highlighted_body_text(
     for (s, e) in mention_ranges {
         raw_spans.push((s, e, 1, mention_style));
     }
-    for (s, e) in url_ranges {
+    for &(s, e, _) in &links {
         raw_spans.push((s, e, 2, url_style));
     }
     // Keep highest-priority non-overlapping spans, then sort by byte offset.
@@ -1545,6 +1561,11 @@ fn highlighted_body_text(
             orig_pos += ch.len_utf8();
         }
         map[body.len()] = wrapped.len();
+        // Keep original targets, even when search highlights overlap a link.
+        for (start, end, _) in &mut links {
+            *start = map[*start];
+            *end = map[*end];
+        }
         accepted
             .into_iter()
             .filter_map(|(s, e, st)| {
@@ -1555,17 +1576,32 @@ fn highlighted_body_text(
             .collect()
     };
 
+    let styled = StyledText::new(wrapped)
+        .with_highlights(mapped.into_iter().map(|(s, e, st)| (s..e, st)));
+    let text = if links.is_empty() {
+        styled.into_any_element()
+    } else {
+        let ranges = links.iter().map(|(s, e, _)| *s..*e).collect();
+        let view = cx.weak_entity();
+        gpui_kit::InteractiveText::new(SharedString::from(format!("links-{msg_id}")), styled)
+            .on_click(ranges, move |index, _, cx| {
+                let _ = view.update(cx, |app, cx| {
+                    if !app.multi_select_mode {
+                        cx.stop_propagation();
+                        app.dispatch(Message::OpenExternalUrl(links[index].2.clone()), cx);
+                    }
+                });
+            })
+            .into_any_element()
+    };
     div()
         .w_full()
         .min_w(px(0.0))
         .font(ty::root_font())
-        .text_size(px(15.5))
-        .line_height(px(22.0))
+        .text_size(ty::text_px(15.5))
+        .line_height(ty::text_px(22.0))
         .text_color(base_color)
-        .child(
-            StyledText::new(wrapped)
-                .with_highlights(mapped.into_iter().map(|(s, e, st)| (s..e, st))),
-        )
+        .child(text)
         .into_any_element()
 }
 
@@ -1726,7 +1762,7 @@ fn view_message_item(
 
     div()
         .w_full()
-        .pt(px(if first_of_run { 8.0 } else { 2.0 }))
+        .pt(px(if first_of_run { 12.0 } else { 3.0 }))
         .child(framed)
         .into_any_element()
 }
@@ -1917,14 +1953,14 @@ fn view_album_item(
 
     div()
         .w_full()
-        .pt(px(if first_of_run { 8.0 } else { 2.0 }))
+        .pt(px(if first_of_run { 12.0 } else { 3.0 }))
         .child(line)
         .into_any_element()
 }
 
 /// Time (+ saved mark + delivery checks) shown at the end of every bubble.
 fn bubble_footer(app: &ZaloApp, msg: &ChatMessage, meta: Color, check_bg: Color) -> Div {
-    let mut r = row().gap(px(3.0)).flex_none();
+    let mut r = row().gap(px(4.0)).items_center().flex_none();
     if app.settings.saved_messages.iter().any(|s| s.id == msg.id) {
         r = r.child(svg_icon(ICON_BOOKMARK, 12.0, meta));
     }
@@ -2278,7 +2314,7 @@ fn bubble(
         if has_caption {
             c = c.child(
                 div().px(px(12.0)).py(px(8.0)).child(text_with_footer(
-                    highlighted_body_text(caption, content, is_self, &msg.mentions, match_state, p),
+                    highlighted_body_text(&msg.id, cx, caption, content, is_self, &msg.mentions, match_state, p),
                     caption.chars().count(),
                     caption.contains('\n'),
                     bubble_footer(app, msg, meta, container_bg),
@@ -2316,7 +2352,7 @@ fn bubble(
                         .child(ty::label_small("Recalled").italic().text_color(meta)),
                 )
                 .child(highlighted_body_text(
-                    orig,
+                    &msg.id, cx, orig,
                     with_alpha(content, 0.6),
                     is_self,
                     &msg.mentions,
@@ -2350,7 +2386,7 @@ fn bubble(
             inner = inner.child(div().w_full().flex().justify_end().child(footer));
         } else {
             inner = inner.child(text_with_footer(
-                highlighted_body_text(body_text, content, is_self, &msg.mentions, match_state, p),
+                highlighted_body_text(&msg.id, cx, body_text, content, is_self, &msg.mentions, match_state, p),
                 body_text.chars().count(),
                 body_text.contains('\n'),
                 footer,
@@ -2382,21 +2418,6 @@ fn bubble(
                     .flex_row()
                     .child(group_invite_chip(&msg.id, invite.clone(), p, motion, cx)),
             );
-        } else {
-            let att_href = msg.attachment.as_ref().and_then(|a| a.href.as_deref());
-            let urls: Vec<String> = extract_http_urls(body_text)
-                .into_iter()
-                .map(|(_, _, u)| u)
-                .filter(|u| att_href != Some(u.as_str()))
-                .take(2)
-                .collect();
-            if !urls.is_empty() {
-                let mut chips = row().flex_wrap().pt(px(8.0)).gap(px(6.0));
-                for (u_idx, url) in urls.into_iter().enumerate() {
-                    chips = chips.child(url_link_chip(&msg.id, u_idx, url, p, motion, cx));
-                }
-                inner = inner.child(chips);
-            }
         }
 
         if !is_self {
@@ -2496,47 +2517,6 @@ fn group_invite_chip(
             ty::label_large("Join group")
                 .text_color(p.on_secondary_container)
                 .whitespace_nowrap(),
-        ),
-    )
-}
-
-/// Compact clickable URL pill rendered inside bubbles containing plain-text `http(s)://` links.
-fn url_link_chip(
-    msg_id: &str,
-    idx: usize,
-    url: String,
-    p: &M3Palette,
-    motion: Motion,
-    cx: &Context<ZaloApp>,
-) -> Div {
-    let display = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(&url);
-    let label = truncate_chars(display, 34);
-    stop_bubble_click(
-        pressable(
-            SharedString::from(format!("url-{msg_id}-{idx}")),
-            p.on_secondary_container,
-        )
-        .surface(p.secondary_container)
-        .radius(16.0)
-        .pressed_radius(10.0)
-        .motion(motion)
-        .px(px(10.0))
-        .py(px(6.0))
-        .max_w_full()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .on_click_msg(Message::OpenExternalUrl(url), cx)
-        .child(svg_icon(ICON_LINK, 14.0, p.on_secondary_container))
-        .child(
-            ty::label_medium(label)
-                .text_color(p.on_secondary_container)
-                .min_w(px(0.0))
-                .truncate(),
         ),
     )
 }
@@ -3906,6 +3886,15 @@ mod tests {
                 MessageDisplayItem::Single(2),
             ]
         );
+    }
+
+    #[test]
+    fn drawer_reserves_space_for_chat() {
+        assert!(!can_dock_info(1020.0));
+        assert!(!can_dock_info(1080.0));
+        assert!(can_dock_info(1180.0));
+        assert!(can_dock_info(1200.0));
+        assert!(can_dock_info(1440.0));
     }
 
     #[test]

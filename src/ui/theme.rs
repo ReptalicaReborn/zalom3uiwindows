@@ -557,7 +557,7 @@ impl M3Palette {
                 background: hex(0x14120F),
                 surface: hex(0x14120F),
                 on_surface: hex(0xEAE1D9),
-                on_surface_variant: hex(0x8C8378),
+                on_surface_variant: hex(0xBEB3A5),
                 outline: hex(0x3D362E),
                 outline_variant: hex(0x2E2923),
                 surface_container_lowest: hex(0x0F0D0B),
@@ -605,7 +605,7 @@ impl M3Palette {
                 background: base_bg,
                 surface: base_bg,
                 on_surface: hex(0xE4E2E6),
-                on_surface_variant: hex(0xA9AAB4),
+                on_surface_variant: hex(0xBCBDC7),
                 outline: hex(0x90909A),
                 outline_variant: hex(0x45464F),
                 surface_container_lowest: hex(0x0D0D0F),
@@ -682,10 +682,10 @@ impl M3Palette {
             p.background = hex(0x000000);
             p.surface = hex(0x000000);
             p.surface_container_lowest = hex(0x000000);
-            p.surface_container_low = hex(0x0B0B0C);
-            p.surface_container = hex(0x121214);
-            p.surface_container_high = hex(0x1A1A1C);
-            p.surface_container_highest = hex(0x222225);
+            p.surface_container_low = hex(0x141416);
+            p.surface_container = hex(0x1A1A1D);
+            p.surface_container_high = hex(0x212124);
+            p.surface_container_highest = hex(0x2C2C30);
             p.chat.chat_bg = if appearance.tinted_background {
                 lerp_color(hex(0x000000), p.primary, 0.09)
             } else {
@@ -878,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn amoled_pure_black_surface_ladder_matches_android() {
+    fn amoled_keeps_black_canvas_with_distinct_surfaces() {
         let app = AppearanceSettings {
             theme_mode: ThemeMode::Dark,
             amoled_black: true,
@@ -888,10 +888,10 @@ mod tests {
         assert!(p.amoled);
         assert_eq!(p.background, hex(0x000000));
         assert_eq!(p.surface_container_lowest, hex(0x000000));
-        assert_eq!(p.surface_container_low, hex(0x0B0B0C));
-        assert_eq!(p.surface_container, hex(0x121214));
-        assert_eq!(p.surface_container_high, hex(0x1A1A1C));
-        assert_eq!(p.surface_container_highest, hex(0x222225));
+        assert_eq!(p.surface_container_low, hex(0x141416));
+        assert_eq!(p.surface_container, hex(0x1A1A1D));
+        assert_eq!(p.surface_container_high, hex(0x212124));
+        assert_eq!(p.surface_container_highest, hex(0x2C2C30));
         assert_eq!(p.chat.chat_bg, hex(0x000000));
     }
 
