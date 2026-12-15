@@ -71,7 +71,7 @@ enum SwitchKind {
 }
 
 /// One entry of the virtualized list. Thread / contact / hit entries hold indices into the app
-/// vectors (valid for the frame that built them).
+/// vectors (valid for the list revision that built them).
 #[derive(Clone)]
 enum Item {
     Banner(BannerKind),
@@ -119,13 +119,13 @@ struct Env {
     q_folded: Rc<String>,
 }
 
-fn is_request_thread(app: &ZaloApp, t: &ThreadSummary, friend_ids: &HashSet<&str>) -> bool {
+fn is_request_thread(app: &ZaloApp, t: &ThreadSummary, key: &str, friend_ids: &HashSet<&str>) -> bool {
     app.settings.message_requests_enabled
         && t.kind == "user"
         && !t.is_official_account
         && !friend_ids.is_empty()
         && !friend_ids.contains(t.id.as_str())
-        && !app.settings.moved_to_main.contains(&t.key())
+        && !app.settings.moved_to_main.contains(key)
 }
 
 fn build_chat_items(app: &ZaloApp) -> Vec<Item> {
@@ -140,7 +140,7 @@ fn build_chat_items(app: &ZaloApp) -> Vec<Item> {
     let active_label = app
         .active_label_id
         .and_then(|id| app.labels.iter().find(|l| l.id == id));
-    let matches_filters = |t: &ThreadSummary| -> bool {
+    let matches_filters = |t: &ThreadSummary, key: &String| -> bool {
         match app.filter {
             ThreadFilter::All => {}
             ThreadFilter::Unread => {
@@ -155,7 +155,7 @@ fn build_chat_items(app: &ZaloApp) -> Vec<Item> {
             }
         }
         if let Some(lbl) = active_label {
-            if !lbl.conversations.contains(&t.id) && !lbl.conversations.contains(&t.key()) {
+            if !lbl.conversations.contains(&t.id) && !lbl.conversations.contains(key) {
                 return false;
             }
         }
@@ -182,11 +182,11 @@ fn build_chat_items(app: &ZaloApp) -> Vec<Item> {
         conversations += 1;
         let is_hidden = app.settings.hidden_chats.contains(&key)
             || (app.settings.hide_official_accounts && t.is_official_account);
-        let is_request = !is_hidden && is_request_thread(app, t, &friend_ids);
+        let is_request = !is_hidden && is_request_thread(app, t, &key, &friend_ids);
         if !is_hidden && !is_request && t.unread > 0 {
             unread_chats += 1;
         }
-        if !matches_filters(t) {
+        if !matches_filters(t, &key) {
             continue;
         }
         if is_hidden {
@@ -343,6 +343,26 @@ fn build_search_items(app: &ZaloApp, q_folded: &str) -> Vec<Item> {
 // The pane
 // ============================================================================
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct ListKey {
+    revision: u64,
+    filter: ThreadFilter,
+    label: Option<i64>,
+    hidden: bool,
+    requests: bool,
+    search_open: bool,
+    disconnected: bool,
+    paused: bool,
+}
+
+pub(super) type ItemsCache = super::Memo<ListKey, ThreadListItems>;
+
+#[derive(Clone)]
+pub(super) struct ThreadListItems {
+    items: Rc<Vec<Item>>,
+    q_folded: Rc<String>,
+}
+
 /// The chat list pane. `narrow`: the list fills the window (single-pane layout).
 pub fn view_thread_list(
     app: &ZaloApp,
@@ -357,13 +377,29 @@ pub fn view_thread_list(
     let now = now_ms();
 
     // ---- body items -------------------------------------------------------------------------
-    let q_folded = fold_for_search(app.search_query.trim());
-    let searching = app.search_open && !q_folded.is_empty();
-    let items = Rc::new(if searching {
-        build_search_items(app, &q_folded)
-    } else {
-        build_chat_items(app)
+    let list_key = ListKey {
+        revision: app.thread_list_rev,
+        filter: app.filter,
+        label: app.active_label_id,
+        hidden: app.hidden_expanded,
+        requests: app.requests_expanded,
+        search_open: app.search_open,
+        disconnected: app.status.state == "disconnected",
+        paused: app.status.is_paused(),
+    };
+    let ThreadListItems { items, q_folded } = app.thread_items.get(list_key, || {
+        let q_folded = fold_for_search(app.search_query.trim());
+        let items = if app.search_open && !q_folded.is_empty() {
+            build_search_items(app, &q_folded)
+        } else {
+            build_chat_items(app)
+        };
+        ThreadListItems {
+            items: Rc::new(items),
+            q_folded: Rc::new(q_folded),
+        }
     });
+    let searching = app.search_open && !q_folded.is_empty();
 
     let seen_state: Entity<Seen> = window.use_keyed_state("thread-list-seen", cx, |_, _| Seen::default());
     let seen = seen_state.read(cx).clone();
@@ -398,8 +434,8 @@ pub fn view_thread_list(
         motion,
         now,
         seen,
-        items: items.clone(),
-        q_folded: Rc::new(q_folded),
+        items,
+        q_folded,
     });
     let render_item = cx.processor(move |app: &mut ZaloApp, ix: usize, window, cx| {
         render_item(app, &env, ix, window, cx)
@@ -898,7 +934,7 @@ fn thread_row(
     let p = &env.p;
     let now = env.now;
     let key = thread.key();
-    let selected = app.active_thread.as_ref().is_some_and(|a| a.key() == key);
+    let selected = app.active_thread.as_ref().is_some_and(|a| a.kind == thread.kind && a.id == thread.id);
     let is_group = thread.kind == "group";
     let unread = thread.unread > 0;
     let row_bg = if selected { p.secondary_container } else { p.background };
@@ -1195,7 +1231,7 @@ fn hit_row(
 ) -> AnyElement {
     let p = &env.p;
     let tref = crate::models::ThreadRef::new(hit.thread_kind.clone(), hit.thread_id.clone());
-    let thread = app.threads.iter().find(|t| t.key() == tref.key());
+    let thread = app.threads.iter().find(|t| t.kind == tref.kind && t.id == tref.id);
     let title = if !hit.thread_name.is_empty() {
         hit.thread_name.clone()
     } else if let Some(t) = thread {
@@ -1344,7 +1380,7 @@ fn thread_actions_sheet(
     let is_group = thread.kind == "group";
     let hidden = app.settings.hidden_chats.contains(&key);
     let friend_ids: HashSet<&str> = app.friends.iter().map(|f| f.id.as_str()).collect();
-    let is_request = is_request_thread(app, thread, &friend_ids);
+    let is_request = is_request_thread(app, thread, &key, &friend_ids);
     let vip = app.settings.vip_chats.contains(&key);
 
     let mut subtitle_parts = Vec::new();
@@ -1489,4 +1525,40 @@ fn thread_actions_sheet(
     ));
 
     bottom_sheet(c, p, progress, Message::ToggleThreadMenu(key), cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_cache_reuses_items_until_data_filter_or_search_changes() {
+        let cache = ItemsCache::default();
+        let key = ListKey {
+            revision: 1,
+            filter: ThreadFilter::All,
+            label: None,
+            hidden: false,
+            requests: false,
+            search_open: false,
+            disconnected: false,
+            paused: false,
+        };
+        let items = |key| cache.get(key, || ThreadListItems {
+            items: Rc::new(vec![Item::Footer]),
+            q_folded: Rc::default(),
+        }).items;
+        let mut previous = items(key);
+        for next in [
+            ListKey { revision: 2, ..key },
+            ListKey { revision: 2, filter: ThreadFilter::Unread, ..key },
+            ListKey { revision: 2, filter: ThreadFilter::Unread, search_open: true, ..key },
+            ListKey { revision: 3, filter: ThreadFilter::Unread, search_open: true, ..key },
+        ] {
+            let current = items(next);
+            assert!(!Rc::ptr_eq(&previous, &current));
+            assert!(Rc::ptr_eq(&current, &items(next)));
+            previous = current;
+        }
+    }
 }

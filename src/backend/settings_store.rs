@@ -8,10 +8,13 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Persisted configuration for the built-in Android Relay Server.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -141,27 +144,35 @@ fn fill_missing_defaults(target: &mut Value, defaults: &Value) {
     }
 }
 
-/// Atomically writes `bytes` to `path` via `<path>.tmp` + rename.
-pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// `<file>.tmp.<pid>.<seq>` beside `path`; `seq` is process-wide so concurrent writers to the
+/// same target (threads or tasks) never share a temp file.
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp.{}.{seq}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file"),
+        std::process::id(),
+    );
+    path.with_file_name(tmp_name)
+}
+
+fn atomic_write_bytes_inner(path: &Path, bytes: &[u8], sync: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
     }
-    let tmp_name = format!(
-        "{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
+    let tmp_path = unique_tmp_path(path);
 
     {
         let mut file = fs::File::create(&tmp_path)
             .map_err(|e| format!("Failed to create temp file {}: {e}", tmp_path.display()))?;
         file.write_all(bytes)
             .map_err(|e| format!("Failed to write temp file {}: {e}", tmp_path.display()))?;
-        let _ = file.sync_all();
+        if sync {
+            let _ = file.sync_all();
+        }
     }
 
     if let Err(e) = fs::rename(&tmp_path, path) {
@@ -183,10 +194,22 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Atomically writes `bytes` to `path` via `<path>.tmp.<pid>.<seq>` + `sync_all` + rename.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_bytes_inner(path, bytes, true)
+}
+
+/// Atomically writes rebuildable cache `bytes` to `path` without `fsync`.
+pub fn atomic_write_bytes_no_sync(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_bytes_inner(path, bytes, false)
+}
+
 /// Thread-safe, atomic JSON settings store backed by `<root_dir>/settings.json`.
 pub struct SettingsStore {
     path: PathBuf,
     state: RwLock<Value>,
+    desktop_cache: RwLock<Arc<crate::models::DesktopSettings>>,
+    rules_cache: RwLock<Arc<NotificationRules>>,
 }
 
 impl SettingsStore {
@@ -202,9 +225,13 @@ impl SettingsStore {
                 }
             }
         }
+        let desktop = Arc::new(extract_desktop_settings(&initial));
+        let rules = Arc::new(extract_notification_rules(&initial));
         Self {
             path,
             state: RwLock::new(initial),
+            desktop_cache: RwLock::new(desktop),
+            rules_cache: RwLock::new(rules),
         }
     }
 
@@ -226,8 +253,16 @@ impl SettingsStore {
                 loaded = parsed;
             }
         }
+        let next_desktop = Arc::new(extract_desktop_settings(&loaded));
+        let next_rules = Arc::new(extract_notification_rules(&loaded));
         let mut guard = self.state.write().map_err(|_| "Settings lock poisoned".to_string())?;
         *guard = loaded;
+        if let Ok(mut d) = self.desktop_cache.write() {
+            *d = next_desktop;
+        }
+        if let Ok(mut r) = self.rules_cache.write() {
+            *r = next_rules;
+        }
         Ok(())
     }
 
@@ -237,6 +272,31 @@ impl SettingsStore {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|_| default_settings())
+    }
+
+    /// Returns a cached `Arc<DesktopSettings>` snapshot without cloning or re-parsing JSON.
+    pub fn desktop_settings(&self) -> Arc<crate::models::DesktopSettings> {
+        self.desktop_cache
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(extract_desktop_settings(&self.load())))
+    }
+
+    /// Returns a cached `Arc<NotificationRules>` snapshot without cloning or re-parsing JSON.
+    pub fn notification_rules_cached(&self) -> Arc<NotificationRules> {
+        self.rules_cache
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(extract_notification_rules(&self.load())))
+    }
+
+    /// Returns `notificationSound` without cloning the underlying settings JSON tree.
+    pub fn notification_sound(&self) -> bool {
+        self.state
+            .read()
+            .ok()
+            .and_then(|v| v.get("notificationSound").and_then(Value::as_bool))
+            .unwrap_or(true)
     }
 
     /// Merges top-level keys from `incoming` into the settings object and persists atomically.
@@ -260,7 +320,16 @@ impl SettingsStore {
                 }
             }
             fill_missing_defaults(&mut guard, &default_settings());
-            guard.clone()
+            let snap = guard.clone();
+            let next_desktop = Arc::new(extract_desktop_settings(&snap));
+            let next_rules = Arc::new(extract_notification_rules(&snap));
+            if let Ok(mut d) = self.desktop_cache.write() {
+                *d = next_desktop;
+            }
+            if let Ok(mut r) = self.rules_cache.write() {
+                *r = next_rules;
+            }
+            snap
         };
 
         self.persist(&snapshot)
@@ -326,104 +395,111 @@ impl SettingsStore {
     /// Extracts notification gating rules from current settings (supporting both
     /// top-level `DesktopSettings` fields and legacy `extras.*` fields).
     pub fn notification_rules(&self) -> NotificationRules {
-        let v = self.load();
-        let extras = v.get("extras");
+        (*self.notification_rules_cached()).clone()
+    }
+}
 
-        let notify_on_messages = v
-            .get("notificationsEnabled")
-            .and_then(Value::as_bool)
-            .or_else(|| extras.and_then(|e| e.get("notifyOnMessages")).and_then(Value::as_bool))
-            .unwrap_or(true);
-        let notify_on_calls = extras
-            .and_then(|e| e.get("notifyOnCalls"))
-            .and_then(Value::as_bool)
-            .or_else(|| v.get("notificationsEnabled").and_then(Value::as_bool))
-            .unwrap_or(true);
-        let quiet_hours_enabled = v
-            .get("quietHoursEnabled")
-            .and_then(Value::as_bool)
-            .or_else(|| extras.and_then(|e| e.get("quietHoursEnabled")).and_then(Value::as_bool))
-            .unwrap_or(false);
+fn extract_desktop_settings(v: &Value) -> crate::models::DesktopSettings {
+    serde_json::from_value(v.clone()).unwrap_or_default()
+}
 
-        let mins_to_hhmm = |mins: u64| -> String {
-            let clamped = mins % 1440;
-            format!("{:02}:{:02}", clamped / 60, clamped % 60)
-        };
-        let quiet_start = v
-            .get("quietStartMin")
-            .and_then(Value::as_u64)
-            .map(mins_to_hhmm)
-            .or_else(|| {
-                extras
-                    .and_then(|e| e.get("quietStart"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| "22:00".to_string());
-        let quiet_end = v
-            .get("quietEndMin")
-            .and_then(Value::as_u64)
-            .map(mins_to_hhmm)
-            .or_else(|| {
-                extras
-                    .and_then(|e| e.get("quietEnd"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| "07:00".to_string());
+fn extract_notification_rules(v: &Value) -> NotificationRules {
+    let extras = v.get("extras");
 
-        let vip_thread_ids = v
-            .get("vipChats")
-            .and_then(Value::as_array)
-            .or_else(|| extras.and_then(|e| e.get("vipThreadIds")).and_then(Value::as_array))
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+    let notify_on_messages = v
+        .get("notificationsEnabled")
+        .and_then(Value::as_bool)
+        .or_else(|| extras.and_then(|e| e.get("notifyOnMessages")).and_then(Value::as_bool))
+        .unwrap_or(true);
+    let notify_on_calls = extras
+        .and_then(|e| e.get("notifyOnCalls"))
+        .and_then(Value::as_bool)
+        .or_else(|| v.get("notificationsEnabled").and_then(Value::as_bool))
+        .unwrap_or(true);
+    let quiet_hours_enabled = v
+        .get("quietHoursEnabled")
+        .and_then(Value::as_bool)
+        .or_else(|| extras.and_then(|e| e.get("quietHoursEnabled")).and_then(Value::as_bool))
+        .unwrap_or(false);
 
-        let keyword_alerts = v
-            .get("alertKeywords")
-            .and_then(Value::as_array)
-            .or_else(|| extras.and_then(|e| e.get("keywordAlerts")).and_then(Value::as_array))
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+    let mins_to_hhmm = |mins: u64| -> String {
+        let clamped = mins % 1440;
+        format!("{:02}:{:02}", clamped / 60, clamped % 60)
+    };
+    let quiet_start = v
+        .get("quietStartMin")
+        .and_then(Value::as_u64)
+        .map(mins_to_hhmm)
+        .or_else(|| {
+            extras
+                .and_then(|e| e.get("quietStart"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "22:00".to_string());
+    let quiet_end = v
+        .get("quietEndMin")
+        .and_then(Value::as_u64)
+        .map(mins_to_hhmm)
+        .or_else(|| {
+            extras
+                .and_then(|e| e.get("quietEnd"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "07:00".to_string());
 
-        let hidden_chats = v
-            .get("hiddenChats")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+    let vip_thread_ids = v
+        .get("vipChats")
+        .and_then(Value::as_array)
+        .or_else(|| extras.and_then(|e| e.get("vipThreadIds")).and_then(Value::as_array))
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
 
-        let hide_official_accounts = v
-            .get("hideOfficialAccounts")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    let keyword_alerts = v
+        .get("alertKeywords")
+        .and_then(Value::as_array)
+        .or_else(|| extras.and_then(|e| e.get("keywordAlerts")).and_then(Value::as_array))
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
 
-        NotificationRules {
-            notify_on_messages,
-            notify_on_calls,
-            quiet_hours_enabled,
-            quiet_start,
-            quiet_end,
-            vip_thread_ids,
-            keyword_alerts,
-            hidden_chats,
-            hide_official_accounts,
-        }
+    let hidden_chats = v
+        .get("hiddenChats")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let hide_official_accounts = v
+        .get("hideOfficialAccounts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    NotificationRules {
+        notify_on_messages,
+        notify_on_calls,
+        quiet_hours_enabled,
+        quiet_start,
+        quiet_end,
+        vip_thread_ids,
+        keyword_alerts,
+        hidden_chats,
+        hide_official_accounts,
     }
 }
 
@@ -507,6 +583,86 @@ mod tests {
         let reloaded = SettingsStore::open(&dir);
         assert_eq!(reloaded.relay_config(), cfg);
         assert_eq!(reloaded.load()["reducedMotion"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_snapshots_stay_in_sync_across_save_and_reload() {
+        let dir = temp_dir("zalo-settings-cache");
+        let store = SettingsStore::open(&dir);
+        assert!(store.desktop_settings().eco_tray_mode);
+        assert!(!store.notification_rules_cached().quiet_hours_enabled);
+        assert!(store.notification_sound());
+
+        store
+            .save(json!({
+                "ecoTrayMode": false,
+                "quietHoursEnabled": true,
+                "alertKeywords": ["urgent", "otp"],
+                "notificationSound": false
+            }))
+            .unwrap();
+        assert!(!store.desktop_settings().eco_tray_mode);
+        let rules = store.notification_rules_cached();
+        assert!(rules.quiet_hours_enabled);
+        assert_eq!(rules.keyword_alerts, vec!["urgent", "otp"]);
+        assert!(!store.notification_sound());
+
+        // Write updated file externally and verify reload_from_disk refreshes caches.
+        let mut disk_val = store.load();
+        disk_val["ecoTrayMode"] = json!(true);
+        disk_val["quietHoursEnabled"] = json!(false);
+        atomic_write_bytes(store.path(), &serde_json::to_vec_pretty(&disk_val).unwrap()).unwrap();
+        store.reload_from_disk().unwrap();
+        assert!(store.desktop_settings().eco_tray_mode);
+        assert!(!store.notification_rules_cached().quiet_hours_enabled);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_paths_are_unique_across_threads() {
+        let target = Path::new("/tmp/zalo-tmp-name/settings.json");
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    (0..250).map(|_| unique_tmp_path(target)).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        for h in handles {
+            for p in h.join().unwrap() {
+                assert_eq!(p.parent(), target.parent());
+                assert!(p.file_name().unwrap().to_str().unwrap().starts_with("settings.json.tmp."));
+                assert!(seen.insert(p), "duplicate temp path");
+            }
+        }
+        assert_eq!(seen.len(), 1000);
+    }
+
+    #[test]
+    fn concurrent_atomic_write_bytes_to_same_path_never_races() {
+        let dir = temp_dir("zalo-atomic-race");
+        let target = dir.join("concurrent.bin");
+        let handles: Vec<_> = (0..8)
+            .map(|idx| {
+                let p = target.clone();
+                std::thread::spawn(move || {
+                    for iter in 0..20 {
+                        let payload = vec![((idx * 20 + iter) % 251) as u8; 1024];
+                        atomic_write_bytes_no_sync(&p, &payload).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_bytes = fs::read(&target).unwrap();
+        assert_eq!(final_bytes.len(), 1024);
+        assert!(final_bytes.windows(2).all(|w| w[0] == w[1]));
 
         let _ = fs::remove_dir_all(&dir);
     }

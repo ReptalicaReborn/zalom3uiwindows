@@ -7,13 +7,15 @@
 //! and emits wake events on incoming calls.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
 use serde_json::Value;
-use tokio::sync::broadcast;
+use futures_util::FutureExt;
+use tokio::sync::{broadcast, Notify};
 use zalo_server::embedded::{Body, EventPoll};
 
 use crate::backend::core_manager::CoreManager;
@@ -32,6 +34,11 @@ pub fn extract_otp_code(text: &str) -> Option<String> {
 pub struct PresenceState {
     active: RwLock<Option<(String, String)>>,
     unread_count: AtomicUsize,
+    /// Per-thread unread counts keyed `"kind:id"`; `unread_count` is kept equal to their sum
+    /// (unless overridden by the legacy [`PresenceState::set_unread_count`]).
+    thread_unread: Mutex<HashMap<String, usize>>,
+    /// Bumped by every local read, so a full refresh that raced with one can be discarded.
+    read_epoch: AtomicU64,
     connection_state: RwLock<String>,
     window_focused: AtomicBool,
 }
@@ -47,6 +54,8 @@ impl PresenceState {
         Self {
             active: RwLock::new(None),
             unread_count: AtomicUsize::new(0),
+            thread_unread: Mutex::new(HashMap::new()),
+            read_epoch: AtomicU64::new(0),
             connection_state: RwLock::new("starting".to_string()),
             window_focused: AtomicBool::new(true),
         }
@@ -85,6 +94,53 @@ impl PresenceState {
         self.unread_count.load(Ordering::Relaxed)
     }
 
+    /// Replaces all per-thread unread counts (from a full `/api/threads` snapshot) and the total.
+    pub fn set_thread_unreads(&self, counts: impl IntoIterator<Item = (String, usize)>) -> usize {
+        let Ok(mut map) = self.thread_unread.lock() else {
+            return self.unread_count();
+        };
+        map.clear();
+        map.extend(counts.into_iter().filter(|(_, n)| *n > 0));
+        let total = map.values().sum();
+        self.unread_count.store(total, Ordering::Relaxed);
+        total
+    }
+
+    /// Counts one new unread message in `kind:id`; returns the new total.
+    pub fn increment_thread_unread(&self, kind: &str, id: &str) -> usize {
+        // The total is updated under the map lock so it can't interleave with a snapshot.
+        let Ok(mut map) = self.thread_unread.lock() else {
+            return self.increment_unread();
+        };
+        *map.entry(thread_key(kind, id)).or_insert(0) += 1;
+        self.increment_unread()
+    }
+
+    /// Clears `kind:id`'s unread count after a read; returns the new total. O(1), no core request.
+    pub fn mark_thread_read(&self, kind: &str, id: &str) -> usize {
+        self.read_epoch.fetch_add(1, Ordering::SeqCst);
+        let Ok(mut map) = self.thread_unread.lock() else {
+            return self.unread_count();
+        };
+        let removed = map.remove(&thread_key(kind, id)).unwrap_or(0);
+        let total = self.unread_count().saturating_sub(removed);
+        self.unread_count.store(total, Ordering::Relaxed);
+        total
+    }
+
+    /// Unread count for one thread as currently tracked.
+    pub fn thread_unread(&self, kind: &str, id: &str) -> usize {
+        self.thread_unread
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&thread_key(kind, id)).copied())
+            .unwrap_or(0)
+    }
+
+    fn read_epoch(&self) -> u64 {
+        self.read_epoch.load(Ordering::SeqCst)
+    }
+
     pub fn set_connection_state(&self, state: &str) {
         if let Ok(mut guard) = self.connection_state.write() {
             *guard = state.to_string();
@@ -97,6 +153,10 @@ impl PresenceState {
             .map(|g| g.clone())
             .unwrap_or_else(|_| "unknown".to_string())
     }
+}
+
+fn thread_key(kind: &str, id: &str) -> String {
+    format!("{kind}:{id}")
 }
 
 /// Parses an `"HH:MM"` string into minutes since midnight (`0..1440`).
@@ -126,13 +186,152 @@ pub fn is_within_quiet_hours(now_minutes: u16, start_hhmm: &str, end_hhmm: &str)
     }
 }
 
-/// Returns the current wall-clock minutes since midnight (`0..1440`).
+/// Source of "now" and of the local UTC offset. Injectable so quiet-hours logic can be tested
+/// for any timezone; production uses [`SystemLocalClock`].
+pub trait LocalClock: Send + Sync {
+    /// Current time as seconds since the Unix epoch (UTC).
+    fn now_unix_secs(&self) -> i64;
+    /// Local offset from UTC in seconds at `unix_secs`, east positive (UTC+7 → `25_200`).
+    fn utc_offset_secs(&self, unix_secs: i64) -> i32;
+}
+
+/// The OS clock and the OS's configured timezone (incl. DST).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemLocalClock;
+
+impl LocalClock for SystemLocalClock {
+    fn now_unix_secs(&self) -> i64 {
+        match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        }
+    }
+
+    fn utc_offset_secs(&self, unix_secs: i64) -> i32 {
+        os_utc_offset_secs(unix_secs)
+    }
+}
+
+/// A fixed instant and offset, for tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub struct FixedClock {
+    pub unix_secs: i64,
+    pub utc_offset_secs: i32,
+}
+
+#[cfg(test)]
+impl LocalClock for FixedClock {
+    fn now_unix_secs(&self) -> i64 {
+        self.unix_secs
+    }
+
+    fn utc_offset_secs(&self, _unix_secs: i64) -> i32 {
+        self.utc_offset_secs
+    }
+}
+
+/// Local wall-clock minutes since midnight (`0..1440`) for a UTC instant and a UTC offset.
+pub fn minutes_since_midnight(unix_secs: i64, utc_offset_secs: i32) -> u16 {
+    ((unix_secs + i64::from(utc_offset_secs)).rem_euclid(86_400) / 60) as u16
+}
+
+/// Local wall-clock minutes since midnight (`0..1440`) according to `clock`.
+pub fn local_minutes_since_midnight_with(clock: &dyn LocalClock) -> u16 {
+    let now = clock.now_unix_secs();
+    minutes_since_midnight(now, clock.utc_offset_secs(now))
+}
+
+/// Returns `true` if quiet hours are enabled in `rules` and the local time per `clock` is inside them.
+pub fn quiet_hours_active(rules: &NotificationRules, clock: &dyn LocalClock) -> bool {
+    rules.quiet_hours_enabled
+        && is_within_quiet_hours(
+            local_minutes_since_midnight_with(clock),
+            &rules.quiet_start,
+            &rules.quiet_end,
+        )
+}
+
+/// Returns the current OS local wall-clock minutes since midnight (`0..1440`).
 fn local_minutes_since_midnight() -> u16 {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    ((secs % 86_400) / 60) as u16
+    local_minutes_since_midnight_with(&SystemLocalClock)
+}
+
+/// The OS timezone's UTC offset at `unix_secs` (honours `TZ` and DST via `localtime_r`).
+#[cfg(target_os = "linux")]
+fn os_utc_offset_secs(unix_secs: i64) -> i32 {
+    let secs = unix_secs as libc::time_t;
+    // SAFETY: `tm` is a plain-old-data struct, valid when zero-initialised; `localtime_r` is the
+    // thread-safe variant and only writes into the buffer we pass it.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let res = unsafe { libc::localtime_r(&secs, &mut tm) };
+    if res.is_null() {
+        return 0;
+    }
+    // Real offsets are within ±18 h; anything else is garbage, fall back to UTC.
+    i32::try_from(tm.tm_gmtoff)
+        .ok()
+        .filter(|o| o.abs() <= 18 * 3600)
+        .unwrap_or(0)
+}
+
+/// The OS timezone's current UTC offset (incl. DST) via `GetTimeZoneInformation`.
+#[cfg(windows)]
+fn os_utc_offset_secs(_unix_secs: i64) -> i32 {
+    /// Win32 `SYSTEMTIME` (8 x WORD).
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct SystemTimeWin {
+        _fields: [u16; 8],
+    }
+
+    /// Win32 `TIME_ZONE_INFORMATION`.
+    #[repr(C)]
+    struct TimeZoneInformation {
+        bias: i32,
+        _standard_name: [u16; 32],
+        _standard_date: SystemTimeWin,
+        standard_bias: i32,
+        _daylight_name: [u16; 32],
+        _daylight_date: SystemTimeWin,
+        daylight_bias: i32,
+    }
+
+    const TIME_ZONE_ID_INVALID: u32 = 0xFFFF_FFFF;
+    const TIME_ZONE_ID_STANDARD: u32 = 1;
+    const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTimeZoneInformation(lp_time_zone_information: *mut TimeZoneInformation) -> u32;
+    }
+
+    let mut tzi = TimeZoneInformation {
+        bias: 0,
+        _standard_name: [0; 32],
+        _standard_date: SystemTimeWin::default(),
+        standard_bias: 0,
+        _daylight_name: [0; 32],
+        _daylight_date: SystemTimeWin::default(),
+        daylight_bias: 0,
+    };
+    // SAFETY: `GetTimeZoneInformation` only writes a TIME_ZONE_INFORMATION into the pointer we
+    // pass, which matches the `#[repr(C)]` layout above (172 bytes).
+    let id = unsafe { GetTimeZoneInformation(&mut tzi) };
+    // Win32 bias is "UTC = local + bias" in minutes, i.e. the negated offset.
+    let bias_min = match id {
+        TIME_ZONE_ID_INVALID => return 0,
+        TIME_ZONE_ID_DAYLIGHT => tzi.bias + tzi.daylight_bias,
+        TIME_ZONE_ID_STANDARD => tzi.bias + tzi.standard_bias,
+        _ => tzi.bias,
+    };
+    -bias_min.clamp(-18 * 60, 18 * 60) * 60
+}
+
+/// Fallback for platforms without a wired-up local-time API: UTC.
+#[cfg(not(any(target_os = "linux", windows)))]
+fn os_utc_offset_secs(_unix_secs: i64) -> i32 {
+    0
 }
 
 /// Pure notification decision input for unit-testable gating logic.
@@ -468,6 +667,18 @@ pub fn spawn_event_loop(
     event_tx: broadcast::Sender<BackendEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let unread_refresh = Arc::new(Notify::new());
+        let refresher = {
+            let core_mgr = Arc::clone(&core_mgr);
+            tokio::spawn(run_unread_refresher(
+                Arc::clone(&presence),
+                Arc::clone(&unread_refresh),
+                move || fetch_thread_unreads(Arc::clone(&core_mgr)),
+            ))
+        };
+        // Stops the refresher when this loop ends or its JoinHandle is aborted.
+        let _refresher_guard = AbortOnDrop(refresher.abort_handle());
+
         let mut gen_rx = core_mgr.subscribe_generation();
         loop {
             let Some(core) = core_mgr.current() else {
@@ -483,7 +694,7 @@ pub fn spawn_event_loop(
                     poll = events.next(Duration::from_secs(30)) => {
                         match poll {
                             EventPoll::Event(raw) => {
-                                handle_event_json(&core_mgr, &presence, &event_tx, &raw).await;
+                                handle_event_json(&core_mgr, &presence, &event_tx, &unread_refresh, &raw);
                             }
                             EventPoll::Timeout => continue,
                             EventPoll::Closed => break,
@@ -502,10 +713,11 @@ pub fn spawn_event_loop(
     })
 }
 
-async fn handle_event_json(
+fn handle_event_json(
     core_mgr: &Arc<CoreManager>,
     presence: &Arc<PresenceState>,
     event_tx: &broadcast::Sender<BackendEvent>,
+    unread_refresh: &Notify,
     raw: &str,
 ) {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
@@ -515,14 +727,19 @@ async fn handle_event_json(
     // Broadcast raw JSON frame to native Iced UI subscribers.
     let _ = event_tx.send(BackendEvent::ZaloRaw(raw.to_string()));
 
+    match unread_update_for(&val) {
+        UnreadUpdate::None => {}
+        UnreadUpdate::ThreadRead { kind, id } => {
+            presence.mark_thread_read(kind, id);
+        }
+        UnreadUpdate::Refresh => unread_refresh.notify_one(),
+    }
+
     let event_type = val.get("type").and_then(Value::as_str).unwrap_or("");
     match event_type {
         "status" => {
             if let Some(state) = val.pointer("/status/state").and_then(Value::as_str) {
                 presence.set_connection_state(state);
-                if state == "ready" {
-                    refresh_unread_count(core_mgr, presence).await;
-                }
             }
         }
         "message" => {
@@ -539,14 +756,41 @@ async fn handle_event_json(
                 }
             }
         }
-        // A read changes the counts too, and the core sends only `read` for it, not `threads`.
-        "threads" | "read" => {
-            refresh_unread_count(core_mgr, presence).await;
-        }
         "call" => {
             handle_call_event(core_mgr, event_tx, &val);
         }
         _ => {}
+    }
+}
+
+/// How an incoming core event affects the unread counters.
+#[derive(Debug, PartialEq, Eq)]
+enum UnreadUpdate<'a> {
+    None,
+    /// A thread was read: zero it locally, no core round trip.
+    ThreadRead { kind: &'a str, id: &'a str },
+    /// Counts may have changed arbitrarily (mark-unread, delete, history sync, reconnect):
+    /// schedule a coalesced full refresh.
+    Refresh,
+}
+
+fn unread_update_for(val: &Value) -> UnreadUpdate<'_> {
+    match val.get("type").and_then(Value::as_str).unwrap_or("") {
+        "status" if val.pointer("/status/state").and_then(Value::as_str) == Some("ready") => {
+            UnreadUpdate::Refresh
+        }
+        // The core sends only `read` (not `threads`) for a read made through the API.
+        "read" => {
+            let kind = val.get("threadKind").and_then(Value::as_str).unwrap_or("");
+            let id = val.get("threadId").and_then(Value::as_str).unwrap_or("");
+            if kind.is_empty() || id.is_empty() {
+                UnreadUpdate::Refresh
+            } else {
+                UnreadUpdate::ThreadRead { kind, id }
+            }
+        }
+        "threads" => UnreadUpdate::Refresh,
+        _ => UnreadUpdate::None,
     }
 }
 
@@ -592,11 +836,11 @@ fn handle_message_event(
                 .as_ref()
                 .is_some_and(|(k, id)| k == thread_kind && id == thread_id);
         if !viewing_this {
-            presence.increment_unread();
+            presence.increment_thread_unread(thread_kind, thread_id);
         }
     }
 
-    let rules = core_mgr.settings().notification_rules();
+    let rules = core_mgr.settings().notification_rules_cached();
     let decision = should_notify_message(
         &MessageNotifyInput {
             thread_kind,
@@ -645,13 +889,7 @@ fn handle_message_event(
 
     show_desktop_notification(thread_name, &body);
 
-    let notification_sound = core_mgr
-        .settings()
-        .load()
-        .get("notificationSound")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    if notification_sound {
+    if core_mgr.settings().notification_sound() {
         play_notification_chime();
     }
 }
@@ -691,7 +929,7 @@ fn handle_call_event(
             video: is_video,
         });
 
-        let rules = core_mgr.settings().notification_rules();
+        let rules = core_mgr.settings().notification_rules_cached();
         if rules.notify_on_calls {
             let kind_label = if is_video {
                 "Incoming video call"
@@ -703,19 +941,76 @@ fn handle_call_event(
     }
 }
 
-async fn refresh_unread_count(core_mgr: &Arc<CoreManager>, presence: &Arc<PresenceState>) {
-    if let Ok(res) = core_mgr.request("GET", "/api/threads", None, Body::new()).await {
-        if res.status == 200 {
-            if let Ok(Value::Array(threads)) = serde_json::from_slice::<Value>(&res.body) {
-                let total: usize = threads
-                    .iter()
-                    .filter_map(|t| t.get("unread").and_then(Value::as_u64))
-                    .map(|n| n as usize)
-                    .sum();
-                presence.set_unread_count(total);
-            }
-        }
+/// Quiet period that lets a burst of `threads` events collapse into one refresh.
+const UNREAD_REFRESH_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Aborts a spawned task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
+}
+
+/// Recomputes unread counts from a full thread snapshot whenever `notify` fires, coalescing
+/// bursts: notifications during the debounce are absorbed, ones during the fetch trigger exactly
+/// one more pass (`Notify` keeps a permit, so none is lost). A snapshot that raced with a local
+/// read is discarded and refetched, so it can never resurrect a cleared thread.
+async fn run_unread_refresher<F, Fut>(presence: Arc<PresenceState>, notify: Arc<Notify>, mut fetch: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<(String, usize)>>>,
+{
+    loop {
+        notify.notified().await;
+        tokio::time::sleep(UNREAD_REFRESH_DEBOUNCE).await;
+        let _ = notify.notified().now_or_never();
+
+        let epoch = presence.read_epoch();
+        let Some(counts) = fetch().await else {
+            continue;
+        };
+        if presence.read_epoch() != epoch {
+            notify.notify_one();
+            continue;
+        }
+        presence.set_thread_unreads(counts);
+    }
+}
+
+/// Fetches `/api/threads` and extracts per-thread unread counts.
+async fn fetch_thread_unreads(core_mgr: Arc<CoreManager>) -> Option<Vec<(String, usize)>> {
+    let res = core_mgr
+        .request("GET", "/api/threads", None, Body::new())
+        .await
+        .ok()?;
+    if res.status != 200 {
+        return None;
+    }
+    parse_thread_unreads(&res.body)
+}
+
+/// Parses a `/api/threads` body into `("kind:id", unread)` pairs, deserializing only those three
+/// fields (no intermediate `Value` tree; names, avatars and last messages are skipped).
+fn parse_thread_unreads(body: &[u8]) -> Option<Vec<(String, usize)>> {
+    #[derive(serde::Deserialize)]
+    struct ThreadUnreadOnly {
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        unread: Option<u64>,
+    }
+
+    let threads = serde_json::from_slice::<Vec<ThreadUnreadOnly>>(body).ok()?;
+    Some(
+        threads
+            .into_iter()
+            .map(|t| (thread_key(&t.kind, &t.id), t.unread.unwrap_or(0) as usize))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -901,5 +1196,243 @@ mod tests {
         assert!(!should_play_chime_at(11_199, &last));
         assert!(should_play_chime_at(11_200, &last));
         assert!(!should_play_chime_at(12_000, &last));
+    }
+
+    #[test]
+    fn local_minutes_since_midnight_is_within_a_day() {
+        assert!(local_minutes_since_midnight() < 1440);
+        let off = SystemLocalClock.utc_offset_secs(SystemLocalClock.now_unix_secs());
+        assert!(off.abs() <= 18 * 3600, "implausible OS UTC offset {off}");
+    }
+
+    /// 2026-12-15 00:00:00 UTC.
+    const DAY: i64 = 1_797_292_800;
+    const UTC7: i32 = 7 * 3600;
+
+    fn at(utc_h: i64, utc_m: i64, offset: i32) -> FixedClock {
+        FixedClock {
+            unix_secs: DAY + utc_h * 3600 + utc_m * 60,
+            utc_offset_secs: offset,
+        }
+    }
+
+    #[test]
+    fn minutes_since_midnight_applies_offset_and_wraps_days() {
+        assert_eq!(minutes_since_midnight(DAY, 0), 0);
+        assert_eq!(minutes_since_midnight(DAY + 15 * 3600 + 30 * 60, UTC7), 22 * 60 + 30);
+        // UTC 20:00 + 7h = 03:00 the next local day.
+        assert_eq!(minutes_since_midnight(DAY + 20 * 3600, UTC7), 3 * 60);
+        // UTC 02:00 - 5h = 21:00 the previous local day.
+        assert_eq!(minutes_since_midnight(DAY + 2 * 3600, -5 * 3600), 21 * 60);
+        // Half-hour zone (UTC+5:30) and pre-epoch instants.
+        assert_eq!(minutes_since_midnight(DAY, 5 * 3600 + 1800), 5 * 60 + 30);
+        assert_eq!(minutes_since_midnight(-60, 0), 1439);
+    }
+
+    #[test]
+    fn quiet_hours_use_local_time_with_midnight_wrap_in_utc_plus_7() {
+        let mut rules = default_rules(); // 22:00 - 07:00
+        rules.quiet_hours_enabled = true;
+        let quiet = |utc_h, utc_m, off| quiet_hours_active(&rules, &at(utc_h, utc_m, off));
+
+        // UTC+7 (Vietnam): local 21:59 loud, 22:00 quiet, 23:59/00:00 (wrap) quiet,
+        // 06:59 quiet, 07:00 loud.
+        assert!(!quiet(14, 59, UTC7));
+        assert!(quiet(15, 0, UTC7));
+        assert!(quiet(16, 59, UTC7));
+        assert!(quiet(17, 0, UTC7));
+        assert!(quiet(23, 59, UTC7));
+        assert!(!quiet(0, 0, UTC7));
+        assert!(!quiet(5, 0, UTC7));
+
+        // Regression: these instants are judged by local, not UTC, time. UTC 15:30 is outside
+        // 22-07 in UTC but 22:30 in Hanoi; UTC 02:00 is inside in UTC but 09:00 in Hanoi.
+        assert!(quiet(15, 30, UTC7) && !quiet(15, 30, 0));
+        assert!(!quiet(2, 0, UTC7) && quiet(2, 0, 0));
+
+        // Negative offset (UTC-5): local 21:00 loud, 22:00 quiet, 06:59 quiet.
+        assert!(!quiet(2, 0, -5 * 3600));
+        assert!(quiet(3, 0, -5 * 3600));
+        assert!(quiet(11, 59, -5 * 3600));
+        assert!(!quiet(12, 0, -5 * 3600));
+
+        rules.quiet_hours_enabled = false;
+        assert!(!quiet_hours_active(&rules, &at(16, 0, UTC7)));
+    }
+
+    #[test]
+    fn notification_gating_with_injected_clock_suppresses_local_night() {
+        let mut rules = default_rules();
+        rules.quiet_hours_enabled = true;
+        let input = |now_minutes| MessageNotifyInput {
+            thread_kind: "user",
+            thread_id: "1",
+            text: "hi",
+            is_self: false,
+            recalled: false,
+            server_notify: true,
+            muted_only: false,
+            is_official_account: false,
+            window_focused: false,
+            active_thread: None,
+            now_minutes,
+        };
+        let night = local_minutes_since_midnight_with(&at(16, 0, UTC7)); // 23:00 local
+        let noon = local_minutes_since_midnight_with(&at(5, 0, UTC7)); // 12:00 local
+        assert!(!should_notify_message(&input(night), &rules));
+        assert!(should_notify_message(&input(noon), &rules));
+    }
+
+    #[test]
+    fn presence_tracks_unread_per_thread_and_clears_on_read() {
+        let p = PresenceState::new();
+        assert_eq!(p.increment_thread_unread("user", "1"), 1);
+        assert_eq!(p.increment_thread_unread("user", "1"), 2);
+        assert_eq!(p.increment_thread_unread("group", "1"), 3);
+        assert_eq!(p.thread_unread("user", "1"), 2);
+
+        let epoch = p.read_epoch();
+        assert_eq!(p.mark_thread_read("user", "1"), 1);
+        assert_eq!(p.read_epoch(), epoch + 1);
+        assert_eq!(p.thread_unread("user", "1"), 0);
+        assert_eq!(p.unread_count(), 1);
+        // Reading an already-read / unknown thread is a no-op on the counts.
+        assert_eq!(p.mark_thread_read("user", "1"), 1);
+        assert_eq!(p.mark_thread_read("user", "nope"), 1);
+
+        // A snapshot replaces everything; zero entries are not stored.
+        let total = p.set_thread_unreads([
+            ("user:7".to_string(), 4),
+            ("group:8".to_string(), 0),
+            ("group:9".to_string(), 3),
+        ]);
+        assert_eq!(total, 7);
+        assert_eq!(p.unread_count(), 7);
+        assert_eq!(p.thread_unread("group", "1"), 0);
+        assert_eq!(p.mark_thread_read("group", "9"), 4);
+
+        // The legacy total override never underflows a later read.
+        p.set_unread_count(1);
+        assert_eq!(p.mark_thread_read("user", "7"), 0);
+    }
+
+    #[test]
+    fn unread_update_classifies_core_events() {
+        let read = serde_json::json!({"type": "read", "threadKind": "group", "threadId": "42"});
+        assert_eq!(
+            unread_update_for(&read),
+            UnreadUpdate::ThreadRead { kind: "group", id: "42" }
+        );
+        let bare_read = serde_json::json!({"type": "read"});
+        assert_eq!(unread_update_for(&bare_read), UnreadUpdate::Refresh);
+        let threads = serde_json::json!({"type": "threads"});
+        assert_eq!(unread_update_for(&threads), UnreadUpdate::Refresh);
+        let ready = serde_json::json!({"type": "status", "status": {"state": "ready"}});
+        assert_eq!(unread_update_for(&ready), UnreadUpdate::Refresh);
+        let connecting = serde_json::json!({"type": "status", "status": {"state": "connecting"}});
+        assert_eq!(unread_update_for(&connecting), UnreadUpdate::None);
+        let msg = serde_json::json!({"type": "message"});
+        assert_eq!(unread_update_for(&msg), UnreadUpdate::None);
+    }
+
+    #[test]
+    fn parse_thread_unreads_reads_only_kind_id_unread() {
+        let body = br#"[
+            {"id":"1","kind":"user","name":"A","avatar":"","lastMessage":{"text":"x"},"unread":2,"pinned":false},
+            {"id":"9","kind":"group","name":"G","avatar":"","unread":0,"pinned":true,"mutedUntil":-1}
+        ]"#;
+        assert_eq!(
+            parse_thread_unreads(body).unwrap(),
+            vec![("user:1".to_string(), 2), ("group:9".to_string(), 0)]
+        );
+        assert!(parse_thread_unreads(b"{\"error\":1}").is_none());
+    }
+
+    /// Spawns the refresher with a fake fetch that counts calls and runs `during` mid-fetch.
+    fn spawn_refresher(
+        presence: &Arc<PresenceState>,
+        notify: &Arc<Notify>,
+        snapshot: Vec<(String, usize)>,
+        during: impl Fn(usize) + Send + Sync + 'static,
+    ) -> (tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = Arc::clone(&calls);
+        let during = Arc::new(during);
+        let handle = tokio::spawn(run_unread_refresher(
+            Arc::clone(presence),
+            Arc::clone(notify),
+            move || {
+                let n = calls2.fetch_add(1, Ordering::SeqCst) + 1;
+                let snapshot = snapshot.clone();
+                let during = Arc::clone(&during);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    during(n);
+                    Some(snapshot)
+                }
+            },
+        ));
+        (handle, calls)
+    }
+
+    #[tokio::test]
+    async fn unread_refresher_coalesces_bursts_and_keeps_late_notifications() {
+        let presence = Arc::new(PresenceState::new());
+        let notify = Arc::new(Notify::new());
+        let n2 = Arc::clone(&notify);
+        // A notification arriving mid-fetch (only on the first fetch) must cause one more pass.
+        let (handle, calls) = spawn_refresher(
+            &presence,
+            &notify,
+            vec![("user:1".to_string(), 5)],
+            move |n| {
+                if n == 1 {
+                    n2.notify_one();
+                }
+            },
+        );
+
+        for _ in 0..20 {
+            notify.notify_one();
+        }
+        tokio::time::sleep(UNREAD_REFRESH_DEBOUNCE * 4).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "burst -> 1 fetch, mid-fetch notify -> 1 more");
+        assert_eq!(presence.unread_count(), 5);
+
+        // Idle: no further fetches.
+        tokio::time::sleep(UNREAD_REFRESH_DEBOUNCE * 2).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn unread_refresher_discards_snapshot_that_raced_a_local_read() {
+        let presence = Arc::new(PresenceState::new());
+        presence.set_thread_unreads([("user:1".to_string(), 3)]);
+        let notify = Arc::new(Notify::new());
+        let p2 = Arc::clone(&presence);
+        // First fetch races with a read of user:1 and returns its stale pre-read snapshot.
+        let (handle, calls) = spawn_refresher(
+            &presence,
+            &notify,
+            vec![("user:1".to_string(), 3), ("user:2".to_string(), 1)],
+            move |n| {
+                if n == 1 {
+                    p2.mark_thread_read("user", "1");
+                }
+            },
+        );
+
+        notify.notify_one();
+        tokio::time::sleep(UNREAD_REFRESH_DEBOUNCE + Duration::from_millis(100)).await;
+        // Stale snapshot was not applied: the read stays cleared.
+        assert_eq!(presence.thread_unread("user", "1"), 0);
+        assert_eq!(presence.unread_count(), 0);
+
+        // ...and a refetch was scheduled and applied (fake core returns the same data).
+        tokio::time::sleep(UNREAD_REFRESH_DEBOUNCE * 2).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(presence.unread_count(), 4);
+        handle.abort();
     }
 }

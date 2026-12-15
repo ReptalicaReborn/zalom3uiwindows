@@ -536,6 +536,57 @@ fn stop_bubble_click(el: impl IntoElement) -> Div {
         .child(el)
 }
 
+#[derive(Clone)]
+pub(super) struct ChatLayout {
+    flags: Rc<Vec<BubbleGroupFlags>>,
+    pub(super) display_items: Rc<Vec<MessageDisplayItem>>,
+}
+
+pub(super) type LayoutCache = super::Memo<(u64, u64, bool), ChatLayout>;
+
+impl LayoutCache {
+    pub(super) fn layout(
+        &self,
+        revision: u64,
+        thread: u64,
+        messages: &[ChatMessage],
+        allow_albums: bool,
+    ) -> ChatLayout {
+        self.get((revision, thread, allow_albums), || {
+            let flags = compute_bubble_grouping(messages);
+            let display_items = group_messages_for_display(messages, &flags, allow_albums);
+            ChatLayout {
+                flags: Rc::new(flags),
+                display_items: Rc::new(display_items),
+            }
+        })
+    }
+}
+
+pub(super) fn thread_hash(key: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}
+
+/// Search navigation and rendering share matches independently of album grouping.
+pub(super) type SearchCache = super::Memo<(u64, u64, String), Rc<Vec<usize>>>;
+
+impl SearchCache {
+    pub(super) fn matches(
+        &self,
+        revision: u64,
+        thread: u64,
+        messages: &[ChatMessage],
+        query: &str,
+    ) -> Rc<Vec<usize>> {
+        let query = query.trim();
+        self.get((revision, thread, query.to_owned()), || {
+            Rc::new(compute_in_chat_search_matches(messages, query))
+        })
+    }
+}
+
 /// Per-frame render environment shared with the virtualized timeline `list` closure.
 struct ChatEnv {
     thread: ThreadSummary,
@@ -544,10 +595,10 @@ struct ChatEnv {
     motion: Motion,
     now: i64,
     max_bubble: f32,
-    display_items: Vec<MessageDisplayItem>,
-    flags: Vec<BubbleGroupFlags>,
+    display_items: Rc<Vec<MessageDisplayItem>>,
+    flags: Rc<Vec<BubbleGroupFlags>>,
     search_query: String,
-    search_matches: Vec<usize>,
+    search_matches: Rc<Vec<usize>>,
     active_cursor: usize,
     active_match_idx: Option<usize>,
     typing: Option<String>,
@@ -651,13 +702,16 @@ pub fn view_chat_pane(
         .get(&key)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let flags = compute_bubble_grouping(messages);
-    let search_query_trimmed = app.in_chat_search_query.trim().to_string();
-    let search_matches = if app.in_chat_search_open && !search_query_trimmed.is_empty() {
-        compute_in_chat_search_matches(messages, &search_query_trimmed)
+    let key_hash = thread_hash(&key);
+    let allow_albums = !app.multi_select_mode && !app.settings.hide_messages;
+    let ChatLayout { flags, display_items } =
+        app.chat_layout.layout(app.chat_layout_rev, key_hash, messages, allow_albums);
+    let query = if app.in_chat_search_open {
+        app.in_chat_search_query.trim()
     } else {
-        Vec::new()
+        ""
     };
+    let search_matches = app.chat_search.matches(app.chat_layout_rev, key_hash, messages, query);
     let active_cursor = if search_matches.is_empty() {
         0
     } else {
@@ -665,17 +719,10 @@ pub fn view_chat_pane(
     };
     let active_match_idx = search_matches.get(active_cursor).copied();
 
-    let allow_albums = !app.multi_select_mode && !app.settings.hide_messages;
-    let display_items = group_messages_for_display(messages, &flags, allow_albums);
     let total_rows = display_items.len() + usize::from(typing.is_some());
 
     // ---- Sync virtualized `app.chat_list` with exact display row count
     // Item index `ix` == display row index from `group_messages_for_display`, plus optional typing row.
-    let key_hash = {
-        let mut h = DefaultHasher::new();
-        key.hash(&mut h);
-        h.finish()
-    };
     let (old_count, old_key, old_media_gen) = app.chat_list_rows.get();
     let prepended = app.chat_list_prepended.replace(false);
     if key_hash != old_key || old_count == usize::MAX {
@@ -788,7 +835,7 @@ pub fn view_chat_pane(
             max_bubble,
             display_items,
             flags,
-            search_query: search_query_trimmed,
+            search_query: query.to_owned(),
             search_matches,
             active_cursor,
             active_match_idx,
@@ -3720,6 +3767,23 @@ mod tests {
     }
 
     #[test]
+    fn layout_reuses_rows_until_message_edit_thread_switch_or_album_mode_change() {
+        let cache = LayoutCache::default();
+        let mut msgs = [photo_msg("a", "u1", false, 10), photo_msg("b", "u1", false, 11)];
+        let first = cache.layout(1, 42, &msgs, true);
+        assert_eq!(first.display_items.len(), 1);
+        let next = cache.layout(1, 42, &msgs, true);
+        assert!(Rc::ptr_eq(&first.flags, &next.flags));
+        assert!(Rc::ptr_eq(&first.display_items, &next.display_items));
+        assert_eq!(cache.layout(1, 42, &msgs, false).display_items.len(), 2);
+        assert_eq!(cache.layout(1, 43, &msgs, true).display_items.len(), 1);
+        msgs[1] = text_msg("b", "edited", 11);
+        assert_eq!(cache.layout(2, 43, &msgs, true).display_items.len(), 2);
+        msgs[1] = photo_msg("c", "u1", false, 11);
+        assert_eq!(cache.layout(2, 44, &msgs, true).display_items.len(), 1);
+    }
+
+    #[test]
     fn album_grouping_merges_consecutive_photos_and_splits_at_9() {
         let base = 1_700_000_000_000i64;
         // 11 consecutive photo-only messages within 1s each -> Album(0..9) + Album(9..11)
@@ -3797,6 +3861,18 @@ mod tests {
             assert_eq!(total_tiles, count);
             assert!(grid_w > 200.0 && grid_w <= 290.0);
         }
+    }
+
+    #[test]
+    fn search_cache_tracks_query_and_same_length_edits() {
+        let cache = SearchCache::default();
+        let mut msgs = [text_msg("1", "green", 0), text_msg("2", "red", 1)];
+        let first = cache.matches(1, 42, &msgs, "red");
+        assert_eq!(*first, [1]);
+        assert!(Rc::ptr_eq(&first, &cache.matches(1, 42, &msgs, " red ")));
+        assert_eq!(*cache.matches(1, 42, &msgs, "green"), [0]);
+        msgs[1].text = "green".into();
+        assert_eq!(*cache.matches(2, 42, &msgs, "green"), [0, 1]);
     }
 
     #[test]

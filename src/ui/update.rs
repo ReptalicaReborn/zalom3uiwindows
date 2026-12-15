@@ -5,6 +5,7 @@
 //! is framework-independent apart from the few window [`Effect`]s.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -19,21 +20,109 @@ use crate::models::{
     QuickReplyTemplate, SavedMessage, SessionStatus, StickerInfo, ThreadMessagesResponse,
     ThreadRef, ThreadSummary,
 };
-use crate::utils::{compute_bubble_grouping, format_bytes, now_ms, sha256_hex};
+use crate::utils::{format_bytes, now_ms, sha256_hex};
+
+/// Index displayed attachments once per conversation revision, even during an avatar burst.
+pub(super) type MediaUrls = Memo<(u64, String), Rc<HashSet<String>>>;
+
+fn active_thread_uses_media_url(
+    cache: &MediaUrls,
+    revision: u64,
+    active: Option<&ThreadRef>,
+    messages: &HashMap<String, Vec<ChatMessage>>,
+    url: &str,
+) -> bool {
+    let Some(thread) = active else { return false };
+    let key = thread.key();
+    let Some(list) = messages.get(&key) else { return false };
+    cache.get((revision, key), || {
+        Rc::new(list.iter()
+            .filter_map(|msg| msg.attachment.as_ref()?.display_image_url())
+            .map(str::to_owned)
+            .collect())
+    }).contains(url)
+}
+
+/// One running request per resource. The bool records demand since it started.
+#[derive(Default)]
+pub(super) struct WsRefreshes {
+    threads: Option<bool>,
+    messages: HashMap<ThreadRef, bool>,
+}
+
+impl WsRefreshes {
+    fn start_threads(&mut self) -> bool {
+        if self.threads.is_some() {
+            self.threads = Some(true);
+            return false;
+        }
+        self.threads = Some(false);
+        true
+    }
+
+    fn finish_threads(&mut self) -> bool {
+        self.threads.take() == Some(true)
+    }
+
+    fn start_messages(&mut self, thread: &ThreadRef) -> bool {
+        if let Some(pending) = self.messages.get_mut(thread) {
+            *pending = true;
+            return false;
+        }
+        self.messages.insert(thread.clone(), false);
+        true
+    }
+
+    fn finish_messages(&mut self, thread: &ThreadRef) -> bool {
+        self.messages.remove(thread) == Some(true)
+    }
+}
 
 impl ZaloApp {
+    pub(crate) fn active_thread_uses_media_url(&self, url: &str) -> bool {
+        active_thread_uses_media_url(
+            &self.chat_media_urls,
+            self.chat_layout_rev,
+            self.active_thread.as_ref(),
+            &self.messages_by_thread,
+            url,
+        )
+    }
+
+    fn messages_changed(&mut self) {
+        self.chat_layout_rev = self.chat_layout_rev.wrapping_add(1);
+    }
+
+    fn thread_items_changed(&mut self) {
+        self.thread_list_rev = self.thread_list_rev.wrapping_add(1);
+    }
+
+    fn request_threads_refresh(&mut self) -> Task<Message> {
+        if self.ws_refreshes.start_threads() {
+            self.load_threads(Message::WsThreadsLoaded)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn request_messages_refresh(&mut self, tref: ThreadRef) -> Task<Message> {
+        if self.ws_refreshes.start_messages(&tref) {
+            self.load_messages(tref, None, true)
+        } else {
+            Task::none()
+        }
+    }
+
     /// Total unread messages across visible (non-hidden) conversations.
     pub fn visible_unread_count(&self) -> usize {
-        self.threads
-            .iter()
-            .filter(|t| {
-                let key = t.key();
-                let is_hidden = self.settings.hidden_chats.contains(&key)
-                    || (self.settings.hide_official_accounts && t.is_official_account);
-                !is_hidden
-            })
-            .map(|t| t.unread.max(0) as usize)
-            .sum()
+        self.unread_count.get(self.thread_list_rev, || {
+            self.threads.iter()
+                .filter(|t| t.unread > 0)
+                .filter(|t| !(self.settings.hide_official_accounts && t.is_official_account))
+                .filter(|t| !self.settings.hidden_chats.contains(&t.key()))
+                .map(|t| t.unread as usize)
+                .sum()
+        })
     }
 
     pub fn title(&self) -> String {
@@ -95,16 +184,18 @@ impl ZaloApp {
         }
     }
 
-    pub(crate) fn active_in_chat_search_matches(&self) -> Vec<usize> {
+    fn active_in_chat_search_matches(&self) -> Rc<Vec<usize>> {
         let Some(tref) = &self.active_thread else {
-            return Vec::new();
+            return Default::default();
         };
-        let msgs = self
-            .messages_by_thread
-            .get(&tref.key())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        chat::compute_in_chat_search_matches(msgs, &self.in_chat_search_query)
+        let key = tref.key();
+        let msgs = self.messages_by_thread.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+        self.chat_search.matches(
+            self.chat_layout_rev,
+            chat::thread_hash(&key),
+            msgs,
+            &self.in_chat_search_query,
+        )
     }
 
     pub(crate) fn snap_to_active_search_match(&self, matches: &[usize]) -> Task<Message> {
@@ -114,15 +205,17 @@ impl ZaloApp {
         let Some(tref) = &self.active_thread else {
             return Task::none();
         };
-        let Some(msgs) = self.messages_by_thread.get(&tref.key()) else {
+        let key = tref.key();
+        let Some(msgs) = self.messages_by_thread.get(&key) else {
             return Task::none();
         };
         let cursor = self.in_chat_search_cursor.min(matches.len() - 1);
         let msg_idx = matches[cursor];
-        let flags = compute_bubble_grouping(msgs);
         let allow_albums = !self.multi_select_mode && !self.settings.hide_messages;
-        let items = chat::group_messages_for_display(msgs, &flags, allow_albums);
-        let row_idx = chat::display_row_for_message(&items, msg_idx).unwrap_or(msg_idx);
+        let layout = self.chat_layout.layout(
+            self.chat_layout_rev, chat::thread_hash(&key), msgs, allow_albums,
+        );
+        let row_idx = chat::display_row_for_message(&layout.display_items, msg_idx).unwrap_or(msg_idx);
         Task::effect(Effect::ScrollChatToRow(row_idx))
     }
 
@@ -209,19 +302,28 @@ impl ZaloApp {
     }
 
     pub(crate) fn fetch_threads_task(&self) -> Task<Message> {
+        self.load_threads(Message::ThreadsLoaded)
+    }
+
+    fn load_threads(&self, loaded: fn(Result<Vec<ThreadSummary>, String>) -> Message) -> Task<Message> {
         let b = self.backend.clone();
         let s = self.settings.server.clone();
         Task::perform(
             async move { b.request_json::<Vec<ThreadSummary>>(&s, "GET", "/api/threads", None).await },
-            Message::ThreadsLoaded,
+            loaded,
         )
     }
 
     /// Drops a chat's unread badge in the list right away, as Android does when it marks a chat read.
     /// The core only answers a read with a `read` event, never a fresh thread list.
     pub(crate) fn clear_unread_locally(&mut self, kind: &str, id: &str) {
+        let mut changed = false;
         for t in self.threads.iter_mut().filter(|t| t.kind == kind && t.id == id) {
+            changed |= t.unread != 0;
             t.unread = 0;
+        }
+        if changed {
+            self.thread_items_changed();
         }
     }
 
@@ -258,7 +360,7 @@ impl ZaloApp {
     /// reads what arrived in it while it was out of sight.
     pub(crate) fn read_open_chat_if_unread(&mut self) -> Task<Message> {
         let has_unread = self.active_thread.as_ref().is_some_and(|a| {
-            self.threads.iter().any(|t| t.key() == a.key() && t.unread > 0)
+            self.threads.iter().any(|t| t.kind == a.kind && t.id == a.id && t.unread > 0)
         });
         if has_unread {
             self.mark_open_chat_read().unwrap_or_else(Task::none)
@@ -375,11 +477,13 @@ impl ZaloApp {
 
         // Drop inactive chats and transient UI caches, then shrink backing heap allocations.
         let keep = self.active_thread.as_ref().map(ThreadRef::key);
+        self.messages_changed();
         self.messages_by_thread.retain(|k, _| keep.as_ref() == Some(k));
         self.messages_by_thread.shrink_to_fit();
         self.thread_info.retain(|k, _| keep.as_ref() == Some(k));
         self.thread_info.shrink_to_fit();
         self.search_hits.clear();
+        self.thread_items_changed();
         self.search_hits.shrink_to_fit();
         self.sticker_results.clear();
         self.sticker_results.shrink_to_fit();
@@ -489,10 +593,12 @@ impl ZaloApp {
     }
 
     pub(crate) fn fetch_messages_task(&self, tref: ThreadRef, before: Option<i64>) -> Task<Message> {
+        self.load_messages(tref, before, false)
+    }
+
+    fn load_messages(&self, tref: ThreadRef, before: Option<i64>, ws: bool) -> Task<Message> {
         let b = self.backend.clone();
         let s = self.settings.server.clone();
-        let key = tref.key();
-        let prepend = before.is_some();
         let path = match before {
             Some(ts) => format!("/api/threads/{}/{}/messages?limit=50&before={ts}", tref.kind, tref.id),
             None => format!("/api/threads/{}/{}/messages?limit=50", tref.kind, tref.id),
@@ -503,11 +609,17 @@ impl ZaloApp {
                     .await
                     .map(|r| r.messages)
             },
-            move |res| Message::MessagesLoaded {
-                key: key.clone(),
-                prepend,
-                requested_before: before,
-                res,
+            move |res| {
+                if ws {
+                    Message::WsMessagesLoaded(tref, res)
+                } else {
+                    Message::MessagesLoaded {
+                        key: tref.key(),
+                        prepend: before.is_some(),
+                        requested_before: before,
+                        res,
+                    }
+                }
             },
         )
     }
@@ -680,7 +792,9 @@ impl ZaloApp {
         let key = msg.thread_key();
         let counts_as_unread = !msg.is_self
             && self.chat_scrolled_up
-            && self.active_thread.as_ref().is_some_and(|a| a.key() == key)
+            && self.active_thread.as_ref().is_some_and(|a| {
+                msg.thread_kind == a.kind && msg.thread_id == a.id
+            })
             && !self
                 .messages_by_thread
                 .get(&key)
@@ -688,6 +802,7 @@ impl ZaloApp {
         if counts_as_unread {
             self.chat_unread_below += 1;
         }
+        self.messages_changed();
         let list = self.messages_by_thread.entry(key).or_default();
         // If this is a real echo of our own message, replace any matching optimistic `pending-*`
         // placeholder so there is never a duplicate bubble.
@@ -726,10 +841,11 @@ impl ZaloApp {
             *need_threads_refresh = true;
             return;
         };
-        let key = msg.thread_key();
         let is_self = msg.is_self;
-        let in_open_chat =
-            !is_self && self.active_thread.as_ref().is_some_and(|a| a.key() == key);
+        let in_open_chat = !is_self
+            && self.active_thread.as_ref().is_some_and(|a| {
+                msg.thread_kind == a.kind && msg.thread_id == a.id
+            });
         if !is_self
             && self.settings.notifications_enabled
             && !self.window_focused
@@ -804,7 +920,7 @@ impl ZaloApp {
                     }
                 }
                 if need_threads {
-                    tasks.push(self.fetch_threads_task());
+                    tasks.push(self.request_threads_refresh());
                 }
                 Task::batch(tasks)
             }
@@ -826,9 +942,10 @@ impl ZaloApp {
                                 &mut need_threads,
                             );
                         } else if let Ok(msg) = serde_json::from_value::<ChatMessage>(item.clone()) {
-                            let key = msg.thread_key();
                             let in_open = !msg.is_self
-                                && self.active_thread.as_ref().is_some_and(|a| a.key() == key);
+                                && self.active_thread.as_ref().is_some_and(|a| {
+                                    msg.thread_kind == a.kind && msg.thread_id == a.id
+                                });
                             self.upsert_chat_message(msg, &mut tasks);
                             if in_open {
                                 open_chat_incoming = true;
@@ -848,7 +965,7 @@ impl ZaloApp {
                     }
                 }
                 if need_threads {
-                    tasks.push(self.fetch_threads_task());
+                    tasks.push(self.request_threads_refresh());
                 }
                 Task::batch(tasks)
             }
@@ -878,11 +995,12 @@ impl ZaloApp {
                 let mid = val.get("id").and_then(Value::as_str).unwrap_or("");
                 if !kind.is_empty() && !tid.is_empty() && !mid.is_empty() {
                     let key = format!("{kind}:{tid}");
+                    self.messages_changed();
                     if let Some(list) = self.messages_by_thread.get_mut(&key) {
                         list.retain(|m| m.id != mid);
                     }
                 }
-                self.fetch_threads_task()
+                self.request_threads_refresh()
             }
             "poll" => {
                 if let Some(pid) = val.get("pollId").and_then(Value::as_i64) {
@@ -896,17 +1014,17 @@ impl ZaloApp {
                 let kind = val.get("threadKind").and_then(Value::as_str).unwrap_or("");
                 let id = val.get("threadId").and_then(Value::as_str).unwrap_or("");
                 self.clear_unread_locally(kind, id);
-                self.fetch_threads_task()
+                self.request_threads_refresh()
             }
             "threads" | "thread" | "reaction" | "recall" | "seen" | "delivered" => {
-                let mut tasks = vec![self.fetch_threads_task()];
+                let mut tasks = vec![self.request_threads_refresh()];
                 if let Some(active) = self.active_thread.clone() {
                     if matches!(ev_type, "threads" | "thread") && active.kind == "group" {
                         // Refresh group metadata/locks/roles so admin lockSendMsg or role changes
                         // update the composer without having to reselect the chat.
                         tasks.push(self.fetch_thread_info_task(active.clone()));
                     }
-                    tasks.push(self.fetch_messages_task(active, None));
+                    tasks.push(self.request_messages_refresh(active));
                 }
                 Task::batch(tasks)
             }
@@ -1236,12 +1354,8 @@ impl ZaloApp {
                     }
                     self.show_window_from_tray()
                 }
-                BackendEvent::CallVideoFrame {
-                    width,
-                    height,
-                    rgba,
-                } => {
-                    self.call_video_frame = Some((width, height, rgba));
+                BackendEvent::CallVideoFrameReady => {
+                    self.call_video_frame = self.backend.call_media.take_latest_video_frame();
                     Task::none()
                 }
                 BackendEvent::TrayAction(cmd) => match cmd {
@@ -1277,6 +1391,7 @@ impl ZaloApp {
                         .load(std::sync::atomic::Ordering::SeqCst)
                         == 0
                     {
+                        self.thread_items_changed();
                         self.settings = next;
                     }
                     Task::none()
@@ -1374,8 +1489,11 @@ impl ZaloApp {
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 self.active_thread = None;
+                self.thread_items_changed();
                 self.threads.clear();
+                self.messages_changed();
                 self.messages_by_thread.clear();
+                self.ws_refreshes = WsRefreshes::default();
                 self.loading_older_threads.clear();
                 self.no_more_history_threads.clear();
                 self.settings_open = false;
@@ -1549,22 +1667,30 @@ impl ZaloApp {
             }
 
             // ---- Threads & Search ----
-            Message::ThreadsLoaded(res) => match res {
-                Ok(list) => {
-                    let mut tasks = Vec::new();
-                    for t in &list {
-                        if let Some(task) = self.queue_image_fetch(&t.avatar) {
-                            tasks.push(task);
+            Message::WsThreadsLoaded(res) => {
+                let loaded = self.update_inner(Message::ThreadsLoaded(res));
+                if self.ws_refreshes.finish_threads() {
+                    Task::batch([loaded, self.request_threads_refresh()])
+                } else {
+                    loaded
+                }
+            }
+            Message::ThreadsLoaded(res) => {
+                let mut tasks = Vec::new();
+                match res {
+                    Ok(list) => {
+                        for t in &list {
+                            if let Some(task) = self.queue_image_fetch(&t.avatar) {
+                                tasks.push(task);
+                            }
                         }
+                        self.thread_items_changed();
+                        self.threads = list;
                     }
-                    self.threads = list;
-                    Task::batch(tasks)
+                    Err(err) => tracing::debug!("Threads load error: {err}"),
                 }
-                Err(err) => {
-                    tracing::debug!("Threads load error: {err}");
-                    Task::none()
-                }
-            },
+                Task::batch(tasks)
+            }
             Message::SetThreadFilter(f) => {
                 self.filter = f;
                 Task::none()
@@ -1575,6 +1701,7 @@ impl ZaloApp {
             }
             Message::LabelsLoaded(res) => {
                 if let Ok(labels) = res {
+                    self.thread_items_changed();
                     self.labels = labels;
                 }
                 Task::none()
@@ -1583,6 +1710,7 @@ impl ZaloApp {
                 self.search_open = !self.search_open;
                 self.list_menu_open = false;
                 if !self.search_open {
+                    self.thread_items_changed();
                     self.search_query.clear();
                     self.search_hits.clear();
                     Task::none()
@@ -1596,6 +1724,7 @@ impl ZaloApp {
                 Task::none()
             }
             Message::GlobalSearchChanged(q) => {
+                self.thread_items_changed();
                 self.search_query = q.clone();
                 let trimmed = q.trim().to_string();
                 if trimmed.len() < 2 {
@@ -1623,6 +1752,7 @@ impl ZaloApp {
             }
             Message::SearchHitsLoaded(res) => {
                 if let Ok(hits) = res {
+                    self.thread_items_changed();
                     self.search_hits = hits;
                 }
                 Task::none()
@@ -1663,7 +1793,7 @@ impl ZaloApp {
                 self.group_rename_input = self
                     .threads
                     .iter()
-                    .find(|t| t.key() == key)
+                    .find(|t| t.kind == tref.kind && t.id == tref.id)
                     .map(|t| t.name.clone())
                     .unwrap_or_default();
 
@@ -1714,6 +1844,7 @@ impl ZaloApp {
                     .filter(|t| t.unread > 0)
                     .map(|t| t.thread_ref())
                     .collect();
+                self.thread_items_changed();
                 for t in &mut self.threads {
                     t.unread = 0;
                 }
@@ -1816,6 +1947,7 @@ impl ZaloApp {
             }
             Message::ToggleHideThread(key) => {
                 self.thread_menu_open = None;
+                self.thread_items_changed();
                 if !self.settings.hidden_chats.remove(&key) {
                     self.settings.hidden_chats.insert(key);
                 }
@@ -1824,6 +1956,7 @@ impl ZaloApp {
             }
             Message::MoveRequestToMain(key) => {
                 self.thread_menu_open = None;
+                self.thread_items_changed();
                 self.settings.moved_to_main.insert(key);
                 self.save_settings();
                 self.show_toast("Moved conversation to main list.");
@@ -1864,24 +1997,38 @@ impl ZaloApp {
             }
 
             // ---- Messages & Composer ----
+            Message::WsMessagesLoaded(tref, res) => {
+                let loaded = self.update_inner(Message::MessagesLoaded {
+                    key: tref.key(),
+                    prepend: false,
+                    requested_before: None,
+                    res,
+                });
+                if self.ws_refreshes.finish_messages(&tref) {
+                    Task::batch([loaded, self.request_messages_refresh(tref)])
+                } else {
+                    loaded
+                }
+            }
             Message::MessagesLoaded {
                 key,
                 prepend,
                 requested_before,
                 res,
             } => {
+                let mut tasks = Vec::new();
                 if prepend {
                     self.loading_older_threads.remove(&key);
                 }
                 match res {
                     Ok(mut incoming) => {
+                        self.messages_changed();
                         let own_id = self.status.own_id.as_deref();
                         for m in &mut incoming {
                             normalize_own_message(m, own_id);
                         }
                         incoming.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
                         let incoming_len = incoming.len();
-                        let mut tasks = Vec::new();
                         for m in &incoming {
                             if !self.settings.data_saver {
                                 if let Some(u) =
@@ -1991,13 +2138,12 @@ impl ZaloApp {
                                 self.in_chat_search_cursor.min(matches.len() - 1)
                             };
                         }
-                        Task::batch(tasks)
                     }
                     Err(err) => {
                         self.show_toast(format!("Failed to load messages: {err}"));
-                        Task::none()
                     }
                 }
+                Task::batch(tasks)
             }
             Message::LoadOlderMessages(tref) => {
                 let key = tref.key();
@@ -2091,7 +2237,19 @@ impl ZaloApp {
                 self.composer_text = v.clone();
                 if let Some(tref) = &self.active_thread {
                     let key = tref.key();
-                    if v.trim().is_empty() {
+                    let was_empty = self.settings.drafts.get(&key).is_none_or(|d| d.trim().is_empty());
+                    let now_empty = v.trim().is_empty();
+                    // Draft text is read live by visible rows. Only a draft-only conversation
+                    // can enter or leave the list when the first/last character changes.
+                    if was_empty != now_empty
+                        && self.threads.iter().any(|t| {
+                            t.kind == tref.kind && t.id == tref.id
+                                && t.last_message.is_none() && !t.pinned && t.unread <= 0
+                        })
+                    {
+                        self.thread_list_rev = self.thread_list_rev.wrapping_add(1);
+                    }
+                    if now_empty {
                         self.settings.drafts.remove(&key);
                         self.composer_mentions.clear();
                     } else {
@@ -2141,6 +2299,7 @@ impl ZaloApp {
                 }
                 self.composer_text.clear();
                 let picked_mentions = std::mem::take(&mut self.composer_mentions);
+                self.thread_items_changed();
                 self.settings.drafts.remove(&tref.key());
                 self.drafts_dirty = false;
                 self.save_settings();
@@ -2191,9 +2350,10 @@ impl ZaloApp {
                         .collect(),
                     ..Default::default()
                 };
-                if let Some(th) = self.threads.iter_mut().find(|t| t.key() == tref.key()) {
+                if let Some(th) = self.threads.iter_mut().find(|t| t.kind == tref.kind && t.id == tref.id) {
                     th.last_message = Some(optimistic.clone());
                 }
+                self.messages_changed();
                 self.messages_by_thread
                     .entry(tref.key())
                     .or_default()
@@ -2274,6 +2434,7 @@ impl ZaloApp {
                 orig_reply,
                 res,
             } => {
+                self.messages_changed();
                 let key = tref.key();
                 match res {
                     Ok(real_id) => {
@@ -3117,6 +3278,7 @@ impl ZaloApp {
                 Task::none()
             }
             Message::UpdateChatNote { thread_key, note } => {
+                self.thread_items_changed();
                 if note.trim().is_empty() {
                     self.settings.chat_notes.remove(&thread_key);
                 } else {
@@ -3129,6 +3291,7 @@ impl ZaloApp {
                 label_id,
                 thread_id,
             } => {
+                self.thread_items_changed();
                 for lbl in &mut self.labels {
                     if lbl.id == label_id {
                         if let Some(pos) = lbl.conversations.iter().position(|c| c == &thread_id) {
@@ -3446,6 +3609,7 @@ impl ZaloApp {
             }
             Message::FriendsLoaded(res) => {
                 if let Ok(list) = res {
+                    self.thread_items_changed();
                     self.friends = list;
                 }
                 Task::none()
@@ -3458,7 +3622,8 @@ impl ZaloApp {
             Message::OpenUserThread { user_id, name } => {
                 self.active_modal = None;
                 let tref = ThreadRef::new("user", user_id.clone());
-                if !self.threads.iter().any(|t| t.key() == tref.key()) {
+                if !self.threads.iter().any(|t| t.kind == tref.kind && t.id == tref.id) {
+                    self.thread_items_changed();
                     self.threads.insert(
                         0,
                         ThreadSummary {
@@ -3654,7 +3819,8 @@ impl ZaloApp {
                         let mut tasks = vec![self.fetch_threads_task()];
                         if let Some(gid) = group_id {
                             let tref = ThreadRef::new("group", gid.clone());
-                            if !self.threads.iter().any(|t| t.key() == tref.key()) {
+                            if !self.threads.iter().any(|t| t.kind == tref.kind && t.id == tref.id) {
+                                self.thread_items_changed();
                                 self.threads.insert(
                                     0,
                                     ThreadSummary {
@@ -3973,7 +4139,7 @@ impl ZaloApp {
                 let thread_name = self
                     .threads
                     .iter()
-                    .find(|t| t.key() == tref.key())
+                    .find(|t| t.kind == tref.kind && t.id == tref.id)
                     .map(|t| t.name.clone())
                     .unwrap_or_else(|| tref.id.clone());
                 let text = self.composer_text.trim().to_string();
@@ -4321,6 +4487,7 @@ impl ZaloApp {
                 Task::none()
             }
             Message::SetHideOfficialAccounts(v) => {
+                self.thread_items_changed();
                 self.settings.hide_official_accounts = v;
                 self.save_settings();
                 Task::none()
@@ -4379,6 +4546,7 @@ impl ZaloApp {
                 Task::none()
             }
             Message::SetLabelsEnabled(v) => {
+                self.thread_items_changed();
                 self.settings.labels_enabled = v;
                 self.save_settings();
                 if v {
@@ -4468,6 +4636,7 @@ impl ZaloApp {
                 Task::none()
             }
             Message::SetMessageRequestsEnabled(v) => {
+                self.thread_items_changed();
                 self.settings.message_requests_enabled = v;
                 self.save_settings();
                 Task::none()
@@ -4803,8 +4972,10 @@ impl ZaloApp {
                 match picture {
                     Ok(decoded) => {
                         self.image_failed.remove(&url);
+                        if self.active_thread_uses_media_url(&url) {
+                            self.chat_media_gen = self.chat_media_gen.wrapping_add(1);
+                        }
                         self.pictures.insert(url, decoded);
-                        self.chat_media_gen = self.chat_media_gen.wrapping_add(1);
                     }
                     Err(err) => {
                         tracing::debug!("Picture failed to load ({url}): {err}");
@@ -5031,6 +5202,7 @@ impl ZaloApp {
                 Ok(boot) => {
                     self.core_error = None;
                     self.daemon_disconnected = false;
+                    self.thread_items_changed();
                     self.settings = boot.settings;
                     if let Ok(cp) = serde_json::from_value::<CorePrefs>(boot.core_prefs) {
                         self.core_prefs = cp;
@@ -5081,6 +5253,7 @@ impl ZaloApp {
                             if let Ok(labels) =
                                 serde_json::from_value::<Vec<ChatLabel>>(boot.labels)
                             {
+                                self.thread_items_changed();
                                 self.labels = labels;
                             }
                             if let Some(active) = self.active_thread.clone() {
@@ -5309,6 +5482,96 @@ fn reaction_request_payload(reaction: &str, custom: bool) -> Value {
         json!({ "reaction": trimmed, "custom": true })
     } else {
         json!({ "reaction": trimmed })
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use crate::models::Attachment;
+
+    #[test]
+    fn active_thread_uses_media_url_only_for_displayed_attachments() {
+        let active = ThreadRef { kind: "user".into(), id: "42".into() };
+        let other = ThreadRef { kind: "group".into(), id: "42".into() };
+        let photo = |url: &str| ChatMessage {
+            attachment: Some(Attachment {
+                kind: Some("photo".into()),
+                thumb: Some(url.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let url = "https://cdn.example/active.jpg";
+        let background = "https://cdn.example/background.jpg";
+        let messages = HashMap::from([
+            (active.key(), vec![ChatMessage::default(), photo(url)]),
+            (other.key(), vec![photo(background)]),
+        ]);
+
+        let cache = Memo::default();
+        let uses = |thread, url| active_thread_uses_media_url(&cache, 1, thread, &messages, url);
+        assert!(uses(Some(&active), url));
+        assert!(!uses(Some(&active), background));
+        assert!(!uses(Some(&active), "avatar"));
+        assert!(!uses(None, url));
+        assert!(uses(Some(&other), background));
+        assert!(!uses(Some(&other), url));
+    }
+
+    #[test]
+    fn media_index_tracks_replaced_stickers_and_video_previews() {
+        let active = ThreadRef::new("user", "42");
+        let cache = MediaUrls::default();
+        let sticker = "https://cdn.example/sticker.png";
+        let video = "https://cdn.example/video.jpg";
+        let media = |kind: &str, url: &str| ChatMessage {
+            attachment: Some(Attachment {
+                kind: Some(kind.into()),
+                thumb: Some(url.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut messages = HashMap::from([(active.key(), vec![media("sticker", sticker)])]);
+        assert!(active_thread_uses_media_url(&cache, 1, Some(&active), &messages, sticker));
+        messages.insert(active.key(), vec![media("video", video)]);
+        assert!(!active_thread_uses_media_url(&cache, 2, Some(&active), &messages, sticker));
+        assert!(active_thread_uses_media_url(&cache, 2, Some(&active), &messages, video));
+    }
+
+    #[test]
+    fn request_threads_refresh_queues_one_follow_up_per_burst() {
+        let mut refresh = WsRefreshes::default();
+        assert!(refresh.start_threads());
+        for _ in 0..8 {
+            assert!(!refresh.start_threads());
+        }
+        assert!(refresh.finish_threads());
+        assert!(refresh.start_threads());
+        // Another burst during the follow-up still gets a final refresh.
+        assert!(!refresh.start_threads());
+        assert!(refresh.finish_threads());
+        assert!(refresh.start_threads());
+        assert!(!refresh.finish_threads());
+        assert!(refresh.start_threads());
+    }
+
+    #[test]
+    fn request_messages_refresh_coalesces_independently_per_thread() {
+        let mut refresh = WsRefreshes::default();
+        let a = ThreadRef::new("user", "42");
+        let b = ThreadRef::new("group", "42");
+        assert!(refresh.start_messages(&a));
+        for _ in 0..8 {
+            assert!(!refresh.start_messages(&a));
+        }
+        assert!(refresh.start_messages(&b));
+        assert!(!refresh.finish_messages(&b));
+        assert!(refresh.finish_messages(&a));
+        assert!(refresh.start_messages(&a));
+        assert!(!refresh.finish_messages(&a));
+        assert!(refresh.messages.is_empty());
     }
 }
 
