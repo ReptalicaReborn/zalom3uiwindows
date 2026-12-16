@@ -295,18 +295,7 @@ pub async fn check_latest_release(
         .map_err(|e| format!("Update check failed: {e}"))?;
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(ReleaseInfo {
-            tag_name: format!("v{CURRENT_VERSION}"),
-            version: CURRENT_VERSION.to_string(),
-            title: "No GitHub releases published yet".to_string(),
-            notes: String::new(),
-            html_url: format!("https://github.com/{GITHUB_REPO}/releases"),
-            asset_name: None,
-            download_url: None,
-            expected_sha256: None,
-            has_update: false,
-            is_portable: portable,
-        });
+        return Err("No stable GitHub release is available to compare.".to_string());
     }
 
     if !resp.status().is_success() {

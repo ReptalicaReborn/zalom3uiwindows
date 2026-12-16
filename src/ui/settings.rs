@@ -1519,10 +1519,10 @@ fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) ->
         ),
     ];
 
-    let mode_tag = if is_portable_install() { "Portable" } else { "Installer" };
+    let mode_tag = if cfg!(target_os = "linux") { "Linux" } else if is_portable_install() { "Portable" } else { "Installer" };
     let (status_line, notes_opt, update_actions) = match &app.update_state {
         UpdateState::Idle => (
-            format!("Zalỏ v{CURRENT_VERSION} ({mode_tag}) · Checks GitHub Releases with SHA-256 verification"),
+            format!("Zalỏ v{CURRENT_VERSION} ({mode_tag}) · Checks stable GitHub releases"),
             None,
             row().gap(px(8.0)).child(small_button(
                 "settings-update-check",
@@ -1567,7 +1567,7 @@ fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) ->
         ),
         UpdateState::Available(info) => {
             let sha_note = if info.expected_sha256.is_some() {
-                "SHA-256 verified"
+                "SHA-256 available"
             } else {
                 "GitHub Releases"
             };
@@ -1601,7 +1601,7 @@ fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) ->
             )
         }
         UpdateState::Downloading { version } => (
-            format!("Downloading v{version} and verifying SHA-256…"),
+            format!("Downloading v{version}…"),
             None,
             row().gap(px(8.0)).child(small_button(
                 "settings-update-dl-busy",
@@ -1621,7 +1621,7 @@ fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) ->
             ..
         } => {
             let tag = if *sha256_verified { "SHA-256 verified" } else { "Downloaded" };
-            let btn_label = if *is_portable { "Open ZIP folder" } else { "Run installer" };
+            let btn_label = if cfg!(target_os = "linux") { "Open folder" } else if *is_portable { "Open ZIP folder" } else { "Run installer" };
             (
                 format!("v{version} ready ({tag})"),
                 None,

@@ -137,3 +137,20 @@ Windows (`--minimized`, `--daemon`, `--quit-daemon`, `--single-process`, `--ui`)
 GitHub Actions (`.github/workflows/ci.yml`) runs the Linux tests (`cargo test --lib` + `cargo check --bins`), uploads a `zalom3ui-linux-x86_64.tar.gz` bundle (binary + `install.sh` + launcher + icons), and runs a native `windows-latest` release build uploading:
 - `zalom3ui-windows-nsis` (`Zalo-Windows-Setup.exe` NSIS installer)
 - `zalom3ui-windows-portable` (`zalom3ui-windows-portable.zip` standalone portable bundle with `portable.flag`)
+
+### Publishing desktop updates
+
+The updater in **Settings → Account** checks the latest stable GitHub Release.
+Branch builds and pull requests only produce CI artifacts.
+
+1. Bump the package version in `Cargo.toml` (for example, to `0.1.1`), run
+   `cargo check --bins` to refresh `Cargo.lock`, and merge both files into main.
+2. Tag the merged commit with the matching stable version and push the tag,
+   for example `git tag v0.1.1 && git push origin v0.1.1` from up-to-date main.
+3. CI tests and packages Linux x86_64 and Windows x64, verifies the build
+   checksums, then publishes the three bundles and a combined `SHA256SUMS.txt`.
+   A failed build, checksum mismatch or mismatched version blocks publication.
+
+Linux users extract the downloaded archive and run `bash install.sh` inside
+the extracted folder after closing the app. Windows users run the installer
+or extract the portable ZIP. Restart Zalỏ to use the new version.
