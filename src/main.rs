@@ -17,7 +17,7 @@ use std::time::Duration;
 use single_instance::SingleInstance;
 use zalom3ui_windows_lib::backend::daemon::{
     ensure_daemon_running, parse_cli_mode, request_open_window_on_daemon, run_daemon_main,
-    scoped_instance_name, send_quit_to_running_daemon, CliMode,
+    scoped_instance_name, send_quit_to_running_daemon, wait_for_instances_to_exit, CliMode,
 };
 use zalom3ui_windows_lib::backend::daemon_ipc::DaemonLock;
 use zalom3ui_windows_lib::backend::settings_store::resolve_app_root_dir;
@@ -43,6 +43,7 @@ fn main() {
 
     let root_dir = resolve_app_root_dir();
     let mode = parse_cli_mode(std::env::args().skip(1));
+    zalom3ui_windows_lib::backend::updater::cleanup_replaced_executable();
 
     match mode {
         CliMode::QuitDaemon => {
@@ -88,6 +89,15 @@ fn main() {
             launch_daemon_backed_gui(root_dir, wake_call_id);
         }
         CliMode::Default => {
+            launch_daemon_backed_gui(root_dir, None);
+        }
+        CliMode::RelaunchAfterUpdate => {
+            // The previous version is still closing its window and daemon.
+            if !wait_for_instances_to_exit(&root_dir, Duration::from_secs(20)) {
+                tracing::warn!("Previous Zalỏ instance is still running; launching anyway.");
+            }
+            // The old Windows executable is unlocked now that it has exited.
+            zalom3ui_windows_lib::backend::updater::cleanup_replaced_executable();
             launch_daemon_backed_gui(root_dir, None);
         }
     }

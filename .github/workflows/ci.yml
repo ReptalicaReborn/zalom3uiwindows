@@ -159,6 +159,18 @@ jobs:
             SetOutPath "$INSTDIR"
             IfFileExists "$INSTDIR\zalom3ui-windows.exe" 0 +2
               ExecWait '"$INSTDIR\zalom3ui-windows.exe" --quit-daemon'
+            ; The in-app updater starts this installer silently and then closes its window.
+            ; Wait up to 10 s for the old executable to unlock before replacing it.
+            StrCpy $0 0
+            wait_for_exit:
+              ClearErrors
+              Delete "$INSTDIR\zalom3ui-windows.exe"
+              IfErrors 0 install_files
+              IntOp $0 $0 + 1
+              IntCmp $0 50 install_files
+              Sleep 200
+              Goto wait_for_exit
+            install_files:
             File "target\release\zalom3ui-windows.exe"
             WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -175,6 +187,12 @@ jobs:
             WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Zalom3UI" "NoModify" 1
             WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Zalom3UI" "NoRepair" 1
           SectionEnd
+
+          ; Silent installs come from the in-app updater: reopen Zalỏ once the files are in place.
+          Function .onInstSuccess
+            IfSilent 0 +2
+              Exec '"$INSTDIR\zalom3ui-windows.exe"'
+          FunctionEnd
 
           Section "Uninstall"
             IfFileExists "$INSTDIR\zalom3ui-windows.exe" 0 +2
@@ -252,6 +270,13 @@ jobs:
             echo "::error::Expected a stable vX.Y.Z tag matching Cargo.toml ($version)"
             exit 1
           fi
+          title=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"].get("metadata", {}).get("release", {}).get("title", ""))')
+          title="${title:-Zalỏ $GITHUB_REF_NAME}"
+          if [[ "$title" != *"$GITHUB_REF_NAME"* ]]; then
+            echo "::error::Release title '$title' in Cargo.toml doesn't mention $GITHUB_REF_NAME"
+            exit 1
+          fi
+          echo "RELEASE_TITLE=$title" >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@v4
         with:
@@ -276,6 +301,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes --title "Zalỏ $GITHUB_REF_NAME" \
+            --verify-tag --generate-notes --title "$RELEASE_TITLE" \
             zalom3ui-linux-x86_64.tar.gz Zalo-Windows-Setup.exe \
             zalom3ui-windows-portable.zip SHA256SUMS.txt

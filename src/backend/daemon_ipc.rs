@@ -653,6 +653,17 @@ async fn handle_daemon_ws(State(state): State<DaemonIpcState>, ws: WebSocketUpgr
     ws.on_upgrade(move |socket| run_daemon_ws(socket, state))
 }
 
+/// The current session status as the core's own `status` event.
+async fn status_push(state: &DaemonIpcState) -> Option<String> {
+    let status = fetch_json_best_effort(state, "/api/status", Value::Null).await;
+    status.is_object().then(|| {
+        serde_json::to_string(&DaemonPush::ZaloRaw {
+            raw: json!({ "type": "status", "status": status }).to_string(),
+        })
+        .unwrap_or_default()
+    })
+}
+
 async fn run_daemon_ws(mut socket: WebSocket, state: DaemonIpcState) {
     let registered_pid = Arc::new(AtomicU32::new(0));
     let _guard = GuiConnectionGuard {
@@ -665,6 +676,14 @@ async fn run_daemon_ws(mut socket: WebSocket, state: DaemonIpcState) {
     let mut shutdown_rx = state.shutdown_rx.clone();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(WS_HEARTBEAT_SECS));
     heartbeat.tick().await;
+
+    // A status change between the GUI's bootstrap request and the subscription above reached
+    // nobody (a login often finishes right then): tell the GUI where the session is now.
+    if let Some(text) = status_push(&state).await {
+        if socket.send(Message::Text(text.into())).await.is_err() {
+            return;
+        }
+    }
 
     loop {
         tokio::select! {
@@ -701,6 +720,12 @@ async fn run_daemon_ws(mut socket: WebSocket, state: DaemonIpcState) {
                         if let Ok(text) = serde_json::to_string(&DaemonPush::ZaloRaw {
                             raw: r#"{"type":"threads"}"#.to_string(),
                         }) {
+                            if socket.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        // The skipped events may have held a status change.
+                        if let Some(text) = status_push(&state).await {
                             if socket.send(Message::Text(text.into())).await.is_err() {
                                 break;
                             }
@@ -1428,6 +1453,20 @@ mod tests {
         );
 
         let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+        // The current session status comes first, so a change missed before connecting is caught up.
+        let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let DaemonPush::ZaloRaw { raw } = serde_json::from_str(&frame.into_text().unwrap()).unwrap()
+        else {
+            panic!("expected the session status first");
+        };
+        let raw: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(raw["type"], "status");
+        assert!(raw["status"]["state"].is_string(), "{raw}");
 
         // Register GUI PID & active presence
         ws.send(ClientWsMessage::Text(

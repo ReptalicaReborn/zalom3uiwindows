@@ -332,6 +332,27 @@ pub fn populate(app: &mut ZaloApp, view: &str) {
                 peer_camera_on: false,
             });
         }
+        "update" | "settings:update" => {
+            use crate::backend::updater::{InstallMethod, PreparedUpdate, UpdateState};
+            // A downloaded update waiting for a restart (paths are placeholders; demo mode
+            // never installs anything).
+            app.update_state = UpdateState::ReadyToInstall {
+                version: "0.1.1".to_string(),
+                update: PreparedUpdate {
+                    path: "/nonexistent/zalom3ui-linux-x86_64.tar.gz".into(),
+                    sha256_verified: true,
+                    is_portable: false,
+                    method: InstallMethod::ReplaceExecutable {
+                        staged: "/nonexistent/zalom3ui-windows".into(),
+                        target: "/nonexistent/zalom3ui".into(),
+                    },
+                },
+            };
+            if view == "settings:update" {
+                app.settings_open = true;
+                app.settings_page = SettingsPage::Account;
+            }
+        }
         v if v.starts_with("settings") => {
             app.settings_open = true;
             app.settings_page = match v.split_once(':').map(|(_, p)| p) {

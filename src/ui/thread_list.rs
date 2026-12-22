@@ -32,7 +32,7 @@ use crate::ui::icons::{
     delivery_icon_svg, svg_icon, svg_raw, ICON_BACK, ICON_CAMPAIGN,
     ICON_CHAT, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_DELETE, ICON_DRAFTS, ICON_EDIT, ICON_EYE_OFF,
     ICON_MARK_UNREAD, ICON_MORE_VERT, ICON_MUTE, ICON_PEOPLE, ICON_PIN, ICON_PIN_OUTLINED,
-    ICON_SEARCH, ICON_STAR, ICON_UNMUTE, ICON_VISIBILITY, ICON_WIFI_OFF,
+    ICON_SEARCH, ICON_STAR, ICON_UNMUTE, ICON_UPGRADE, ICON_VISIBILITY, ICON_WIFI_OFF,
 };
 use crate::ui::motion::{self, Motion};
 use crate::ui::runtime::InputOptions;
@@ -617,6 +617,28 @@ fn medium_top_bar(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> Di
         .on_click_msg(Message::ToggleListMenu, cx)
         .child(svg_icon(ICON_MORE_VERT, 24.0, p.on_surface_variant));
 
+    // A downloaded update waits for a restart: offer it right in the header.
+    let update_btn = match &app.update_state {
+        crate::backend::updater::UpdateState::ReadyToInstall { update, .. }
+            if update.installs_automatically() =>
+        {
+            Some(
+                pressable("tl-update", p.on_primary_container)
+                    .radius(20.0)
+                    .size(px(40.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(p.primary_container)
+                    .motion(motion)
+                    .on_click_msg(Message::LaunchUpdate, cx)
+                    .child(svg_icon(ICON_UPGRADE, 22.0, p.on_primary_container)),
+            )
+        }
+        _ => None,
+    };
+
     let action_row = row()
         .w_full()
         .h(px(56.0))
@@ -624,6 +646,7 @@ fn medium_top_bar(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> Di
         .gap(px(4.0))
         .child(avatar_btn)
         .child(spacer())
+        .children(update_btn)
         .child(fab("tl-compose", ICON_EDIT, p, Message::OpenContacts(ContactsTab::Friends), cx)
             .size(px(40.0)).radius(14.0).motion(motion))
         .child(contacts)

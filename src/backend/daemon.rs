@@ -46,6 +46,9 @@ pub enum CliMode {
     QuitDaemon,
     /// Legacy single-process mode escape hatch (`--single-process [--minimized]`).
     SingleProcess { start_minimized: bool },
+    /// Started by the in-app updater (`--relaunch-after-update`): waits for the previous version's
+    /// window and daemon to exit, then launches normally.
+    RelaunchAfterUpdate,
 }
 
 /// Parses CLI arguments (excluding argv[0]) into a [`CliMode`].
@@ -60,6 +63,9 @@ where
     }
     if list.iter().any(|a| a == "--daemon") {
         return CliMode::Daemon;
+    }
+    if list.iter().any(|a| a == crate::backend::updater::RELAUNCH_FLAG) {
+        return CliMode::RelaunchAfterUpdate;
     }
     let start_minimized = list
         .iter()
@@ -181,10 +187,16 @@ pub fn allow_set_foreground_window(pid: u32) {
 
 /// Spawns the detached headless background daemon (`current_exe() --daemon`).
 pub fn spawn_daemon_process() -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("Failed to locate current executable: {e}"))?;
+    let exe = crate::backend::updater::installed_exe_path()?;
+    spawn_detached(&exe, &["--daemon"])
+        .map_err(|e| format!("Failed to spawn background daemon process: {e}"))
+}
+
+/// Spawns `exe args…` fully detached (no console window, own session on Linux) so it outlives
+/// the calling process.
+pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<(), String> {
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--daemon")
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -210,11 +222,33 @@ pub fn spawn_daemon_process() -> Result<(), String> {
             });
         }
     }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn background daemon process: {e}"))?;
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
     reap_child_in_background(child);
     Ok(())
+}
+
+/// Waits until no Zalỏ window, daemon or single-process instance holds its lock for `root_dir`
+/// (the previous version during an update restart). Returns `false` on timeout.
+pub fn wait_for_instances_to_exit(root_dir: &Path, timeout: Duration) -> bool {
+    use single_instance::SingleInstance;
+    let names: Vec<String> = ["gui", "daemon", "single"]
+        .iter()
+        .map(|role| scoped_instance_name(role, root_dir))
+        .collect();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        // Each probe lock is dropped right away, releasing it for the real launch.
+        let all_free = names
+            .iter()
+            .all(|name| SingleInstance::new(name).map(|i| i.is_single()).unwrap_or(true));
+        if all_free {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
 }
 
 /// Reaps a detached child process on Unix so exited `--ui` / `--daemon` children never linger
@@ -310,8 +344,7 @@ pub fn request_open_window_on_daemon(
 
 /// Spawns a fresh GUI window process (`current_exe() --ui [--wake-call=<id>]`).
 pub fn spawn_gui_process(wake_call_id: Option<&str>) -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("Failed to locate current executable: {e}"))?;
+    let exe = crate::backend::updater::installed_exe_path()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--ui");
     if let Some(call_id) = wake_call_id.filter(|s| !s.trim().is_empty()) {
@@ -875,6 +908,21 @@ mod tests {
             parse_cli_mode(["--daemon", "--quit-daemon"]),
             CliMode::QuitDaemon
         );
+        assert_eq!(
+            parse_cli_mode(["--relaunch-after-update"]),
+            CliMode::RelaunchAfterUpdate
+        );
+    }
+
+    #[test]
+    fn wait_for_instances_to_exit_tracks_held_locks() {
+        let root = std::env::temp_dir().join(format!("zalo-relaunch-{}", std::process::id()));
+        assert!(wait_for_instances_to_exit(&root, Duration::from_millis(10)));
+        let held = single_instance::SingleInstance::new(&scoped_instance_name("gui", &root)).unwrap();
+        assert!(held.is_single());
+        assert!(!wait_for_instances_to_exit(&root, Duration::from_millis(300)));
+        drop(held);
+        assert!(wait_for_instances_to_exit(&root, Duration::from_millis(10)));
     }
 
     #[test]

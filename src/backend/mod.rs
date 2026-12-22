@@ -936,8 +936,7 @@ pub(crate) fn apply_autostart(enabled: bool, start_minimized: bool) -> Result<()
         let dir = dirs::config_dir()
             .ok_or_else(|| "Failed to locate the XDG config directory".to_string())?
             .join("autostart");
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("Failed to locate current executable: {e}"))?;
+        let exe = updater::installed_exe_path()?;
         apply_xdg_autostart(&dir, &exe, enabled, start_minimized)
     }
     #[cfg(not(any(windows, target_os = "linux")))]

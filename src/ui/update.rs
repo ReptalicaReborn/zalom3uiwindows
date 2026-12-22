@@ -267,6 +267,50 @@ impl ZaloApp {
         )
     }
 
+    /// Queries GitHub Releases. `auto` checks stay silent unless an update turns up.
+    fn start_update_check(&mut self, auto: bool) -> Task<Message> {
+        use crate::backend::updater::UpdateState;
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Installing { .. }
+        ) {
+            return Task::none();
+        }
+        self.update_state = UpdateState::Checking;
+        let client = self.backend.http_client();
+        let portable = crate::backend::updater::is_portable_install();
+        Task::perform(
+            async move { crate::backend::updater::check_latest_release(&client, portable).await },
+            move |res| Message::UpdateChecked { res, auto },
+        )
+    }
+
+    /// Downloads, verifies and stages `info`'s asset so "Restart to update" can install it.
+    fn start_update_download(
+        &mut self,
+        info: crate::backend::updater::ReleaseInfo,
+        auto: bool,
+    ) -> Task<Message> {
+        use crate::backend::updater::{download_and_verify_release, stage_update, UpdateState};
+        self.update_state = UpdateState::Downloading { version: info.version.clone() };
+        let client = self.backend.http_client();
+        Task::perform(
+            async move {
+                let res = match download_and_verify_release(&client, &info).await {
+                    Ok((path, verified)) => {
+                        let portable = info.is_portable;
+                        tokio::task::spawn_blocking(move || stage_update(path, verified, portable))
+                            .await
+                            .map_err(|e| format!("Update staging failed: {e}"))
+                    }
+                    Err(err) => Err(err),
+                };
+                (info, res)
+            },
+            move |(info, res)| Message::UpdateDownloaded { info: Box::new(info), auto, res },
+        )
+    }
+
     /// Quits the app: stops call media, flushes and stops the core (or signals daemon Quit All in
     /// 2-process mode), removes the tray icon, and quits GPUI's event loop directly.
     pub(crate) fn quit_app(&mut self) -> Task<Message> {
@@ -1397,6 +1441,15 @@ impl ZaloApp {
                     Task::none()
                 }
                 BackendEvent::DaemonQuit => self.exit_gui_process(),
+                // An update restart stops the daemon on purpose; the new version starts its own.
+                BackendEvent::DaemonDisconnected
+                    if matches!(
+                        self.update_state,
+                        crate::backend::updater::UpdateState::Installing { .. }
+                    ) =>
+                {
+                    Task::none()
+                }
                 BackendEvent::DaemonDisconnected => {
                     self.daemon_disconnected = true;
                     self.show_toast("Reconnecting to background service…");
@@ -1468,6 +1521,20 @@ impl ZaloApp {
                             .await
                     },
                     Message::StatusLoaded,
+                )
+            }
+            Message::PollStatus => {
+                let b = self.backend.clone();
+                let s = self.settings.server.clone();
+                Task::perform(
+                    async move { b.request_json::<Value>(&s, "GET", "/api/status", None).await },
+                    // Handled like the event that was missed; a failed poll changes nothing.
+                    |res| match res {
+                        Ok(status) => Message::Backend(BackendEvent::ZaloRaw(
+                            serde_json::json!({ "type": "status", "status": status }).to_string(),
+                        )),
+                        Err(_) => Message::Noop,
+                    },
                 )
             }
             Message::RetryConnection => {
@@ -5063,117 +5130,148 @@ impl ZaloApp {
             }
 
             // ---- In-app GitHub Releases auto-updater ----
-            Message::CheckForUpdates => {
-                if matches!(
-                    self.update_state,
-                    crate::backend::updater::UpdateState::Checking
-                        | crate::backend::updater::UpdateState::Downloading { .. }
-                ) {
+            Message::CheckForUpdates => self.start_update_check(false),
+            Message::AutoCheckForUpdates => {
+                use crate::backend::updater::UpdateState;
+                // Leave a running check, a download or a ready update alone. `Available` means
+                // an earlier background download failed, so try again.
+                if self.demo
+                    || !self.settings.auto_update
+                    || !matches!(
+                        self.update_state,
+                        UpdateState::Idle
+                            | UpdateState::UpToDate { .. }
+                            | UpdateState::Available(_)
+                            | UpdateState::Error(_)
+                    )
+                {
                     return Task::none();
                 }
-                self.update_state = crate::backend::updater::UpdateState::Checking;
-                let client = self.backend.http_client();
-                let portable = crate::backend::updater::is_portable_install();
-                Task::perform(
-                    async move {
-                        crate::backend::updater::check_latest_release(&client, portable).await
-                    },
-                    Message::UpdateChecked,
-                )
+                self.start_update_check(true)
             }
-            Message::UpdateChecked(res) => {
+            Message::UpdateChecked { res, auto } => {
+                use crate::backend::updater::{prune_updates, UpdateState, CURRENT_VERSION};
                 match res {
-                    Ok(info) => {
-                        if info.has_update {
-                            self.show_toast(format!("Update available: v{}", info.version));
-                            self.update_state =
-                                crate::backend::updater::UpdateState::Available(info);
-                        } else {
-                            self.show_toast(format!(
-                                "You're up to date (v{})",
-                                crate::backend::updater::CURRENT_VERSION
-                            ));
-                            self.update_state = crate::backend::updater::UpdateState::UpToDate {
-                                latest_version: info.version,
-                            };
+                    Ok(info) if info.has_update => {
+                        if self.settings.auto_update && info.download_url.is_some() {
+                            if !auto {
+                                self.show_toast(format!("Downloading Zalỏ v{}…", info.version));
+                            }
+                            return self.start_update_download(info, auto);
                         }
+                        if !auto {
+                            self.show_toast(format!("Update available: v{}", info.version));
+                        }
+                        self.update_state = UpdateState::Available(info);
+                    }
+                    Ok(info) => {
+                        if !auto {
+                            self.show_toast(format!("You're up to date (v{CURRENT_VERSION})"));
+                        }
+                        self.update_state = UpdateState::UpToDate { latest_version: info.version };
+                        // Drop downloads left over from an update that's now installed.
+                        tokio::task::spawn_blocking(|| prune_updates(None));
+                    }
+                    Err(err) if auto => {
+                        tracing::info!("Background update check failed: {err}");
+                        self.update_state = UpdateState::Idle;
                     }
                     Err(err) => {
                         self.show_toast(err.clone());
-                        self.update_state = crate::backend::updater::UpdateState::Error(err);
+                        self.update_state = UpdateState::Error(err);
                     }
                 }
                 Task::none()
             }
-            Message::DownloadUpdate => {
-                let info = match &self.update_state {
-                    crate::backend::updater::UpdateState::Available(info) => info.clone(),
-                    _ => return Task::none(),
-                };
-                let version = info.version.clone();
-                let is_portable = info.is_portable;
-                self.update_state = crate::backend::updater::UpdateState::Downloading {
-                    version: version.clone(),
-                };
-                let client = self.backend.http_client();
-                Task::perform(
-                    async move {
-                        let res =
-                            crate::backend::updater::download_and_verify_release(&client, &info)
-                                .await;
-                        (version, is_portable, res)
-                    },
-                    |(version, is_portable, res)| Message::UpdateDownloaded {
-                        version,
-                        is_portable,
-                        res,
-                    },
-                )
-            }
-            Message::UpdateDownloaded {
-                version,
-                is_portable,
-                res,
-            } => {
+            Message::DownloadUpdate => match &self.update_state {
+                crate::backend::updater::UpdateState::Available(info) => {
+                    let info = info.clone();
+                    self.start_update_download(info, false)
+                }
+                _ => Task::none(),
+            },
+            Message::UpdateDownloaded { info, auto, res } => {
+                use crate::backend::updater::UpdateState;
                 match res {
-                    Ok((path, sha256_verified)) => {
-                        let note = if sha256_verified {
-                            format!("Downloaded v{version} (SHA-256 verified)")
-                        } else {
-                            format!("Downloaded v{version}")
-                        };
-                        self.show_toast(note);
-                        self.update_state = crate::backend::updater::UpdateState::ReadyToInstall {
-                            version,
-                            path,
-                            sha256_verified,
-                            is_portable,
-                        };
+                    Ok(update) => {
+                        let version = info.version.clone();
+                        if update.installs_automatically() {
+                            self.show_toast(format!(
+                                "Zalỏ v{version} is ready. Restart to update."
+                            ));
+                        } else if let crate::backend::updater::InstallMethod::Manual { reason } =
+                            &update.method
+                        {
+                            self.show_toast(format!("Downloaded Zalỏ v{version}. {reason}"));
+                        }
+                        self.update_state = UpdateState::ReadyToInstall { version, update };
+                    }
+                    Err(err) if auto => {
+                        tracing::info!("Background update download failed: {err}");
+                        self.update_state = UpdateState::Available(*info);
                     }
                     Err(err) => {
                         self.show_toast(err.clone());
-                        self.update_state = crate::backend::updater::UpdateState::Error(err);
+                        self.update_state = UpdateState::Error(err);
                     }
                 }
                 Task::none()
             }
             Message::LaunchUpdate => {
-                if let crate::backend::updater::UpdateState::ReadyToInstall {
-                    path,
-                    is_portable,
-                    ..
-                } = &self.update_state
-                {
-                    let portable = *is_portable;
-                    match crate::backend::updater::launch_downloaded_update(path, portable) {
-                        Ok(msg) => {
+                use crate::backend::updater::{open_manual_update, UpdateState};
+                if self.demo {
+                    self.show_toast("Demo mode doesn't install updates");
+                    return Task::none();
+                }
+                // Restarting would hang up.
+                if self.active_call.is_some() {
+                    self.show_toast("Finish your call first, then restart to update");
+                    return Task::none();
+                }
+                let UpdateState::ReadyToInstall { version, update } = &self.update_state else {
+                    return Task::none();
+                };
+                if !update.installs_automatically() {
+                    match open_manual_update(update) {
+                        Ok((msg, quit)) => {
                             self.show_toast(msg);
-                            if !portable && self.backend.is_daemon_mode() {
+                            if quit && self.backend.is_daemon_mode() {
                                 return self.quit_app();
                             }
                         }
                         Err(err) => self.show_toast(err),
                     }
+                    return Task::none();
+                }
+                let update = update.clone();
+                self.update_state = UpdateState::Installing { version: version.clone() };
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            crate::backend::updater::apply_update(&update)
+                        })
+                        .await
+                        .map_err(|e| format!("Update task failed: {e}"))?
+                    },
+                    Message::UpdateApplied,
+                )
+            }
+            Message::UpdateApplied(res) => match res {
+                Ok(()) => {
+                    self.show_toast("Restarting Zalỏ to finish the update…");
+                    self.quit_app()
+                }
+                Err(err) => {
+                    self.show_toast(err.clone());
+                    self.update_state = crate::backend::updater::UpdateState::Error(err);
+                    Task::none()
+                }
+            },
+            Message::SetAutoUpdate(v) => {
+                self.settings.auto_update = v;
+                self.save_settings();
+                if v {
+                    return Task::done(Message::AutoCheckForUpdates);
                 }
                 Task::none()
             }
