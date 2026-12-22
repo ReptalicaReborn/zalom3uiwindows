@@ -137,3 +137,30 @@ Windows (`--minimized`, `--daemon`, `--quit-daemon`, `--single-process`, `--ui`)
 GitHub Actions (`.github/workflows/ci.yml`) runs the Linux tests (`cargo test --lib` + `cargo check --bins`), uploads a `zalom3ui-linux-x86_64.tar.gz` bundle (binary + `install.sh` + launcher + icons), and runs a native `windows-latest` release build uploading:
 - `zalom3ui-windows-nsis` (`Zalo-Windows-Setup.exe` NSIS installer)
 - `zalom3ui-windows-portable` (`zalom3ui-windows-portable.zip` standalone portable bundle with `portable.flag`)
+
+### Publishing desktop updates
+
+Zalỏ checks the latest stable GitHub Release about 20 seconds after its window opens and
+every 6 hours while the window stays open. When a newer version is out, it downloads the matching bundle in the
+background, verifies its SHA-256 checksum, and shows a **Restart to update** button in the chat
+list header and in **Settings → Account**. Turn off **Download updates automatically** there to
+only check on demand. Branch builds and pull requests only produce CI artifacts.
+
+1. Bump the package version in `Cargo.toml` (for example, to `0.1.1`), set the release title
+   under `[package.metadata.release]` (it must contain the `vX.Y.Z` tag), run
+   `cargo check --bins` to refresh `Cargo.lock`, and merge both files into main.
+2. Tag the merged commit with the matching stable version and push the tag,
+   for example `git tag v0.1.1 && git push origin v0.1.1` from up-to-date main.
+3. CI tests and packages Linux x86_64 and Windows x64, verifies the build
+   checksums, then publishes the three bundles and a combined `SHA256SUMS.txt`.
+   A failed build, checksum mismatch or mismatched version blocks publication.
+
+**Restart to update** then installs the verified download and reopens Zalỏ:
+
+- **Linux:** the new executable replaces the installed one (for example
+  `~/.local/bin/zalom3ui`) in place.
+- **Windows installer:** `Zalo-Windows-Setup.exe` runs silently and reopens the app.
+- **Windows portable:** the new `zalom3ui-windows.exe` replaces the old one beside `portable.flag`.
+
+Downloads without a published checksum, read-only install folders, AppImages and `cargo`
+builds under `target/` aren't replaced automatically; Zalỏ opens the download instead.

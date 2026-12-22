@@ -1,16 +1,23 @@
 //! In-app GitHub Releases auto-updater with SHA-256 checksum verification.
 //!
 //! Queries `ReptalicaReborn/zalom3uiwindows` latest GitHub Release, compares semantic versions,
-//! selects the matching Windows asset (`Zalo-Windows-Setup.exe` for installed mode or
-//! `zalom3ui-windows-portable.zip` when `portable.flag` is present), downloads to a temporary
-//! update folder, and enforces SHA-256 verification whenever a digest or `SHA256SUMS.txt` is
-//! published alongside the release.
+//! selects the matching asset (`Zalo-Windows-Setup.exe` for installed mode,
+//! `zalom3ui-windows-portable.zip` when `portable.flag` is present, or the
+//! `zalom3ui-linux-<arch>.tar.gz` bundle on Linux), downloads it into `<app data>/updates/`, and
+//! enforces SHA-256 verification whenever a digest or `SHA256SUMS.txt` is published.
 //!
-//! On Linux it selects a `*linux*.tar.gz` / `*.AppImage` asset instead and, once verified,
-//! opens its folder (no self-replacement); without one the UI links to the release page.
+//! A verified download is staged in the background so "Restart to update" only has to swap it in:
+//! - Linux and Windows portable: the new executable replaces the running one in place
+//!   ([`replace_executable`]) and a fresh `--relaunch-after-update` process starts it.
+//! - Windows installer: the NSIS installer runs silently (`/S`) and relaunches Zalỏ itself.
+//!
+//! Unverified downloads, read-only installs, AppImages and development builds fall back to
+//! opening the download (folder) for a manual install.
 
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -25,6 +32,18 @@ pub const GITHUB_REPO: &str = "ReptalicaReborn/zalom3uiwindows";
 
 /// Maximum accepted update artifact size (250 MiB).
 const MAX_UPDATE_BYTES: usize = 250 * 1024 * 1024;
+
+/// A download with no new data for this long is given up.
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Upper bound for one whole download, however slow the connection.
+const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Executable names inside the release bundles (`cargo build --bin zalom3ui-windows`).
+const LINUX_BINARY_NAMES: &[&str] = &["zalom3ui-windows", "zalom3ui"];
+const WINDOWS_BINARY_NAME: &str = "zalom3ui-windows.exe";
+
+/// CLI flag for the process that starts the new version once the old one has exited.
+pub const RELAUNCH_FLAG: &str = "--relaunch-after-update";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GitHubRelease {
@@ -65,6 +84,34 @@ pub struct ReleaseInfo {
     pub is_portable: bool,
 }
 
+/// How a downloaded update is applied when the user picks "Restart to update".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallMethod {
+    /// Swap the verified executable already extracted to `staged` into `target`, then relaunch.
+    ReplaceExecutable { staged: PathBuf, target: PathBuf },
+    /// Run the verified NSIS installer silently; it closes the daemon and relaunches Zalỏ.
+    SilentInstaller,
+    /// Self-install isn't safe here (`reason` says why): open the download for a manual install.
+    Manual { reason: String },
+}
+
+/// A downloaded (and, when possible, verified and staged) update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedUpdate {
+    /// The downloaded release asset.
+    pub path: PathBuf,
+    pub sha256_verified: bool,
+    pub is_portable: bool,
+    pub method: InstallMethod,
+}
+
+impl PreparedUpdate {
+    /// Whether "Restart to update" installs it without further steps.
+    pub fn installs_automatically(&self) -> bool {
+        !matches!(self.method, InstallMethod::Manual { .. })
+    }
+}
+
 /// UI state machine for the in-app updater (Settings → Account).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpdateState {
@@ -80,9 +127,11 @@ pub enum UpdateState {
     },
     ReadyToInstall {
         version: String,
-        path: PathBuf,
-        sha256_verified: bool,
-        is_portable: bool,
+        update: PreparedUpdate,
+    },
+    /// Swapping the new version in before the app restarts.
+    Installing {
+        version: String,
     },
     Error(String),
 }
@@ -295,28 +344,17 @@ pub async fn check_latest_release(
         .map_err(|e| format!("Update check failed: {e}"))?;
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(ReleaseInfo {
-            tag_name: format!("v{CURRENT_VERSION}"),
-            version: CURRENT_VERSION.to_string(),
-            title: "No GitHub releases published yet".to_string(),
-            notes: String::new(),
-            html_url: format!("https://github.com/{GITHUB_REPO}/releases"),
-            asset_name: None,
-            download_url: None,
-            expected_sha256: None,
-            has_update: false,
-            is_portable: portable,
-        });
+        return Err("No stable GitHub release is available to compare.".to_string());
     }
 
     if !resp.status().is_success() {
-        return Err(format!("GitHub Releases API returned HTTP {}", resp.status()));
+        return Err(format!("Update check failed: GitHub returned HTTP {}", resp.status()));
     }
 
     let release: GitHubRelease = resp
         .json()
         .await
-        .map_err(|e| format!("Invalid GitHub Releases JSON: {e}"))?;
+        .map_err(|e| format!("Update check failed: GitHub sent an unreadable reply ({e})"))?;
 
     let version = release
         .tag_name
@@ -383,8 +421,120 @@ pub async fn check_latest_release(
     })
 }
 
-/// Downloads the selected release asset, enforces SHA-256 verification when published,
-/// and saves it to `%TEMP%/zalom3ui-update/`.
+/// Folder for downloaded updates inside the user's own app data (never the shared temp dir,
+/// where another local user could swap files between verification and installation).
+pub fn updates_dir() -> PathBuf {
+    crate::backend::settings_store::resolve_app_root_dir().join("updates")
+}
+
+fn version_dir(root: &Path, version: &str) -> PathBuf {
+    root.join(sanitize_filename(&format!("v{version}")))
+}
+
+/// Deletes downloaded updates for every version except `keep_version` (all when `None`).
+pub fn prune_updates(keep_version: Option<&str>) {
+    prune_updates_in(&updates_dir(), keep_version);
+}
+
+fn prune_updates_in(root: &Path, keep_version: Option<&str>) {
+    let keep = keep_version.map(|v| version_dir(root, v));
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if keep.as_deref() == Some(path.as_path()) {
+            continue;
+        }
+        let _ = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+    }
+}
+
+fn sha256_file(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+/// Whether `path` already holds a download matching `expected_hex` (so it isn't fetched again).
+fn cached_download_matches(path: &Path, expected_hex: &str) -> bool {
+    sha256_file(path).is_some_and(|actual| actual.eq_ignore_ascii_case(expected_hex.trim()))
+}
+
+/// Writes `bytes` to `path` via a sibling temp file + rename, so a partial write never looks
+/// like a finished download or executable.
+fn write_atomically(path: &Path, bytes: &[u8], executable: bool) -> Result<(), String> {
+    let dir = path.parent().ok_or_else(|| "Update path has no parent folder".to_string())?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("update");
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o755))?;
+        }
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    };
+    #[cfg(not(unix))]
+    let _ = executable;
+    write().map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed writing {}: {e}", path.display())
+    })
+}
+
+/// Downloads `url` into memory. The client's own 30 s limit covers a whole request, too short for
+/// an update on a slow connection, so this one only gives up when no data arrives for `stall`.
+async fn fetch_limited(
+    client: &reqwest::Client,
+    url: url::Url,
+    max_bytes: usize,
+    stall: Duration,
+) -> Result<Vec<u8>, String> {
+    let too_big = || format!("Update asset exceeds {} MiB safety limit", max_bytes / (1024 * 1024));
+    let stalled = |_| "The update download stalled. Check your connection and try again.".to_string();
+    let request = client
+        .get(url)
+        .header("User-Agent", format!("zalom3ui-windows/{CURRENT_VERSION}"))
+        .timeout(DOWNLOAD_TOTAL_TIMEOUT)
+        .send();
+    let mut resp = tokio::time::timeout(stall, request)
+        .await
+        .map_err(stalled)?
+        .map_err(|e| format!("Failed to download update: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Update download returned HTTP {}", resp.status()));
+    }
+    let len = resp.content_length().unwrap_or(0);
+    if len > max_bytes as u64 {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    while let Some(chunk) = tokio::time::timeout(stall, resp.chunk())
+        .await
+        .map_err(stalled)?
+        .map_err(|e| format!("Failed reading update download: {e}"))?
+    {
+        if bytes.len() + chunk.len() > max_bytes {
+            return Err(too_big());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+/// Downloads the selected release asset into `<app data>/updates/v<version>/`, enforcing SHA-256
+/// verification when a checksum is published. A matching earlier download is reused.
+/// Returns the file path and whether its checksum was verified.
 pub async fn download_and_verify_release(
     client: &reqwest::Client,
     info: &ReleaseInfo,
@@ -395,28 +545,23 @@ pub async fn download_and_verify_release(
         .ok_or_else(|| "Release has no downloadable asset for this platform".to_string())?;
     let parsed = validate_release_download_url(url_str)?;
 
-    let resp = client
-        .get(parsed)
-        .header("User-Agent", format!("zalom3ui-windows/{CURRENT_VERSION}"))
-        .send()
-        .await
-        .map_err(|e| format!("Failed to download update: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Update download returned HTTP {}", resp.status()));
-    }
-    if let Some(len) = resp.content_length() {
-        if len as usize > MAX_UPDATE_BYTES {
-            return Err("Update asset exceeds 250 MiB safety limit".to_string());
+    let root = updates_dir();
+    let dir = version_dir(&root, &info.version);
+    let target = dir.join(sanitize_filename(
+        info.asset_name.as_deref().unwrap_or("Zalo-Windows-Setup.exe"),
+    ));
+
+    if let Some(expected) = info.expected_sha256.clone() {
+        let cached = target.clone();
+        let reuse = tokio::task::spawn_blocking(move || cached_download_matches(&cached, &expected))
+            .await
+            .unwrap_or(false);
+        if reuse {
+            return Ok((target, true));
         }
     }
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading update download: {e}"))?;
-    if bytes.len() > MAX_UPDATE_BYTES {
-        return Err("Update asset exceeds 250 MiB safety limit".to_string());
-    }
+    let bytes = fetch_limited(client, parsed, MAX_UPDATE_BYTES, DOWNLOAD_STALL_TIMEOUT).await?;
 
     let sha256_verified = if let Some(expected) = info.expected_sha256.as_deref() {
         verify_sha256_bytes(&bytes, expected)?;
@@ -425,37 +570,472 @@ pub async fn download_and_verify_release(
         false
     };
 
-    let dir = std::env::temp_dir().join("zalom3ui-update");
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create update directory: {e}"))?;
-    let name = sanitize_filename(
-        info.asset_name
-            .as_deref()
-            .unwrap_or("Zalo-Windows-Setup.exe"),
-    );
-    let target = dir.join(name);
-    fs::write(&target, &bytes).map_err(|e| format!("Failed writing update file: {e}"))?;
+    let version = info.version.clone();
+    let path = target.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        prune_updates_in(&root, Some(&version));
+        fs::create_dir_all(path.parent().unwrap_or(&root))
+            .map_err(|e| format!("Failed to create update directory: {e}"))?;
+        write_atomically(&path, &bytes, false)
+    })
+    .await
+    .map_err(|e| format!("Update write task failed: {e}"))??;
 
     Ok((target, sha256_verified))
 }
 
-/// Launches the downloaded installer (or opens the folder containing the portable ZIP).
-pub fn launch_downloaded_update(path: &Path, is_portable: bool) -> Result<String, String> {
+/// Strips the ` (deleted)` suffix Linux adds to `/proc/self/exe` once the file was replaced.
+fn strip_deleted_suffix(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(stripped) => PathBuf::from(stripped),
+        None => exe,
+    }
+}
+
+/// The installed executable's path (still correct after it has been replaced on Linux).
+pub fn installed_exe_path() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .map(strip_deleted_suffix)
+        .map_err(|e| format!("Couldn't locate the Zalỏ executable: {e}"))
+}
+
+/// Why `target` mustn't be replaced in place, if anything.
+fn self_replace_blocker(target: &Path) -> Option<String> {
+    if std::env::var_os("APPIMAGE").is_some() {
+        return Some("AppImage builds can't replace themselves".to_string());
+    }
+    let parent = target.parent()?;
+    let profile = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let in_cargo_target = parent
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "target")
+        && (profile == "debug" || profile == "release" || profile.starts_with("release-"));
+    if in_cargo_target {
+        return Some("Development builds aren't replaced automatically".to_string());
+    }
+    let probe = parent.join(format!(".zalom3ui-write-test-{}", std::process::id()));
+    match fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            None
+        }
+        Err(_) => Some(format!("{} isn't writable", parent.display())),
+    }
+}
+
+/// Extracts the Linux executable from a `zalom3ui-linux-*.tar.gz` bundle into `dest`.
+#[cfg(target_os = "linux")]
+fn extract_linux_binary(archive: &Path, dest: &Path) -> Result<(), String> {
+    let file = fs::File::open(archive).map_err(|e| format!("Couldn't open the update: {e}"))?;
+    let mut bundle = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let entries = bundle
+        .entries()
+        .map_err(|e| format!("The update archive is unreadable: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("The update archive is unreadable: {e}"))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let is_binary = entry
+            .path()
+            .ok()
+            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .is_some_and(|n| LINUX_BINARY_NAMES.contains(&n.as_str()));
+        if !is_binary {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry
+            .take(MAX_UPDATE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Couldn't unpack the update: {e}"))?;
+        if bytes.len() > MAX_UPDATE_BYTES {
+            return Err("Update executable exceeds 250 MiB safety limit".to_string());
+        }
+        if !bytes.starts_with(b"\x7fELF") {
+            return Err("The update bundle's executable isn't a Linux program".to_string());
+        }
+        return write_atomically(dest, &bytes, true);
+    }
+    Err("The update bundle doesn't contain the Zalỏ executable".to_string())
+}
+
+/// Extracts `zalom3ui-windows.exe` from the portable ZIP into `dest`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn extract_windows_exe(archive: &Path, dest: &Path) -> Result<(), String> {
+    let file = fs::File::open(archive).map_err(|e| format!("Couldn't open the update: {e}"))?;
+    let mut zip =
+        zip::ZipArchive::new(file).map_err(|e| format!("The update ZIP is unreadable: {e}"))?;
+    for i in 0..zip.len() {
+        let entry = zip
+            .by_index(i)
+            .map_err(|e| format!("The update ZIP is unreadable: {e}"))?;
+        let is_exe = entry.is_file()
+            && entry
+                .enclosed_name()
+                .and_then(|p| p.file_name().map(|n| n.eq_ignore_ascii_case(WINDOWS_BINARY_NAME)))
+                .unwrap_or(false);
+        if !is_exe {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry
+            .take(MAX_UPDATE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Couldn't unpack the update: {e}"))?;
+        if bytes.len() > MAX_UPDATE_BYTES {
+            return Err("Update executable exceeds 250 MiB safety limit".to_string());
+        }
+        if !bytes.starts_with(b"MZ") {
+            return Err("The update ZIP's executable isn't a Windows program".to_string());
+        }
+        return write_atomically(dest, &bytes, false);
+    }
+    Err(format!("The update ZIP doesn't contain {WINDOWS_BINARY_NAME}"))
+}
+
+/// Decides how a downloaded update will be installed and, for in-place updates, extracts the new
+/// executable next to the download so "Restart to update" only has to swap it in. Blocking.
+pub fn stage_update(path: PathBuf, sha256_verified: bool, is_portable: bool) -> PreparedUpdate {
+    let method = if !sha256_verified {
+        InstallMethod::Manual {
+            reason: "The release has no published checksum, so it can't be installed automatically."
+                .to_string(),
+        }
+    } else if cfg!(windows) && !is_portable {
+        InstallMethod::SilentInstaller
+    } else {
+        stage_executable(&path).unwrap_or_else(|reason| InstallMethod::Manual { reason })
+    };
+    PreparedUpdate { path, sha256_verified, is_portable, method }
+}
+
+fn stage_executable(download: &Path) -> Result<InstallMethod, String> {
+    let target = installed_exe_path()?;
+    if let Some(reason) = self_replace_blocker(&target) {
+        return Err(reason);
+    }
+    let dir = download
+        .parent()
+        .ok_or_else(|| "Update path has no parent folder".to_string())?;
+    let name = download.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    #[cfg(target_os = "linux")]
+    {
+        if !name.ends_with(".tar.gz") {
+            return Err("Only the .tar.gz bundle can be installed automatically.".to_string());
+        }
+        let staged = dir.join(LINUX_BINARY_NAMES[0]);
+        extract_linux_binary(download, &staged)?;
+        Ok(InstallMethod::ReplaceExecutable { staged, target })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if !name.ends_with(".zip") {
+            return Err("Only the portable ZIP can be installed in place.".to_string());
+        }
+        let staged = dir.join(WINDOWS_BINARY_NAME);
+        extract_windows_exe(download, &staged)?;
+        Ok(InstallMethod::ReplaceExecutable { staged, target })
+    }
+}
+
+/// Atomically replaces `target` with a copy of `staged`.
+///
+/// On Unix the copy is renamed over `target`; processes already running the old file keep their
+/// copy. Windows can't overwrite a running executable but can rename it, so the old file moves to
+/// `<target>.old` (removed on the next start by [`cleanup_replaced_executable`]).
+pub fn replace_executable(staged: &Path, target: &Path) -> Result<(), String> {
+    let bytes = fs::read(staged).map_err(|e| format!("Staged update is missing: {e}"))?;
+    let dir = target
+        .parent()
+        .ok_or_else(|| "Executable path has no parent folder".to_string())?;
+    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("zalom3ui");
+    let incoming = dir.join(format!(".{name}.new-{}", std::process::id()));
+    write_atomically(&incoming, &bytes, true)?;
+
+    #[cfg(windows)]
+    {
+        let old = target.with_extension("exe.old");
+        let _ = fs::remove_file(&old);
+        if let Err(e) = fs::rename(target, &old) {
+            let _ = fs::remove_file(&incoming);
+            return Err(format!("Couldn't move the running Zalỏ aside: {e}"));
+        }
+        if let Err(e) = fs::rename(&incoming, target) {
+            let _ = fs::rename(&old, target);
+            let _ = fs::remove_file(&incoming);
+            return Err(format!("Couldn't install the update: {e}"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(&incoming, target).map_err(|e| {
+            let _ = fs::remove_file(&incoming);
+            format!("Couldn't install the update: {e}")
+        })
+    }
+}
+
+/// Removes the `<exe>.old` file a previous in-place Windows update left behind.
+pub fn cleanup_replaced_executable() {
+    #[cfg(windows)]
+    if let Ok(exe) = installed_exe_path() {
+        let _ = fs::remove_file(exe.with_extension("exe.old"));
+    }
+}
+
+/// Installs a prepared update and schedules the relaunch. On success the caller must quit so
+/// the new version can start. [`InstallMethod::Manual`] updates go through
+/// [`open_manual_update`] instead.
+pub fn apply_update(update: &PreparedUpdate) -> Result<(), String> {
+    match &update.method {
+        InstallMethod::ReplaceExecutable { staged, target } => {
+            replace_executable(staged, target)?;
+            crate::backend::daemon::spawn_detached(target, &[RELAUNCH_FLAG])
+                .map_err(|e| format!("Update installed, but Zalỏ couldn't restart: {e}"))
+        }
+        InstallMethod::SilentInstaller => {
+            if !update.path.exists() {
+                return Err("Downloaded installer no longer exists".to_string());
+            }
+            crate::backend::daemon::spawn_detached(&update.path, &["/S"])
+                .map_err(|e| format!("Failed to start the installer: {e}"))
+        }
+        InstallMethod::Manual { .. } => Err("This update has to be installed manually".to_string()),
+    }
+}
+
+/// Opens a download that can't be installed automatically: runs the Windows installer
+/// interactively, or opens the folder holding the Linux bundle / portable ZIP.
+/// Returns a status message and whether the app should quit (so the installer can replace it).
+pub fn open_manual_update(update: &PreparedUpdate) -> Result<(String, bool), String> {
+    let path = &update.path;
     if !path.exists() {
         return Err("Downloaded update file no longer exists".to_string());
     }
-    if is_portable || cfg!(target_os = "linux") {
+    if cfg!(windows) && !update.is_portable {
+        open::that(path).map_err(|e| format!("Failed to launch installer: {e}"))?;
+        Ok((format!("Launched installer: {}", path.display()), true))
+    } else {
         let dir = path.parent().unwrap_or(path);
         open::that(dir).map_err(|e| format!("Failed to open update folder: {e}"))?;
-        Ok(format!("Opened update folder: {}", dir.display()))
-    } else {
-        open::that(path).map_err(|e| format!("Failed to launch installer: {e}"))?;
-        Ok(format!("Launched installer: {}", path.display()))
+        Ok((format!("Opened update folder: {}", dir.display()), false))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-updater-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn downloads_outlast_the_client_timeout_but_not_a_stall_or_the_size_limit() {
+        use axum::{body::Body, routing::get, Router};
+        // Sends 5 chunks of 4 bytes, one every `gap` ms.
+        let drip = |gap: u64| {
+            move || async move {
+                Body::from_stream(futures_util::stream::unfold(0, move |i| async move {
+                    if i == 5 {
+                        return None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(gap)).await;
+                    Some((Ok::<_, std::io::Error>("data"), i + 1))
+                }))
+            }
+        };
+        let app = Router::new().route("/slow", get(drip(100))).route("/stall", get(drip(5_000)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(250))
+            .build()
+            .unwrap();
+        let url = |path: &str| url::Url::parse(&format!("{base}{path}")).unwrap();
+        let stall = Duration::from_secs(1);
+
+        let bytes = fetch_limited(&client, url("/slow"), 1024, stall).await.unwrap();
+        assert_eq!(bytes, b"data".repeat(5));
+        assert!(fetch_limited(&client, url("/slow"), 10, stall).await.unwrap_err().contains("limit"));
+        assert!(fetch_limited(&client, url("/stall"), 1024, stall).await.unwrap_err().contains("stalled"));
+        assert!(fetch_limited(&client, url("/none"), 1024, stall).await.unwrap_err().contains("404"));
+        server.abort();
+    }
+
+    #[test]
+    fn strips_linux_deleted_suffix_from_replaced_exe() {
+        assert_eq!(
+            strip_deleted_suffix(PathBuf::from("/home/u/.local/bin/zalom3ui (deleted)")),
+            PathBuf::from("/home/u/.local/bin/zalom3ui")
+        );
+        assert_eq!(
+            strip_deleted_suffix(PathBuf::from("/home/u/.local/bin/zalom3ui")),
+            PathBuf::from("/home/u/.local/bin/zalom3ui")
+        );
+    }
+
+    #[test]
+    fn refuses_to_replace_cargo_builds_but_allows_user_installs() {
+        let root = scratch_dir("blocker");
+        let dev = root.join("target").join("release-linux");
+        fs::create_dir_all(&dev).unwrap();
+        assert!(self_replace_blocker(&dev.join("zalom3ui-windows")).is_some());
+
+        let bin = root.join(".local").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        assert_eq!(self_replace_blocker(&bin.join("zalom3ui")), None);
+        // The writability probe leaves nothing behind.
+        assert_eq!(fs::read_dir(&bin).unwrap().count(), 0);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).unwrap();
+            let blocked = self_replace_blocker(&bin.join("zalom3ui"));
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(blocked.is_some_and(|r| r.contains("isn't writable")));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_bundle(path: &Path, binary: Option<&[u8]>) {
+        let gz = flate2::write::GzEncoder::new(
+            fs::File::create(path).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let mut builder = tar::Builder::new(gz);
+        let mut add = |name: &str, data: &[u8], mode: u32| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(mode);
+            header.set_cksum();
+            builder.append_data(&mut header, name, data).unwrap();
+        };
+        add("zalom3ui-linux-x86_64/install.sh", b"#!/usr/bin/env bash\n", 0o755);
+        if let Some(bin) = binary {
+            add("zalom3ui-linux-x86_64/zalom3ui-windows", bin, 0o755);
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extracts_the_executable_from_the_linux_bundle() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("tar");
+        let elf = b"\x7fELF\x02\x01\x01 new zalom3ui build".to_vec();
+
+        let good = dir.join("zalom3ui-linux-x86_64.tar.gz");
+        linux_bundle(&good, Some(&elf));
+        let staged = dir.join("zalom3ui-windows");
+        extract_linux_binary(&good, &staged).unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), elf);
+        assert_eq!(fs::metadata(&staged).unwrap().permissions().mode() & 0o777, 0o755);
+
+        let not_elf = dir.join("not-elf.tar.gz");
+        linux_bundle(&not_elf, Some(b"#!/bin/sh\necho hi"));
+        assert!(extract_linux_binary(&not_elf, &dir.join("x")).is_err());
+
+        let missing = dir.join("missing.tar.gz");
+        linux_bundle(&missing, None);
+        assert!(extract_linux_binary(&missing, &dir.join("y")).is_err());
+        assert!(!dir.join("x").exists() && !dir.join("y").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_the_executable_from_the_portable_zip() {
+        use zip::write::SimpleFileOptions;
+        let dir = scratch_dir("zip");
+        let archive = dir.join("zalom3ui-windows-portable.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        zip.start_file("portable.flag", SimpleFileOptions::default()).unwrap();
+        zip.start_file("zalom3ui-windows.exe", SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"MZ\x90\x00 new windows build").unwrap();
+        zip.finish().unwrap();
+
+        let staged = dir.join("zalom3ui-windows.exe");
+        extract_windows_exe(&archive, &staged).unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), b"MZ\x90\x00 new windows build");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaces_the_executable_atomically_while_it_is_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("swap");
+        let target = dir.join("zalom3ui");
+        let staged = dir.join("staged");
+        fs::write(&target, b"old build").unwrap();
+        fs::write(&staged, b"\x7fELF new build").unwrap();
+        // Stands in for the running process mapping the old binary.
+        let mut running = fs::File::open(&target).unwrap();
+
+        replace_executable(&staged, &target).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"\x7fELF new build");
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
+        let mut old = Vec::new();
+        running.read_to_end(&mut old).unwrap();
+        assert_eq!(old, b"old build");
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["staged", "zalom3ui"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prunes_old_downloads_and_reuses_matching_ones() {
+        let root = scratch_dir("prune");
+        let keep = version_dir(&root, "0.2.0");
+        fs::create_dir_all(&keep).unwrap();
+        fs::create_dir_all(version_dir(&root, "0.1.9")).unwrap();
+        fs::write(root.join("stray.tmp"), b"x").unwrap();
+        let asset = keep.join("zalom3ui-linux-x86_64.tar.gz");
+        fs::write(&asset, b"bundle").unwrap();
+
+        prune_updates_in(&root, Some("0.2.0"));
+        let left: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(left, vec![keep.clone()]);
+
+        let mut h = Sha256::new();
+        h.update(b"bundle");
+        let digest = hex::encode(h.finalize());
+        assert!(cached_download_matches(&asset, &digest.to_uppercase()));
+        assert!(!cached_download_matches(&asset, &"0".repeat(64)));
+        assert!(!cached_download_matches(&keep.join("missing"), &digest));
+
+        prune_updates_in(&root, None);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unverified_downloads_are_never_installed_automatically() {
+        let update = stage_update(PathBuf::from("/nonexistent/zalom3ui.tar.gz"), false, false);
+        assert!(!update.installs_automatically());
+        assert!(apply_update(&update).is_err());
+    }
 
     #[test]
     fn semver_comparison_handles_tags_and_prereleases() {

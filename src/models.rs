@@ -39,6 +39,11 @@ impl SessionStatus {
     pub fn connecting_with_saved_session(&self) -> bool {
         self.state == "logging_in" && self.resuming && self.qr_image.is_none()
     }
+
+    /// The core is on its way to another state by itself, so this status goes stale on its own.
+    pub fn is_settling(&self) -> bool {
+        self.state == "starting" || self.connecting_with_saved_session()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -699,6 +704,9 @@ pub struct DesktopSettings {
     pub autostart: bool,
     #[serde(default)]
     pub start_minimized: bool,
+    /// Check GitHub Releases in the background and download new versions automatically.
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
     #[serde(default = "default_true")]
@@ -814,6 +822,7 @@ impl Default for DesktopSettings {
             eco_tray_mode: true,
             autostart: false,
             start_minimized: false,
+            auto_update: true,
             notifications_enabled: true,
             notification_sound: true,
             hide_notification_previews: false,

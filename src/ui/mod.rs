@@ -264,6 +264,8 @@ pub enum Message {
     StatusLoaded(Result<SessionStatus, String>),
     StartQrLogin,
     RetryConnection,
+    /// Re-reads the session status quietly while it is settling.
+    PollStatus,
     ToggleLoginHelp,
     Logout,
     RestartCore,
@@ -609,14 +611,22 @@ pub enum Message {
 
     // In-app GitHub Releases auto-updater
     CheckForUpdates,
-    UpdateChecked(Result<crate::backend::updater::ReleaseInfo, String>),
+    /// Silent background check (shortly after launch, then every 6 hours).
+    AutoCheckForUpdates,
+    UpdateChecked {
+        res: Result<crate::backend::updater::ReleaseInfo, String>,
+        auto: bool,
+    },
     DownloadUpdate,
     UpdateDownloaded {
-        version: String,
-        is_portable: bool,
-        res: Result<(PathBuf, bool), String>,
+        info: Box<crate::backend::updater::ReleaseInfo>,
+        auto: bool,
+        res: Result<crate::backend::updater::PreparedUpdate, String>,
     },
+    /// "Restart to update": install the downloaded version and relaunch.
     LaunchUpdate,
+    UpdateApplied(Result<(), String>),
+    SetAutoUpdate(bool),
 
     // Media cache & misc
     StorageBreakdownLoaded(StorageBreakdown),
@@ -1160,6 +1170,36 @@ impl ZaloApp {
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }));
+
+        // While the saved session reconnects, ask for the status too: a missed `status` event would
+        // otherwise leave the "Reconnecting" screen up until "Retry now" is pressed.
+        self._loops.push(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            if this
+                .update(cx, |app, cx| {
+                    if app.status.is_settling() {
+                        app.dispatch(Message::PollStatus, cx);
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        }));
+
+        // Background update checks: shortly after launch, then every 6 hours.
+        self._loops.push(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(20)).await;
+            loop {
+                if this
+                    .update(cx, |app, cx| app.dispatch(Message::AutoCheckForUpdates, cx))
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(6 * 60 * 60)).await;
             }
         }));
 

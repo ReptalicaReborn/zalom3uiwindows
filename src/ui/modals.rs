@@ -519,7 +519,7 @@ fn contacts(
                 window,
                 cx,
             );
-            let mut c = col().h(px(body_height)).gap(px(12.0)).child(
+            let mut c = col().w_full().gap(px(12.0)).child(
                 row()
                     .gap(px(8.0))
                     .child(div().flex_1().min_w(px(0.0)).child(input))
@@ -636,7 +636,7 @@ fn contacts(
                 "Join group"
             };
             let mut body_col = col()
-                .h(px(body_height))
+                .w_full()
                 .gap(px(12.0))
                 .child(muted(
                     "Paste a Zalo group invite link (https://zalo.me/g/\u{2026})",

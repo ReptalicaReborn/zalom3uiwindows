@@ -14,7 +14,7 @@ use crate::models::{ChatAccent, ThemeMode};
 use crate::ui::icons::{
     svg_icon, svg_raw, ICON_BACK, ICON_CHAT, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLOUD, ICON_CODE,
     ICON_COMPUTER, ICON_COPY, ICON_DELETE, ICON_DOWNLOAD, ICON_EXTRAS, ICON_LOCK, ICON_PALETTE,
-    ICON_PEOPLE, ICON_QR_CODE, ICON_SHIELD, ICON_SYNC, ICON_UNMUTE,
+    ICON_PEOPLE, ICON_QR_CODE, ICON_SHIELD, ICON_SYNC, ICON_UNMUTE, ICON_UPGRADE,
 };
 use crate::ui::motion::{self, Enter};
 use crate::ui::runtime::InputOptions;
@@ -1484,7 +1484,7 @@ fn action_row(
 }
 
 fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> AnyElement {
-    use crate::backend::updater::{is_portable_install, UpdateState, CURRENT_VERSION};
+    use crate::backend::updater::{is_portable_install, InstallMethod, UpdateState, CURRENT_VERSION};
 
     let name = app.status.own_name.clone().unwrap_or_else(|| "Not signed in".to_string());
     let id = app.status.own_id.clone().unwrap_or_else(|| "—".to_string());
@@ -1519,10 +1519,14 @@ fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) ->
         ),
     ];
 
-    let mode_tag = if is_portable_install() { "Portable" } else { "Installer" };
+    let mode_tag = if cfg!(target_os = "linux") { "Linux" } else if is_portable_install() { "Portable" } else { "Installer" };
     let (status_line, notes_opt, update_actions) = match &app.update_state {
         UpdateState::Idle => (
-            format!("Zalỏ v{CURRENT_VERSION} ({mode_tag}) · Checks GitHub Releases with SHA-256 verification"),
+            if app.settings.auto_update {
+                format!("Zalỏ v{CURRENT_VERSION} ({mode_tag}) · Checks for updates automatically")
+            } else {
+                format!("Zalỏ v{CURRENT_VERSION} ({mode_tag}) · Checks stable GitHub releases")
+            },
             None,
             row().gap(px(8.0)).child(small_button(
                 "settings-update-check",
@@ -1567,7 +1571,7 @@ fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) ->
         ),
         UpdateState::Available(info) => {
             let sha_note = if info.expected_sha256.is_some() {
-                "SHA-256 verified"
+                "SHA-256 available"
             } else {
                 "GitHub Releases"
             };
@@ -1601,7 +1605,7 @@ fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) ->
             )
         }
         UpdateState::Downloading { version } => (
-            format!("Downloading v{version} and verifying SHA-256…"),
+            format!("Downloading v{version}…"),
             None,
             row().gap(px(8.0)).child(small_button(
                 "settings-update-dl-busy",
@@ -1614,21 +1618,28 @@ fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) ->
                 cx,
             )),
         ),
-        UpdateState::ReadyToInstall {
-            version,
-            sha256_verified,
-            is_portable,
-            ..
-        } => {
-            let tag = if *sha256_verified { "SHA-256 verified" } else { "Downloaded" };
-            let btn_label = if *is_portable { "Open ZIP folder" } else { "Run installer" };
+        UpdateState::ReadyToInstall { version, update } => {
+            let (line, label) = match &update.method {
+                InstallMethod::Manual { reason } => {
+                    let label = if cfg!(windows) && !update.is_portable {
+                        "Run installer"
+                    } else {
+                        "Open folder"
+                    };
+                    (format!("v{version} downloaded · {reason}"), label)
+                }
+                _ => (
+                    format!("v{version} is ready (SHA-256 verified) · Restart Zalỏ to finish"),
+                    "Restart to update",
+                ),
+            };
             (
-                format!("v{version} ready ({tag})"),
+                line,
                 None,
                 row().gap(px(8.0)).child(small_button(
                     "settings-update-launch",
-                    Some(ICON_DOWNLOAD),
-                    btn_label,
+                    Some(ICON_UPGRADE),
+                    label,
                     ButtonKind::Filled,
                     p,
                     app,
@@ -1637,8 +1648,22 @@ fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) ->
                 )),
             )
         }
+        UpdateState::Installing { version } => (
+            format!("Installing v{version}…"),
+            None,
+            row().gap(px(8.0)).child(small_button(
+                "settings-update-installing",
+                Some(ICON_UPGRADE),
+                "Installing…",
+                ButtonKind::Outlined,
+                p,
+                app,
+                Message::Noop,
+                cx,
+            )),
+        ),
         UpdateState::Error(err) => (
-            format!("Update check failed: {err}"),
+            err.clone(),
             None,
             row().gap(px(8.0)).child(small_button(
                 "settings-update-retry",
@@ -1685,7 +1710,21 @@ fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) ->
         header("Account", p),
         group(items, app, p, cx),
         header("Updates", p),
-        group(vec![Item::Body(update_card.into_any_element())], app, p, cx),
+        group(
+            vec![
+                Item::Body(update_card.into_any_element()),
+                toggle(
+                    "auto-update",
+                    "Download updates automatically",
+                    "Check GitHub in the background and get new versions ready to install",
+                    app.settings.auto_update,
+                    Message::SetAutoUpdate,
+                ),
+            ],
+            app,
+            p,
+            cx,
+        ),
     ])
 }
 

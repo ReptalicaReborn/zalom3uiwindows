@@ -3,8 +3,12 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ['v*.*.*']
   pull_request:
     branches: [main, master]
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -37,13 +41,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run Rust library unit tests
-        run: cargo test --lib
+        run: cargo test --locked --lib
 
       - name: Check Rust binaries
-        run: cargo check --bins
+        run: cargo check --locked --bins
 
       - name: Build Linux release binary
-        run: cargo build --profile release-linux --bin zalom3ui-windows
+        run: cargo build --locked --profile release-linux --bin zalom3ui-windows
 
       - name: Package Linux tarball
         run: |
@@ -92,10 +96,10 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $fxc.DirectoryName
 
       - name: Run Rust library unit tests
-        run: cargo test --lib
+        run: cargo test --locked --lib
 
       - name: Build release binary
-        run: cargo build --release --bin zalom3ui-windows
+        run: cargo build --locked --release --bin zalom3ui-windows
 
       - name: Verify zero VC++ Redistributable DLL dependencies
         shell: pwsh
@@ -155,6 +159,18 @@ jobs:
             SetOutPath "$INSTDIR"
             IfFileExists "$INSTDIR\zalom3ui-windows.exe" 0 +2
               ExecWait '"$INSTDIR\zalom3ui-windows.exe" --quit-daemon'
+            ; The in-app updater starts this installer silently and then closes its window.
+            ; Wait up to 10 s for the old executable to unlock before replacing it.
+            StrCpy $0 0
+            wait_for_exit:
+              ClearErrors
+              Delete "$INSTDIR\zalom3ui-windows.exe"
+              IfErrors 0 install_files
+              IntOp $0 $0 + 1
+              IntCmp $0 50 install_files
+              Sleep 200
+              Goto wait_for_exit
+            install_files:
             File "target\release\zalom3ui-windows.exe"
             WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -171,6 +187,12 @@ jobs:
             WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Zalom3UI" "NoModify" 1
             WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Zalom3UI" "NoRepair" 1
           SectionEnd
+
+          ; Silent installs come from the in-app updater: reopen Zalỏ once the files are in place.
+          Function .onInstSuccess
+            IfSilent 0 +2
+              Exec '"$INSTDIR\zalom3ui-windows.exe"'
+          FunctionEnd
 
           Section "Uninstall"
             IfFileExists "$INSTDIR\zalom3ui-windows.exe" 0 +2
@@ -228,3 +250,57 @@ jobs:
         with:
           name: zalom3ui-windows-sha256sums
           path: SHA256SUMS.txt
+
+  publish:
+    name: Publish stable desktop release
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: [test-linux, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Match stable tag to embedded version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected a stable vX.Y.Z tag matching Cargo.toml ($version)"
+            exit 1
+          fi
+          title=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"].get("metadata", {}).get("release", {}).get("title", ""))')
+          title="${title:-Zalỏ $GITHUB_REF_NAME}"
+          if [[ "$title" != *"$GITHUB_REF_NAME"* ]]; then
+            echo "::error::Release title '$title' in Cargo.toml doesn't mention $GITHUB_REF_NAME"
+            exit 1
+          fi
+          echo "RELEASE_TITLE=$title" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: zalom3ui-*
+          merge-multiple: true
+
+      - name: Verify packages and assemble updater checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          linux=zalom3ui-linux-x86_64.tar.gz
+          sha256sum "$linux" | diff - "$linux.sha256"
+          sha256sum Zalo-Windows-Setup.exe zalom3ui-windows-portable.zip > windows.sha256
+          tr -d '\r' < SHA256SUMS.txt | diff - windows.sha256
+          cat "$linux.sha256" windows.sha256 > SHA256SUMS.txt
+          sha256sum --strict --check SHA256SUMS.txt
+
+      - name: Publish packages to GitHub Releases
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "$RELEASE_TITLE" \
+            zalom3ui-linux-x86_64.tar.gz Zalo-Windows-Setup.exe \
+            zalom3ui-windows-portable.zip SHA256SUMS.txt

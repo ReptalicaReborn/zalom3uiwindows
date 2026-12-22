@@ -1,8 +1,12 @@
 [package]
 name = "zalom3ui-windows"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Zalỏ for Windows — Zero-WebView2 native Rust (GPUI) Material 3 Expressive desktop client powered by the zalom3ui Rust core"
+
+# Title of the GitHub release published for this version (see README, "Publishing desktop updates").
+[package.metadata.release]
+title = "Zalỏ Developer Preview v0.1.1: Threadweaver"
 
 [lib]
 name = "zalom3ui_windows_lib"
@@ -14,8 +18,8 @@ path = "src/main.rs"
 
 [dependencies]
 # Upstream Zalỏ Rust core (in-process EmbeddedCore, no axum/tower inside zalo-server)
-zalo-server = { git = "https://github.com/ReptalicaReborn/zalom3ui.git", rev = "ed35a890a1352fb9e07eedcb8a24ae07e80041cc", default-features = false }
-zalo-proto = { git = "https://github.com/ReptalicaReborn/zalom3ui.git", rev = "ed35a890a1352fb9e07eedcb8a24ae07e80041cc" }
+zalo-server = { git = "https://github.com/ReptalicaReborn/zalom3ui.git", rev = "4d0ea487df5b199f79d656e2aa1b87a45b1e03fa", default-features = false }
+zalo-proto = { git = "https://github.com/ReptalicaReborn/zalom3ui.git", rev = "4d0ea487df5b199f79d656e2aa1b87a45b1e03fa" }
 
 # Native Rust GUI (Zero WebView2): GPUI, Zed's GPU UI framework (Direct3D 11 + DirectWrite on
 # Windows, Vulkan via wgpu on Linux), with gpui-component for text inputs and its motion toolkit.
@@ -70,6 +74,9 @@ tray-icon = "0.19"
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 libc = "0.2"
+# Unpacks the verified `zalom3ui-linux-*.tar.gz` release bundle for in-place self-updates.
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
