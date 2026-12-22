@@ -6,7 +6,7 @@ description = "Zalỏ for Windows — Zero-WebView2 native Rust (GPUI) Material 
 
 # Title of the GitHub release published for this version (see README, "Publishing desktop updates").
 [package.metadata.release]
-title = "Zalỏ Developer Preview v0.1.1: CoreWeaver"
+title = "Zalỏ Developer Preview v0.1.1: Threadweaver"
 
 [lib]
 name = "zalom3ui_windows_lib"
