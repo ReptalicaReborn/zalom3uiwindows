@@ -259,7 +259,7 @@ fn local_minutes_since_midnight() -> u16 {
 
 /// The OS timezone's UTC offset at `unix_secs` (honours `TZ` and DST via `localtime_r`).
 #[cfg(target_os = "linux")]
-fn os_utc_offset_secs(unix_secs: i64) -> i32 {
+pub(crate) fn os_utc_offset_secs(unix_secs: i64) -> i32 {
     let secs = unix_secs as libc::time_t;
     // SAFETY: `tm` is a plain-old-data struct, valid when zero-initialised; `localtime_r` is the
     // thread-safe variant and only writes into the buffer we pass it.
@@ -277,7 +277,7 @@ fn os_utc_offset_secs(unix_secs: i64) -> i32 {
 
 /// The OS timezone's current UTC offset (incl. DST) via `GetTimeZoneInformation`.
 #[cfg(windows)]
-fn os_utc_offset_secs(_unix_secs: i64) -> i32 {
+pub(crate) fn os_utc_offset_secs(_unix_secs: i64) -> i32 {
     /// Win32 `SYSTEMTIME` (8 x WORD).
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
@@ -330,7 +330,7 @@ fn os_utc_offset_secs(_unix_secs: i64) -> i32 {
 
 /// Fallback for platforms without a wired-up local-time API: UTC.
 #[cfg(not(any(target_os = "linux", windows)))]
-fn os_utc_offset_secs(_unix_secs: i64) -> i32 {
+pub(crate) fn os_utc_offset_secs(_unix_secs: i64) -> i32 {
     0
 }
 

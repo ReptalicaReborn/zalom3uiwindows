@@ -1383,7 +1383,11 @@ fn lightbox(
             "Open externally",
             ButtonKind::Outlined,
             &lightbox_outline_palette(p),
-            Message::OpenExternalUrl(url.to_string()),
+            Message::OpenAttachment {
+                url: url.to_string(),
+                name: title.to_string(),
+                ext: None,
+            },
             cx,
         ));
 
