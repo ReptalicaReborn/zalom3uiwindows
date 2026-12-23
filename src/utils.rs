@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::backend::events::os_utc_offset_secs;
 use crate::models::ChatMessage;
 
 /// Messages from the same sender within 5 minutes belong to the same visual bubble group.
@@ -115,40 +116,59 @@ pub fn extract_otp_code(text: &str) -> Option<String> {
     zalo_server::store::extract_otp_code(text)
 }
 
-/// Format an epoch-ms timestamp as `HH:MM` (UTC-offset-free local approx or clean 24h display).
+/// The local UTC offset in seconds (east positive) at a Unix time in seconds.
+type UtcOffset<'a> = &'a dyn Fn(i64) -> i32;
+
+/// Days since 1970-01-01 on the local calendar.
+fn local_day(ts_ms: i64, offset: UtcOffset) -> i64 {
+    let secs = ts_ms.div_euclid(1000);
+    (secs + i64::from(offset(secs))).div_euclid(86_400)
+}
+
+/// Format an epoch-ms timestamp as local 24-hour `HH:MM`.
 pub fn format_clock(ts_ms: i64) -> String {
+    format_clock_at(ts_ms, &os_utc_offset_secs)
+}
+
+fn format_clock_at(ts_ms: i64, offset: UtcOffset) -> String {
     if ts_ms <= 0 {
         return String::new();
     }
     let secs = ts_ms.div_euclid(1000);
-    let (h, m) = local_hm(secs);
+    let sod = (secs + i64::from(offset(secs))).rem_euclid(86_400);
+    let (h, m) = (sod / 3600, (sod % 3600) / 60);
     format!("{h:02}:{m:02}")
 }
 
 /// Compact thread-list timestamp (`HH:MM`, `Yesterday`, or `DD/MM`).
 pub fn format_thread_time(ts_ms: i64, now: i64) -> String {
+    format_thread_time_at(ts_ms, now, &os_utc_offset_secs)
+}
+
+fn format_thread_time_at(ts_ms: i64, now: i64, offset: UtcOffset) -> String {
     if ts_ms <= 0 {
         return String::new();
     }
-    let day_ms = 86_400_000i64;
-    let d_msg = ts_ms.div_euclid(day_ms);
-    let d_now = now.div_euclid(day_ms);
+    let d_msg = local_day(ts_ms, offset);
+    let d_now = local_day(now, offset);
     if d_msg == d_now {
-        format_clock(ts_ms)
+        format_clock_at(ts_ms, offset)
     } else if d_msg + 1 == d_now {
         "Yesterday".to_string()
     } else {
-        let secs = ts_ms.div_euclid(1000);
-        let (_, month, day) = civil_from_days(secs.div_euclid(86_400));
+        let (_, month, day) = civil_from_days(d_msg);
         format!("{day:02}/{month:02}")
     }
 }
 
 /// Format a day divider label (`Today`, `Yesterday`, or `DD/MM/YYYY`).
 pub fn format_day_divider(ts_ms: i64, now: i64) -> String {
-    let day_ms = 86_400_000i64;
-    let d_msg = ts_ms.div_euclid(day_ms);
-    let d_now = now.div_euclid(day_ms);
+    format_day_divider_at(ts_ms, now, &os_utc_offset_secs)
+}
+
+fn format_day_divider_at(ts_ms: i64, now: i64, offset: UtcOffset) -> String {
+    let d_msg = local_day(ts_ms, offset);
+    let d_now = local_day(now, offset);
     if d_msg == d_now {
         "Today".to_string()
     } else if d_msg + 1 == d_now {
@@ -186,12 +206,6 @@ pub fn format_duration_secs(total_secs: u64) -> String {
     }
 }
 
-/// Convert epoch seconds to local (hour, minute) using `localtime_r` on Unix, or UTC fallback.
-fn local_hm(epoch_secs: i64) -> (u32, u32) {
-    let sod = epoch_secs.rem_euclid(86_400) as u32;
-    (sod / 3600, (sod % 3600) / 60)
-}
-
 /// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> (year, month, day)).
 pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -217,7 +231,11 @@ pub struct BubbleGroupFlags {
 
 /// Computes `first_of_run`, `last_of_run`, and `show_day_divider` for every message in chronological order.
 pub fn compute_bubble_grouping(messages: &[ChatMessage]) -> Vec<BubbleGroupFlags> {
-    let day_ms = 86_400_000i64;
+    compute_bubble_grouping_at(messages, &os_utc_offset_secs)
+}
+
+fn compute_bubble_grouping_at(messages: &[ChatMessage], offset: UtcOffset) -> Vec<BubbleGroupFlags> {
+    let days: Vec<i64> = messages.iter().map(|m| local_day(m.ts, offset)).collect();
     let n = messages.len();
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -225,8 +243,7 @@ pub fn compute_bubble_grouping(messages: &[ChatMessage]) -> Vec<BubbleGroupFlags
         let prev = if i > 0 { Some(&messages[i - 1]) } else { None };
         let next = if i + 1 < n { Some(&messages[i + 1]) } else { None };
 
-        let cur_day = cur.ts.div_euclid(day_ms);
-        let show_day_divider = prev.map_or(true, |p| p.ts.div_euclid(day_ms) != cur_day);
+        let show_day_divider = i == 0 || days[i - 1] != days[i];
 
         let same_as_prev = prev.is_some_and(|p| {
             !show_day_divider
@@ -236,7 +253,7 @@ pub fn compute_bubble_grouping(messages: &[ChatMessage]) -> Vec<BubbleGroupFlags
         });
 
         let same_as_next = next.is_some_and(|nx| {
-            nx.ts.div_euclid(day_ms) == cur_day
+            days[i + 1] == days[i]
                 && nx.is_self == cur.is_self
                 && nx.from_id == cur.from_id
                 && (nx.ts - cur.ts).abs() <= GROUP_GAP_MS
@@ -751,6 +768,37 @@ mod tests {
         assert!(!flags[1].first_of_run && flags[1].last_of_run);
         assert!(flags[2].first_of_run && flags[2].last_of_run);
         assert!(flags[3].first_of_run && flags[3].last_of_run);
+    }
+
+    #[test]
+    fn clocks_and_days_follow_the_local_timezone() {
+        let vn = |_: i64| 7 * 3600;
+        // 2023-11-14 22:13:20 UTC is already 05:13 on the 15th in Vietnam.
+        let ts = 1_700_000_000_000i64;
+        let hour = 3_600_000i64;
+        assert_eq!(format_clock_at(ts, &vn), "05:13");
+        assert_eq!(format_clock_at(ts, &|_| -5 * 3600), "17:13");
+
+        // 10 hours later is another UTC day but the same local one.
+        assert_eq!(format_day_divider_at(ts, ts + 10 * hour, &vn), "Today");
+        assert_eq!(format_thread_time_at(ts, ts + 10 * hour, &vn), "05:13");
+        // 6 hours earlier is the same UTC day but the local day before.
+        assert_eq!(format_day_divider_at(ts - 6 * hour, ts, &vn), "Yesterday");
+        assert_eq!(format_thread_time_at(ts, ts + 72 * hour, &vn), "15/11");
+        assert_eq!(format_day_divider_at(ts, ts + 72 * hour, &vn), "15/11/2023");
+    }
+
+    #[test]
+    fn day_dividers_split_at_local_midnight() {
+        let vn = |_: i64| 7 * 3600;
+        let msg = |ts| ChatMessage { from_id: "a".into(), ts, ..Default::default() };
+        let divided = |midnight: i64| {
+            let msgs = [msg(midnight - 60_000), msg(midnight + 60_000)];
+            compute_bubble_grouping_at(&msgs, &vn)[1].show_day_divider
+        };
+        let utc_midnight = 1_700_006_400_000i64;
+        assert!(!divided(utc_midnight)); // 07:00 in Vietnam
+        assert!(divided(utc_midnight - 7 * 3_600_000)); // 00:00 in Vietnam
     }
 
     #[test]

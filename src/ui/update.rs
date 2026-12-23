@@ -4129,6 +4129,32 @@ impl ZaloApp {
                     Message::ActionResult,
                 )
             }
+            Message::OpenAttachment { url, name, ext } => {
+                if !self.attachments_opening.insert(url.clone()) {
+                    return Task::none();
+                }
+                self.show_toast(format!("Opening {name}…"));
+                let downloads = self.backend.downloads.clone();
+                Task::perform(
+                    async move {
+                        let result = match downloads.fetch(&url, &name, ext.as_deref()).await {
+                            Ok(path) => tokio::task::spawn_blocking(move || {
+                                crate::backend::downloads::open_saved(&path)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Couldn't open the file: {e}"))),
+                            Err(err) => Err(err),
+                        };
+                        (url, result)
+                    },
+                    |(url, result)| Message::AttachmentOpened { url, result },
+                )
+            }
+            Message::AttachmentOpened { url, result } => {
+                self.attachments_opening.remove(&url);
+                self.show_toast(result.unwrap_or_else(|err| err));
+                Task::none()
+            }
             Message::OpenHistorySyncModal => {
                 self.active_modal = Some(ActiveModal::HistorySync);
                 let b = self.backend.clone();
