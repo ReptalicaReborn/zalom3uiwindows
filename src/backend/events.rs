@@ -27,7 +27,7 @@ use crate::backend::core_manager::CoreManager;
 use crate::backend::settings_store::NotificationRules;
 use crate::backend::{concealed_chats, notifications, BackendEvent};
 use crate::models::{
-    ConcealedChats, IncomingCall, ServerSettings, SessionStatus, ThreadRef, CALL_RINGS_FOR,
+    ChatMessage, ConcealedChats, IncomingCall, ServerSettings, SessionStatus, ThreadRef, CALL_RINGS_FOR,
 };
 use crate::utils::fold_for_search;
 
@@ -1304,19 +1304,16 @@ fn message_notification<'a>(
         return (title, "New message".to_string());
     }
 
-    let text = msg.get("text").and_then(Value::as_str).unwrap_or("").trim();
-    let mut body = if !text.is_empty() {
-        text.to_string()
-    } else if let Some(kind) = msg.pointer("/attachment/kind").and_then(Value::as_str) {
-        format!("[{kind}]")
-    } else {
-        "Sent a message".to_string()
-    };
+    let message = ChatMessage::from_core(msg);
+    let mut body = message.in_words().trim().to_string();
+    if body.is_empty() {
+        body = "Sent a message".to_string();
+    }
     if let Some(code) = message_otp_code(msg) {
         body = format!("OTP: {code} — {body}");
     }
     let in_group = msg.get("threadKind").and_then(Value::as_str) == Some("group");
-    if let (true, Some(_), Some(sender)) = (in_group, chat, sender) {
+    if let (true, None, Some(_), Some(sender)) = (in_group, message.notice(), chat, sender) {
         body = format!("{sender}: {body}");
     }
     (title, body)
@@ -1964,8 +1961,14 @@ mod tests {
         assert_eq!(told("group", "Family", hi(), true), is("Family", "New message"));
         assert_eq!(told("group", "", hi(), false), is("Lan", "Đi ăn không?"));
         assert_eq!(told("user", "Lan Trần", hi(), false), is("Lan Trần", "Đi ăn không?"));
-        let photo = json!({ "text": "", "attachment": { "kind": "photo" } });
-        assert_eq!(told("group", "Family", photo, false), is("Family", "Lan: [photo]"));
+        for text in ["", "[Photo]"] {
+            let photo = json!({ "text": text, "attachment": { "kind": "photo" } });
+            assert_eq!(told("group", "Family", photo, false), is("Family", "Lan: 📷 Photo"));
+        }
+        let vote = json!({ "attachment": { "kind": "poll", "poll": { "pollId": 7, "question": "Lunch?", "event": "vote" } } });
+        assert_eq!(told("group", "Family", vote, false), is("Family", "Lan updated the poll: Lunch?"));
+        let call = json!({ "attachment": { "kind": "call", "call": { "video": true, "missed": true } } });
+        assert_eq!(told("user", "Lan", call, false), is("Lan", "📞 Missed video call"));
         let code = json!({ "text": "Your code is 123456" });
         assert_eq!(told("user", "Bank", code, false), is("Bank", "OTP: 123456 — Your code is 123456"));
     }

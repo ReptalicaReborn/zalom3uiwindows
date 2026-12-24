@@ -1112,29 +1112,9 @@ fn thread_row(
             )
             .into_any_element()
     } else if let Some(msg) = &thread.last_message {
-        let body = if msg.recalled {
-            "Message recalled".to_string()
-        } else if !msg.text.trim().is_empty() {
-            msg.text.split_whitespace().collect::<Vec<_>>().join(" ")
-        } else if let Some(att) = &msg.attachment {
-            match att.kind.as_deref() {
-                Some("photo") => "📷 Photo".to_string(),
-                Some("video") => "🎬 Video".to_string(),
-                Some("gif") => "GIF".to_string(),
-                Some("sticker") => "Sticker".to_string(),
-                Some("voice") => "🎤 Voice message".to_string(),
-                Some("call") => "📞 Call".to_string(),
-                Some("poll") => "📊 Poll".to_string(),
-                _ => format!(
-                    "📎 {}",
-                    att.title.as_deref().filter(|s| !s.is_empty()).unwrap_or("Attachment")
-                ),
-            }
-        } else {
-            String::new()
-        };
+        let body = msg.preview();
         // Android prefixes the sender only in groups.
-        let line = if !is_group || msg.recalled {
+        let line = if !is_group || msg.recalled || msg.notice().is_some() {
             body
         } else if msg.is_self {
             format!("You: {body}")

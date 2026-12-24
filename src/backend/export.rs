@@ -12,6 +12,7 @@ use zip::{CompressionMethod, ZipWriter};
 
 use crate::backend::core_manager::{sanitize_filename, CoreManager};
 use crate::backend::settings_store::atomic_write_bytes;
+use crate::models::{shown_text, ChatMessage};
 
 const PAGE_LIMIT: usize = 200;
 const MAX_PAGES: usize = 100;
@@ -101,6 +102,9 @@ pub fn format_utc_timestamp(ts_ms: i64) -> String {
 
 /// Who wrote a message.
 fn sender_of(msg: &Value) -> &str {
+    if ChatMessage::from_core(msg).notice().is_some() {
+        return "Zalo";
+    }
     if msg.get("isSelf").and_then(Value::as_bool).unwrap_or(false) {
         return "You";
     }
@@ -110,11 +114,16 @@ fn sender_of(msg: &Value) -> &str {
 
 /// What a message says. `media_files` has the names of the exported files by message.
 fn content_of(msg: &Value, media_files: &HashMap<String, String>) -> String {
-    if msg.get("recalled").and_then(Value::as_bool).unwrap_or(false) {
+    let message = ChatMessage::from_core(msg);
+    if message.recalled {
         return "[Message recalled]".to_string();
     }
+    if let Some(notice) = message.notice() {
+        return notice;
+    }
     let mut parts: Vec<String> = Vec::new();
-    let text = msg.get("text").and_then(Value::as_str).unwrap_or("").trim();
+    let text = shown_text(&message).unwrap_or_default();
+    let text = text.trim();
     if !text.is_empty() {
         parts.push(text.to_string());
     }
@@ -122,7 +131,8 @@ fn content_of(msg: &Value, media_files: &HashMap<String, String>) -> String {
         let field = |name: &str| att.get(name).and_then(Value::as_str).filter(|s| !s.is_empty());
         let kind = field("kind").unwrap_or("attachment");
         let file = msg.get("id").and_then(Value::as_str).and_then(|id| media_files.get(id));
-        parts.push(match file.map(String::as_str).or(field("title")) {
+        let title = field("title").filter(|title| title.trim() != text);
+        parts.push(match file.map(String::as_str).or(title) {
             Some(name) => format!("[{kind}: {name}]"),
             None => format!("[{kind}]"),
         });
@@ -439,6 +449,30 @@ mod tests {
             assert!(html.contains(text), "{text} in {html}");
         }
         assert!(!html.contains("gone"));
+    }
+
+    #[test]
+    fn a_transcript_names_an_attachment_once() {
+        let photo = |id: &str, title: Value| {
+            json!({ "id": id, "fromName": "Lan", "text": "[Photo]", "attachment": { "kind": "photo", "title": title } })
+        };
+        let messages = [
+            json!({ "id": "1", "fromName": "Lan", "text": "[File] a.pdf", "attachment": { "kind": "file", "title": "a.pdf" } }),
+            photo("2", Value::Null),
+            photo("3", json!("At the lake")),
+            json!({ "id": "4", "fromName": "Lan", "text": "", "msgType": "chat.call.feedback" }),
+        ];
+        let lines = |files: &HashMap<String, String>| {
+            let transcript = format_transcript_txt("Lan", "user", "1", &messages, files);
+            transcript.lines().filter_map(|line| Some(line.split_once("UTC] ")?.1.to_string())).collect::<Vec<_>>()
+        };
+        let mut files = HashMap::new();
+        assert_eq!(
+            lines(&files),
+            ["Lan: [file: a.pdf]", "Lan: [photo]", "Lan: At the lake [photo]", "Zalo: Call audio issue?"]
+        );
+        files.insert("3".to_string(), "media/0001-3.jpg".to_string());
+        assert_eq!(lines(&files)[2], "Lan: At the lake [photo: media/0001-3.jpg]");
     }
 
     #[test]

@@ -261,6 +261,8 @@ pub fn compute_bubble_grouping(messages: &[ChatMessage]) -> Vec<BubbleGroupFlags
 
 fn compute_bubble_grouping_at(messages: &[ChatMessage], offset: UtcOffset) -> Vec<BubbleGroupFlags> {
     let days: Vec<i64> = messages.iter().map(|m| local_day(m.ts, offset)).collect();
+    // Those stand between the bubbles.
+    let notices: Vec<bool> = messages.iter().map(|m| m.notice().is_some()).collect();
     let n = messages.len();
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -272,6 +274,8 @@ fn compute_bubble_grouping_at(messages: &[ChatMessage], offset: UtcOffset) -> Ve
 
         let same_as_prev = prev.is_some_and(|p| {
             !show_day_divider
+                && !notices[i]
+                && !notices[i - 1]
                 && p.is_self == cur.is_self
                 && p.from_id == cur.from_id
                 && (cur.ts - p.ts).abs() <= GROUP_GAP_MS
@@ -279,6 +283,8 @@ fn compute_bubble_grouping_at(messages: &[ChatMessage], offset: UtcOffset) -> Ve
 
         let same_as_next = next.is_some_and(|nx| {
             days[i + 1] == days[i]
+                && !notices[i]
+                && !notices[i + 1]
                 && nx.is_self == cur.is_self
                 && nx.from_id == cur.from_id
                 && (nx.ts - cur.ts).abs() <= GROUP_GAP_MS
@@ -916,6 +922,13 @@ mod tests {
         assert!(!flags[1].first_of_run && flags[1].last_of_run);
         assert!(flags[2].first_of_run && flags[2].last_of_run);
         assert!(flags[3].first_of_run && flags[3].last_of_run);
+    }
+
+    #[test]
+    fn a_notice_of_zalo_is_not_part_of_a_run() {
+        let msg = |msg_type: &str| ChatMessage { from_id: "a".into(), msg_type: msg_type.into(), ..Default::default() };
+        let flags = compute_bubble_grouping(&[msg("webchat"), msg("chat.call.feedback"), msg("webchat")]);
+        assert!(flags.iter().all(|flag| flag.first_of_run && flag.last_of_run));
     }
 
     #[test]

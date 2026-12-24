@@ -194,13 +194,7 @@ fn reply_preview(reply: &ChatMessage, p: &M3Palette, motion: Motion, cx: &Contex
     } else {
         reply.from_name.clone()
     };
-    let body = if reply.recalled {
-        "Message recalled".to_string()
-    } else if reply.text.trim().is_empty() {
-        "Attachment".to_string()
-    } else {
-        truncate_chars(&reply.text.replace('\n', " "), 90)
-    };
+    let body = truncate_chars(&reply.preview(), 90);
     div().w_full().px(px(8.0)).pt(px(8.0)).child(
         row()
             .w_full()

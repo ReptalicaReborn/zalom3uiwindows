@@ -27,12 +27,13 @@ use gpui_kit::{
 };
 
 use crate::models::{
-    Attachment, ChatMessage, DeliveryState, Mention, PollDetail, ThreadSummary, QUICK_REACTIONS,
+    effective_attachment_body_text, effective_media_caption, shown_text, Attachment, ChatMessage,
+    DeliveryState, Mention, PollDetail, ThreadSummary, QUICK_REACTIONS,
 };
 use crate::ui::composer;
 use crate::ui::icons::{
     delivery_icon_svg, svg_icon, svg_raw, ICON_BACK, ICON_BOOKMARK, ICON_BROKEN_IMAGE, ICON_CALL,
-    ICON_CHECK_CIRCLE, ICON_CLOSE, ICON_COPY, ICON_DELETE, ICON_DOWNLOAD, ICON_EXPAND_MORE, ICON_FORWARD, ICON_LINK, ICON_MORE_VERT, ICON_PAUSE,
+    ICON_CHECK_CIRCLE, ICON_CLOSE, ICON_COPY, ICON_DELETE, ICON_DOWNLOAD, ICON_EXPAND_MORE, ICON_FORWARD, ICON_INFO, ICON_LINK, ICON_MORE_VERT, ICON_PAUSE,
     ICON_PHOTO, ICON_PIN_OUTLINED, ICON_PLAY, ICON_POLL, ICON_RADIO_UNCHECKED, ICON_RECORD,
     ICON_REMINDER, ICON_REPLY, ICON_SEARCH, ICON_SEND, ICON_TRANSLATE, ICON_UNDO, ICON_VIDEOCAM,
 };
@@ -93,87 +94,6 @@ pub(super) fn can_dock_info(width: f32) -> bool {
 pub enum MessageDisplayItem {
     Single(usize),
     Album(Vec<usize>),
-}
-
-/// Returns the user-authored caption for a frameless photo/GIF/video message, stripping synthetic
-/// `zalo-server` placeholders like `"[Photo]"`, `"[Video]"`, `"[GIF]"`, or local device URIs.
-pub fn effective_media_caption(msg: &ChatMessage) -> Option<String> {
-    if let Some(clean) = zalo_server::types::sanitize_caption(&msg.text) {
-        if !clean.starts_with("[Photo] ")
-            && !clean.starts_with("[Video] ")
-            && !clean.starts_with("[GIF] ")
-        {
-            return Some(clean);
-        }
-    }
-    msg.attachment
-        .as_ref()
-        .filter(|a| matches!(a.kind.as_deref(), Some("photo" | "gif" | "video")))
-        .and_then(|a| a.title.as_deref())
-        .and_then(zalo_server::types::sanitize_caption)
-}
-
-/// Returns the body text to render below a regular (non-frameless) attachment card, suppressing
-/// synthetic `zalo-server` preview labels (`"[Voice message]"`, `"[File]"`, `"[Poll] ..."`,
-/// `"[Link] ..."`, `"[Call] ..."`, etc.) when the rich card itself is already displayed.
-pub fn effective_attachment_body_text(msg: &ChatMessage) -> Option<String> {
-    let trimmed = msg.text.trim_end();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let Some(att) = msg.attachment.as_ref() else {
-        return Some(trimmed.to_string());
-    };
-    let kind = att.kind.as_deref().unwrap_or("");
-    let is_rich_card = matches!(
-        kind,
-        "photo"
-            | "gif"
-            | "video"
-            | "sticker"
-            | "voice"
-            | "file"
-            | "link"
-            | "embed"
-            | "contact"
-            | "location"
-            | "call"
-            | "poll"
-    );
-    if !is_rich_card {
-        return Some(trimmed.to_string());
-    }
-    let clean = zalo_server::types::sanitize_caption(trimmed)?;
-    let synthetic_prefix = match kind {
-        "poll" => clean.starts_with("[Poll] "),
-        "link" | "embed" => clean.starts_with("[Link] "),
-        "file" => clean.starts_with("[File] "),
-        "call" => clean.starts_with("[Call] "),
-        "voice" => clean.starts_with("[Voice"),
-        "location" => clean.starts_with("[Location] "),
-        "contact" => clean.starts_with("[Contact] "),
-        "photo" => clean.starts_with("[Photo] "),
-        "video" => clean.starts_with("[Video] "),
-        "gif" => clean.starts_with("[GIF] "),
-        _ => false,
-    };
-    if synthetic_prefix {
-        return None;
-    }
-    if att.title.as_deref().is_some_and(|t| t.trim() == clean)
-        || att.href.as_deref().is_some_and(|h| h.trim() == clean)
-    {
-        return None;
-    }
-    Some(clean)
-}
-
-/// The text that the bubble of `msg` shows, next to what is attached.
-pub fn shown_text(msg: &ChatMessage) -> Option<String> {
-    match msg.attachment.as_ref().and_then(|a| a.kind.as_deref()) {
-        Some("photo" | "gif" | "video") => effective_media_caption(msg),
-        _ => effective_attachment_body_text(msg),
-    }
 }
 
 /// What "Copy" copies: the text, or the address of a link without one.
@@ -1799,7 +1719,9 @@ fn view_message_item(
     }
 
     let mut line = div().flex().flex_row().items_end().w_full();
-    if is_self {
+    if msg.notice().is_some() {
+        line = line.justify_center().child(bubble_col);
+    } else if is_self {
         line = line.child(spacer()).child(bubble_col);
     } else {
         if is_group {
@@ -2261,6 +2183,24 @@ fn bubble(
                 .child(card),
         )
         .into_any_element();
+    }
+
+    if let Some(notice) = msg.notice() {
+        let of_poll = msg.attachment.as_ref().is_some_and(|att| att.poll.is_some());
+        let line = row()
+            .max_w(px(max_bubble))
+            .min_w(px(0.0))
+            .gap(px(6.0))
+            .px(px(12.0))
+            .py(px(5.0))
+            .child(svg_icon(if of_poll { ICON_POLL } else { ICON_INFO }, 14.0, p.on_surface_variant).flex_none())
+            .child(
+                ty::label_medium(format!("{notice} · {}", format_clock(msg.ts)))
+                    .min_w(px(0.0))
+                    .text_color(p.on_surface_variant),
+            );
+        let bg = with_alpha(p.surface_container_high, 0.92);
+        return apply_bubble_card(line, bg, Radius::all(14.0), match_state, p).into_any_element();
     }
 
     // Stickers stand alone, with the time under them.
@@ -2933,7 +2873,7 @@ fn focused_message_overlay(
                 Message::OpenReminderModal {
                     thread_key: thread.key(),
                     thread_name: thread.name.clone(),
-                    text: msg.text.clone(),
+                    text: msg.in_words(),
                 },
                 p,
                 motion,
@@ -3611,15 +3551,7 @@ fn view_attachment(
             let call = att.call.as_ref();
             let video = call.is_some_and(|c| c.video);
             let missed = call.is_some_and(|c| c.missed);
-            let outgoing = call.map_or(msg.is_self, |c| c.outgoing || msg.is_self);
-            let label = match (video, missed, outgoing) {
-                (true, true, _) => "Missed video call",
-                (false, true, _) => "Missed voice call",
-                (true, false, true) => "Outgoing video call",
-                (true, false, false) => "Incoming video call",
-                (false, false, true) => "Outgoing voice call",
-                (false, false, false) => "Incoming voice call",
-            };
+            let label = att.call_label(msg.is_self);
             let tint = if missed { p.error } else { fg };
             let call_icon = if video { ICON_VIDEOCAM } else { ICON_CALL };
 
@@ -3686,18 +3618,6 @@ fn view_attachment(
 
         "poll" => {
             if let Some(pref) = &att.poll {
-                if pref.event.is_some() {
-                    // Somebody voted or closed it. The poll itself is further up.
-                    return row()
-                        .gap(px(6.0))
-                        .child(svg_icon(ICON_POLL, 18.0, fg))
-                        .child(
-                            ty::body_medium(format!("Poll updated: {}", pref.question))
-                                .min_w(px(0.0))
-                                .text_color(fg),
-                        )
-                        .into_any_element();
-                }
                 if let Some(detail) = app.polls.get(&pref.poll_id) {
                     return view_poll_card(app, detail, fg, p, motion, window, cx);
                 }

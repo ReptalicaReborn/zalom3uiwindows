@@ -3312,7 +3312,7 @@ impl ZaloApp {
                         msg_id: r.id.clone(),
                         from_id: r.from_id.clone(),
                         from_name: r.from_name.clone(),
-                        text: r.text.clone(),
+                        text: r.in_words(),
                     }),
                     mentions: mentions
                         .iter()
@@ -3919,6 +3919,7 @@ impl ZaloApp {
                     self.settings.saved_messages.insert(
                         0,
                         SavedMessage {
+                            text: msg.in_words(),
                             id: msg.id,
                             thread_key,
                             thread_name,
@@ -3927,7 +3928,6 @@ impl ZaloApp {
                             } else {
                                 msg.from_name
                             },
-                            text: msg.text,
                             ts: msg.ts,
                             saved_at: now_ms(),
                         },
