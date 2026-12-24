@@ -12,9 +12,9 @@ use serde_json::{json, Map, Value};
 use tokio::sync::{broadcast, Notify};
 
 use crate::backend::core_manager::CoreManager;
-use crate::backend::events::{show_desktop_notification, PresenceState};
+use crate::backend::events::PresenceState;
 use crate::backend::settings_store::atomic_write_bytes;
-use crate::backend::BackendEvent;
+use crate::backend::{notifications, BackendEvent};
 use crate::models::ThreadRef;
 
 fn now_ms() -> i64 {
@@ -305,9 +305,14 @@ pub async fn process_scheduled_due(
     delivery
 }
 
+/// A text of a scheduled message or a reminder, if it has that.
+fn field<'a>(item: &'a Value, name: &str) -> Option<&'a str> {
+    item.get(name).and_then(Value::as_str).filter(|text| !text.is_empty())
+}
+
 /// The chat that a scheduled message is for.
 fn chat_of(item: &Value) -> ThreadRef {
-    let field = |name: &str| item.get(name).and_then(Value::as_str).unwrap_or("");
+    let field = |name: &str| field(item, name).unwrap_or("");
     let kind = match (field("threadKind"), field("kind")) {
         ("", "") => "user",
         ("", kind) | (kind, _) => kind,
@@ -347,23 +352,29 @@ fn fire_due_reminders(
     current_ms: i64,
 ) {
     for rem in store.due_reminders(current_ms) {
-        let (title, body) = reminder_notice(&rem, presence);
+        let (title, body, chat) = reminder_notice(&rem, presence);
         // Before the toast, which makes a window fetch the list again.
         let _ = store.reminders_remove(item_id(&rem));
-        show_desktop_notification(title, body);
+        notifications::show(title, body, chat, event_tx);
         let _ = event_tx.send(BackendEvent::Toast(format!("Reminder: {title} — {body}")));
     }
 }
 
-/// Title and text of a reminder. One of a chat that is hidden in Zalo doesn't tell which.
-fn reminder_notice<'a>(reminder: &'a Value, presence: &PresenceState) -> (&'a str, &'a str) {
-    let field = |name: &str| reminder.get(name).and_then(Value::as_str).filter(|s| !s.is_empty());
-    if field("threadKey").is_some_and(|chat| presence.conceals(chat)) {
-        return ("Zalỏ Reminder", "You set this reminder in a hidden chat");
+/// Title and text of a reminder, and its chat. One of a chat that is hidden in Zalo doesn't tell
+/// which.
+fn reminder_notice<'a>(
+    reminder: &'a Value,
+    presence: &PresenceState,
+) -> (&'a str, &'a str, Option<ThreadRef>) {
+    let field = |name: &str| field(reminder, name);
+    let chat = field("threadKey").and_then(ThreadRef::from_key);
+    if chat.as_ref().is_some_and(|chat| presence.conceals(&chat.key())) {
+        return ("Zalỏ Reminder", "You set this reminder in a hidden chat", None);
     }
     (
         field("title").or(field("threadName")).unwrap_or("Zalỏ Reminder"),
         field("text").or(field("body")).or(field("note")).unwrap_or("Scheduled reminder"),
+        chat,
     )
 }
 
@@ -373,19 +384,23 @@ fn announce_given_up(
     presence: &PresenceState,
     event_tx: &broadcast::Sender<BackendEvent>,
 ) {
-    let title = given_up_notice(message, presence);
-    let reason = message.get("lastError").and_then(Value::as_str).unwrap_or("").trim();
-    show_desktop_notification(&title, reason);
+    let (title, chat) = given_up_notice(message, presence);
+    let reason = field(message, "lastError").unwrap_or("").trim();
+    notifications::show(&title, reason, chat, event_tx);
     let _ = event_tx.send(BackendEvent::Toast(format!("{title}: {reason}")));
 }
 
-fn given_up_notice(message: &Value, presence: &PresenceState) -> String {
-    let to = match message.get("threadName").and_then(Value::as_str).unwrap_or("").trim() {
-        _ if presence.conceals(&chat_of(message).key()) => " to a hidden chat".to_string(),
+/// What to say, and about which chat. A hidden one isn't told.
+fn given_up_notice(message: &Value, presence: &PresenceState) -> (String, Option<ThreadRef>) {
+    let chat = chat_of(message);
+    let hidden = presence.conceals(&chat.key());
+    let to = match field(message, "threadName").unwrap_or("").trim() {
+        _ if hidden => " to a hidden chat".to_string(),
         "" => String::new(),
         name => format!(" to {name}"),
     };
-    format!("Your scheduled message{to} wasn't sent")
+    let known = !hidden && !chat.id.is_empty();
+    (format!("Your scheduled message{to} wasn't sent"), known.then_some(chat))
 }
 
 /// Longest single sleep: bounds the damage of wall-clock jumps (suspend/resume, NTP steps).
@@ -510,7 +525,6 @@ pub fn spawn_scheduler_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::events::SHOWN_NOTIFICATIONS;
     use crate::backend::settings_store::SettingsStore;
     use crate::backend::stand_in_core::StandInCore;
     use crate::models::{ConcealedChats, ConcealedList};
@@ -602,16 +616,16 @@ mod tests {
             announce_given_up(&message, &presence, &event_tx);
         }
 
+        let open = Some(ThreadRef::new("user", "2"));
         let expected = [
-            ("Zalỏ Reminder", "You set this reminder in a hidden chat"),
-            ("Minh", "the ring"),
-            ("Your scheduled message to a hidden chat wasn't sent", "Blocked"),
-            ("Your scheduled message to Lan wasn't sent", "Blocked"),
+            ("Zalỏ Reminder", "You set this reminder in a hidden chat", None),
+            ("Minh", "the ring", open.clone()),
+            ("Your scheduled message to a hidden chat wasn't sent", "Blocked", None),
+            ("Your scheduled message to Lan wasn't sent", "Blocked", open),
         ];
-        let shown = SHOWN_NOTIFICATIONS.take();
-        let shown: Vec<_> = shown.iter().map(|(title, body)| (title.as_str(), body.as_str())).collect();
-        assert_eq!(shown, expected);
-        for (title, body) in expected {
+        let expected = expected.map(|(title, body, chat)| (title.to_string(), body.to_string(), chat));
+        assert_eq!(notifications::SHOWN.take(), expected);
+        for (title, body, _) in &expected {
             let Ok(BackendEvent::Toast(text)) = event_rx.try_recv() else { panic!("no toast") };
             assert!(text.contains(title) && text.contains(body), "{text}");
         }

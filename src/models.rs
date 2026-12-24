@@ -67,6 +67,12 @@ impl ThreadRef {
     pub fn key(&self) -> String {
         format!("{}:{}", self.kind, self.id)
     }
+
+    /// The chat with this [`Self::key`].
+    pub fn from_key(key: &str) -> Option<Self> {
+        let (kind, id) = key.split_once(':')?;
+        Some(Self::new(kind, id))
+    }
 }
 
 /// The chats that the user hid in Zalo, which lists them only for a PIN. Nothing may tell of them

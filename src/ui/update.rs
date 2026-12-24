@@ -2302,6 +2302,19 @@ impl ZaloApp {
                         ),
                     ])
                 }
+                BackendEvent::NotificationClicked { chat } => {
+                    // What the daemon knows of the hidden chats came before this, on another way.
+                    let mut tasks = vec![self.follow_concealed_chats(), self.show_window_from_tray()];
+                    if let Some(chat) = chat {
+                        // The chat would open behind these.
+                        self.settings_open = false;
+                        self.active_modal = None;
+                        self.list_menu_open = false;
+                        self.thread_menu_open = None;
+                        tasks.push(Task::done(Message::SelectThread(chat)));
+                    }
+                    Task::batch(tasks)
+                }
                 BackendEvent::ActivateWindow { .. } => self.show_window_from_tray(),
                 BackendEvent::SettingsSynced(next) => {
                     self.adopt_settings(next);
@@ -2981,17 +2994,11 @@ impl ZaloApp {
                                         oldest_returned_ts == Some(b.saturating_sub(1))
                                     });
                                 if same_ms_overflow {
-                                    if let Some((kind, id)) = key.split_once(':') {
+                                    if let Some(chat) = ThreadRef::from_key(&key) {
                                         let fallback_before =
                                             requested_before.map(|b| b.saturating_sub(1));
                                         self.loading_older_threads.insert(key.clone());
-                                        tasks.push(self.fetch_messages_task(
-                                            ThreadRef {
-                                                kind: kind.to_string(),
-                                                id: id.to_string(),
-                                            },
-                                            fallback_before,
-                                        ));
+                                        tasks.push(self.fetch_messages_task(chat, fallback_before));
                                     }
                                 } else {
                                     self.no_more_history_threads.insert(key.clone());

@@ -10523,6 +10523,7 @@ dependencies = [
  "symphonia",
  "tar",
  "tauri-winres",
+ "tauri-winrt-notification",
  "tokio",
  "tokio-tungstenite",
  "tracing",
@@ -10534,6 +10535,7 @@ dependencies = [
  "winreg 0.52.0",
  "zalo-proto",
  "zalo-server",
+ "zbus 5.19.0",
  "zip",
 ]
 

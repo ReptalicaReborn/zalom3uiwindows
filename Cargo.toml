@@ -43,7 +43,6 @@ symphonia = { version = "0.5", default-features = false, features = ["aac", "iso
 # Native desktop OS integration (System tray, file dialogs, clipboard text/image, toast notifications, links)
 rfd = "0.15"
 arboard = "3.4"
-notify-rust = "4"
 open = "5"
 dirs = "5"
 
@@ -75,6 +74,8 @@ single-instance = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+# Notifications, over D-Bus (the same version ksni uses).
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 libc = "0.2"
 # Maps the installed emoji font (GPUI maps fonts with the same version).
 memmap2 = "0.9"
@@ -84,10 +85,14 @@ tar = { version = "0.4", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
+tauri-winrt-notification = "0.8"
 # Windows Hello for the app lock (UserConsentVerifier) + Media Foundation webcam capture for
 # video calls. The same `windows` / `raw-window-handle` versions GPUI already builds.
 windows = { version = "0.62", features = ["Foundation", "Security_Credentials_UI", "Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Time", "Win32_System_WinRT"] }
 windows-future = "0.3"
+
+[target.'cfg(not(any(windows, target_os = "linux")))'.dependencies]
+notify-rust = "4"
 
 [target.'cfg(windows)'.build-dependencies]
 tauri-winres = "0.3"

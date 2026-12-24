@@ -481,6 +481,31 @@ async fn no_chat_is_shown_before_it_is_known_which_are_hidden() {
 }
 
 #[tokio::test]
+async fn a_click_on_a_notification_opens_its_chat() {
+    let mut rig = with_hidden_chats(lan_and_minh(), &["user:222"]).await;
+    let click = |chat| Message::Backend(BackendEvent::NotificationClicked { chat });
+    // A window that just opened may not have looked yet which chats are hidden.
+    rig.app.concealed = ConcealedChats::Unknown;
+    rig.app.settings_open = true;
+    rig.app.hidden_to_tray = true;
+    let effects = rig.send(click(Some(user("111")))).await;
+    assert!(effects.iter().any(|effect| matches!(effect, Effect::ShowWindow)));
+    assert_eq!(rig.app.active_thread, Some(user("111")));
+    assert!(!rig.app.settings_open && !rig.app.hidden_to_tray);
+
+    // Hidden after its notification was shown.
+    rig.send(click(Some(user("222")))).await;
+    assert!(rig.asks_for_the_pin());
+    rig.enter_pin("7193").await;
+    assert_eq!(rig.app.active_thread, Some(user("222")));
+
+    // That of a hidden chat doesn't say which one it is.
+    rig.app.settings_open = true;
+    rig.send(click(None)).await;
+    assert!(rig.app.settings_open);
+}
+
+#[tokio::test]
 async fn an_older_background_service_does_not_know_of_hidden_chats() {
     let mut rig = Rig::new().await;
     rig.app.concealed = ConcealedChats::Unknown;

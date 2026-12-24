@@ -606,6 +606,7 @@ fn map_daemon_push(push: DaemonPush) -> Result<BackendEvent, ConcealedChats> {
         DaemonPush::ActivateWindow { wake_call_id } => {
             BackendEvent::ActivateWindow { wake_call_id }
         }
+        DaemonPush::NotificationClicked { chat } => BackendEvent::NotificationClicked { chat },
         DaemonPush::SettingsChanged { settings } => BackendEvent::SettingsSynced(settings),
         DaemonPush::Resync => BackendEvent::Resync,
         DaemonPush::Quit => BackendEvent::DaemonQuit,

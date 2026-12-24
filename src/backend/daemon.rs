@@ -27,6 +27,7 @@ use crate::backend::scheduler::{spawn_scheduler_loop, SchedulerStore};
 use crate::backend::settings_store::{resolve_app_root_dir, SettingsStore};
 use crate::backend::tray::{spawn_exit_watchdog, spawn_system_tray, TrayCommand, TrayHandle};
 use crate::backend::BackendEvent;
+use crate::models::ThreadRef;
 
 /// Timeout used when probing an existing daemon over `127.0.0.1`.
 const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_millis(350);
@@ -649,6 +650,9 @@ pub fn run_daemon_main(root_dir: Option<PathBuf>) -> Result<(), String> {
                         Ok(BackendEvent::IncomingCallWake { call_id, .. }) => {
                             activate_or_spawn_gui(&ipc_state_sup, Some(call_id));
                         }
+                        Ok(BackendEvent::NotificationClicked { chat }) => {
+                            open_from_notification(&ipc_state_sup, chat);
+                        }
                         Ok(BackendEvent::ZaloRaw(_)) => {
                             notify_tray_update(&tray_update_tx, main_thread_id, &ipc_state_sup);
                         }
@@ -723,10 +727,23 @@ fn activate_gui(state: &DaemonIpcState, wake_call_id: Option<String>) -> bool {
 }
 
 fn activate_or_spawn_gui(state: &DaemonIpcState, wake_call_id: Option<String>) {
-    if activate_gui(state, wake_call_id.clone()) {
-        return;
+    if !activate_gui(state, wake_call_id.clone()) {
+        spawn_gui(wake_call_id.as_deref());
     }
-    if let Err(err) = spawn_gui_process(wake_call_id.as_deref()) {
+}
+
+/// Shows the window, on the chat that a clicked notification was about.
+fn open_from_notification(state: &DaemonIpcState, chat: Option<ThreadRef>) {
+    if let Some(gui_pid) = state.open_gui_pid() {
+        allow_set_foreground_window(gui_pid);
+    }
+    if !state.notification_clicked(chat) {
+        spawn_gui(None);
+    }
+}
+
+fn spawn_gui(wake_call_id: Option<&str>) {
+    if let Err(err) = spawn_gui_process(wake_call_id) {
         tracing::error!("Daemon failed to spawn GUI process: {err}");
     }
 }

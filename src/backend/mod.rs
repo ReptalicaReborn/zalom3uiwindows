@@ -16,6 +16,7 @@ pub mod downloads;
 pub mod events;
 pub mod export;
 pub mod media_cache;
+pub mod notifications;
 pub mod relay;
 pub mod scheduler;
 pub mod settings_store;
@@ -69,6 +70,10 @@ pub enum BackendEvent {
     CallCameraFailed(String),
     TrayAction(tray::TrayCommand),
     Toast(String),
+    /// A notification was clicked, about `chat` unless that is hidden.
+    NotificationClicked {
+        chat: Option<ThreadRef>,
+    },
     /// Daemon asked this GUI window to raise/focus itself (optionally waking an incoming call).
     ActivateWindow {
         wake_call_id: Option<String>,

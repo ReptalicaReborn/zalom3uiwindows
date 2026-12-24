@@ -4,7 +4,7 @@
 //! Broadcasts raw JSON events via `tokio::sync::broadcast::Sender<BackendEvent>`,
 //! maintains active presence and unread counts, enforces notification rules
 //! (quiet hours, VIPs, keyword and mention alerts, hidden chats, official accounts),
-//! extracts OTP codes, fires native desktop notifications via `notify-rust`,
+//! extracts OTP codes, shows notifications,
 //! and emits wake events on incoming calls.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -23,11 +23,12 @@ use tokio_tungstenite::tungstenite::http::{header, HeaderValue};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use zalo_server::embedded::EventPoll;
 
-use crate::backend::concealed_chats;
 use crate::backend::core_manager::CoreManager;
 use crate::backend::settings_store::NotificationRules;
-use crate::backend::BackendEvent;
-use crate::models::{ConcealedChats, IncomingCall, ServerSettings, SessionStatus, CALL_RINGS_FOR};
+use crate::backend::{concealed_chats, notifications, BackendEvent};
+use crate::models::{
+    ConcealedChats, IncomingCall, ServerSettings, SessionStatus, ThreadRef, CALL_RINGS_FOR,
+};
 use crate::utils::fold_for_search;
 
 /// Extracts a 4–8 digit verification / OTP code from message text using the exact
@@ -836,63 +837,6 @@ pub fn play_notification_chime() {
         });
 }
 
-/// Fires a native OS notification via `notify-rust`, gracefully ignoring errors
-/// on headless Linux / CI environments where no DBus notification daemon exists.
-#[cfg(not(test))]
-pub fn show_desktop_notification(title: &str, body: &str) {
-    let title = title.to_string();
-    let body = body.to_string();
-    // Spawn blocking so a slow or absent DBus daemon never stalls the Tokio event loop.
-    let _ = tokio::task::spawn_blocking(move || {
-        let mut notification = notify_rust::Notification::new();
-        notification.appname("Zalỏ").summary(&title).body(&body);
-        #[cfg(windows)]
-        if let Some(app_id) = notification_app_id() {
-            notification.app_id(app_id);
-        }
-        let _ = notification.show();
-    });
-}
-
-/// The id under which Windows knows the name and picture to put on this app's notifications. For an
-/// app without one, notify-rust takes that of PowerShell.
-#[cfg(all(windows, not(test)))]
-fn notification_app_id() -> Option<&'static str> {
-    const APP_ID: &str = "com.zalom3ui.windows";
-    static REGISTERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let register = || -> std::io::Result<()> {
-        let path = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
-        let current_user = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-        let (key, _) = current_user.create_subkey(path)?;
-        key.set_value("DisplayName", &"Zalỏ")?;
-        // It works without the picture, too.
-        let picture = crate::backend::settings_store::resolve_app_root_dir().join("notification.png");
-        if std::fs::write(&picture, include_bytes!("../../icons/icon.png")).is_ok() {
-            key.set_value("IconUri", &picture.as_os_str())?;
-        }
-        Ok(())
-    };
-    let registered = REGISTERED.get_or_init(|| match register() {
-        Ok(()) => true,
-        Err(err) => {
-            tracing::warn!("Couldn't register the app's name for notifications: {err}");
-            false
-        }
-    });
-    registered.then_some(APP_ID)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Title and text of the notifications a test would have shown.
-    pub static SHOWN_NOTIFICATIONS: std::cell::RefCell<Vec<(String, String)>> = Default::default();
-}
-
-#[cfg(test)]
-pub fn show_desktop_notification(title: &str, body: &str) {
-    SHOWN_NOTIFICATIONS.with_borrow_mut(|shown| shown.push((title.to_string(), body.to_string())));
-}
-
 /// Spawns the resident Tokio task that follows the events of the core the settings name, in this
 /// process or on a remote server, broadcasts them to subscribers, maintains presence/unread
 /// counts, fires native notifications, and emits wake events on incoming calls.
@@ -1190,7 +1134,7 @@ impl EventSink {
     }
 
     fn notify_about_message(&self, payload: &Value, official: bool) {
-        handle_message_event(&self.core_mgr, &self.presence, payload, official);
+        handle_message_event(&self.core_mgr, &self.presence, &self.event_tx, payload, official);
     }
 }
 
@@ -1270,6 +1214,7 @@ fn unread_update_for(val: &Value) -> UnreadUpdate<'_> {
 fn handle_message_event(
     core_mgr: &CoreManager,
     presence: &PresenceState,
+    event_tx: &broadcast::Sender<BackendEvent>,
     payload: &Value,
     is_oa: bool,
 ) {
@@ -1327,12 +1272,14 @@ fn handle_message_event(
         return;
     }
 
-    let (title, body) = if presence.conceals(&thread_key(thread_kind, thread_id)) {
-        ("Zalỏ", "You have a new message".to_string())
+    let chat = ThreadRef::new(thread_kind, thread_id);
+    if presence.conceals(&chat.key()) {
+        notifications::show("Zalỏ", "You have a new message", None, event_tx);
     } else {
-        message_notification(payload, msg, core_mgr.settings().hide_notification_previews())
-    };
-    show_desktop_notification(title, &body);
+        let hide_preview = core_mgr.settings().hide_notification_previews();
+        let (title, body) = message_notification(payload, msg, hide_preview);
+        notifications::show(title, &body, Some(chat), event_tx);
+    }
 
     if core_mgr.settings().notification_sound() {
         play_notification_chime();
@@ -1392,7 +1339,7 @@ fn handle_call_event(
     }
     if core_mgr.settings().notification_rules_cached().notify_on_calls {
         let (title, body) = call_notification(&call);
-        show_desktop_notification(&title, body);
+        notifications::show(&title, body, None, event_tx);
     }
 }
 
@@ -1906,9 +1853,10 @@ mod tests {
                 },
             });
             sink.handle(&message.to_string());
-            SHOWN_NOTIFICATIONS.take()
+            notifications::SHOWN.take()
         };
-        let notice = [("Zalỏ".to_string(), "You have a new message".to_string())];
+        // Nor by what a click on the notification opens.
+        let notice = [("Zalỏ".to_string(), "You have a new message".to_string(), None)];
         sink.presence.set_window_focused(false);
 
         // As long as it isn't known which chats are hidden, it may be any.
@@ -1917,7 +1865,8 @@ mod tests {
         let list = ConcealedList { chats: ["group:g1".to_string()].into(), ..Default::default() };
         sink.presence.set_concealed(ConcealedChats::Known(list));
         assert_eq!(shown("g1"), notice);
-        assert_eq!(shown("g2")[0].0, "Surprise party");
+        let (title, _, chat) = shown("g2").remove(0);
+        assert_eq!((title.as_str(), chat), ("Surprise party", Some(ThreadRef::new("group", "g2"))));
 
         sink.presence.set_concealed(ConcealedChats::Unavailable);
         assert_eq!(shown("g1")[0].0, "Surprise party");
