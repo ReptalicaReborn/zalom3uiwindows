@@ -5727,6 +5727,11 @@ mod reaction_tests {
             reaction_request_payload("heart", true),
             json!({ "reaction": "heart", "custom": true })
         );
+        // "cry" is zalo-server's preset key for 😭.
+        assert_eq!(
+            reaction_request_payload("cry", false),
+            json!({ "reaction": "cry" })
+        );
     }
 
     #[test]
