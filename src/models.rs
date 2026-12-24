@@ -896,7 +896,7 @@ pub const QUICK_REACTIONS: [(&str, &str); 6] = [
     ("like", "👍"),
     ("haha", "😆"),
     ("wow", "😮"),
-    ("sad", "😭"),
+    ("cry", "😭"),
     ("angry", "😡"),
 ];
 
