@@ -878,6 +878,8 @@ pub struct ZaloApp {
     pub active_thread: Option<ThreadRef>,
     pub messages_by_thread: HashMap<String, Vec<ChatMessage>>,
     pub loading_older_threads: HashSet<String>,
+    /// Chats that show no messages because they couldn't be loaded.
+    pub chats_not_loaded: HashSet<String>,
     pub no_more_history_threads: HashSet<String>,
     pub polls: HashMap<i64, PollDetail>,
     pub poll_new_option: HashMap<i64, String>,
@@ -994,6 +996,11 @@ pub struct ZaloApp {
     /// Set when older messages were prepended to the active thread so `chat_list` splices at `0..0`
     /// and shifts the scroll anchor instead of jumping back to row 0.
     pub chat_list_prepended: std::cell::Cell<bool>,
+    /// The suggestions shown over the message box: the text there that they are for, and what Enter
+    /// picks of them.
+    pub suggested: std::cell::RefCell<Option<(String, Option<Message>)>>,
+    /// The text in the message box for which the user closed them.
+    pub suggestions_closed_for: Option<String>,
     /// True while the active chat's timeline is scrolled away from the newest message
     /// (drives the floating "scroll to bottom" button).
     pub chat_scrolled_up: bool,
@@ -1190,6 +1197,7 @@ impl ZaloApp {
             active_thread: None,
             messages_by_thread: HashMap::new(),
             loading_older_threads: HashSet::new(),
+            chats_not_loaded: HashSet::new(),
             no_more_history_threads: HashSet::new(),
             polls: HashMap::new(),
             poll_new_option: HashMap::new(),
@@ -1274,6 +1282,8 @@ impl ZaloApp {
             chat_list,
             chat_list_rows: std::cell::Cell::new((usize::MAX, 0, 0)),
             chat_list_prepended: std::cell::Cell::new(false),
+            suggested: Default::default(),
+            suggestions_closed_for: None,
             chat_scrolled_up: false,
             chat_unread_below: 0,
             chat_layout_rev: 1,
@@ -1527,7 +1537,6 @@ impl ZaloApp {
                 }
             }
             Effect::ScrollChatToRow(row) => self.chat_list.scroll_to_reveal_item(row),
-            Effect::ScrollChatToBottom => self.chat_list.scroll_to_end(),
             Effect::CopyText(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             Effect::HideToTray => {
                 if let Some(handle) = self.window.take() {
@@ -2088,7 +2097,7 @@ fn workspace(
     cx: &mut Context<ZaloApp>,
 ) -> AnyElement {
     let motion = app.motion();
-    let narrow = app.window_width < 700.0;
+    let narrow = app.window_width < chat::NARROW_WIDTH;
     let chat_palette = |t: &ThreadSummary| app.chat_palette(p, &t.key());
 
     if narrow {

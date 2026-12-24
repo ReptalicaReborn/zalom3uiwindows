@@ -41,6 +41,8 @@ const RISE_MS: f32 = 280.0;
 /// Members / notes shown before the "Show all" expander.
 const MEMBERS_PREVIEW: usize = 6;
 const NOTES_PREVIEW: usize = 3;
+/// How many it shows at most: each row takes time to draw, whether it's in view or not.
+const MEMBERS_LISTED: usize = 200;
 /// Also of the rows in a card: `overflow_hidden` clips to a rectangle, so the highlight of the first
 /// and last one would stick out at the card's corners.
 const CARD_RADIUS: f32 = 24.0;
@@ -403,10 +405,11 @@ pub fn view_chat_info(
                 let can_manage_deputies = info.can_manage_deputies();
                 let can_remove_members = info.can_remove_members();
                 let own_id = app.status.own_id.as_deref();
+                let shown = info.members.len().min(MEMBERS_LISTED);
                 let member_rows: Vec<AnyElement> = info
                     .members
                     .iter()
-                    .take(200)
+                    .take(shown)
                     .enumerate()
                     .map(|(idx, m)| {
                         let is_dep = info.deputies.contains(&m.id);
@@ -439,7 +442,10 @@ pub fn view_chat_info(
                     member_rows,
                     MEMBERS_PREVIEW,
                     MEMBER_ROW_H,
-                    "members",
+                    match info.members.len() {
+                        all if all > shown => format!("{shown} of {all} members"),
+                        all => format!("all {all} members"),
+                    },
                     &p,
                     motion,
                     window,
@@ -510,10 +516,11 @@ pub fn view_chat_info(
         if let Some(info) = info {
             let common_groups: Vec<&ThreadSummary> =
                 info.common_groups.iter().filter(|g| !app.out_of_sight(&g.key())).collect();
-            if !common_groups.is_empty() {
+            let common_group_count = common_groups.len();
+            if common_group_count > 0 {
                 let mut cg_card = div().flex().flex_col().child(card_title(
                     "Groups in common",
-                    Some(common_groups.len().to_string()),
+                    Some(common_group_count.to_string()),
                     &p,
                 ));
                 let cg_rows: Vec<AnyElement> = common_groups
@@ -560,7 +567,7 @@ pub fn view_chat_info(
                     cg_rows,
                     MEMBERS_PREVIEW,
                     MEMBER_ROW_H,
-                    "groups",
+                    format!("all {common_group_count} groups"),
                     &p,
                     motion,
                     window,
@@ -766,12 +773,13 @@ pub fn view_chat_info(
             ))
             .children(note_input);
         if !note_rows.is_empty() {
+            let all = format!("all {} notes", note_rows.len());
             group_card = group_card.child(expandable(
                 rid("notes-more"),
                 note_rows,
                 NOTES_PREVIEW,
                 NOTE_ROW_H,
-                "notes",
+                all,
                 &p,
                 motion,
                 window,
@@ -1353,14 +1361,14 @@ fn member_row(
 }
 
 /// Shows the first `preview` rows, and the rest in a block that grows open (presence + rotating
-/// chevron) behind a "Show all / Show less" row. `row_h` is the fixed height of every row.
+/// chevron) behind a "Show `every_row`" / "Show less" row. `row_h` is the fixed height of every row.
 #[allow(clippy::too_many_arguments)]
 fn expandable(
     id: SharedString,
     mut rows: Vec<AnyElement>,
     preview: usize,
     row_h: f32,
-    noun: &str,
+    every_row: String,
     p: &M3Palette,
     motion: Motion,
     window: &mut Window,
@@ -1374,7 +1382,6 @@ fn expandable(
     if rest.is_empty() {
         return out.into_any_element();
     }
-    let total = rest.len() + preview;
     let state = window.use_keyed_state(SharedString::from(format!("{id}-state")), cx, |_, _| false);
     let expanded = *state.read(cx);
     let sample = motion::presence(
@@ -1421,7 +1428,7 @@ fn expandable(
                 ty::label_large(if expanded {
                     "Show less".to_string()
                 } else {
-                    format!("Show all {total} {noun}")
+                    format!("Show {every_row}")
                 })
                 .flex_1()
                 .text_color(p.primary),

@@ -1012,7 +1012,7 @@ fn view_extras_page(
     sections.push(header("Quick replies", p));
     sections.push(group(
         vec![
-            toggle("qr", "Quick replies (/shortcut)", "Type / in any chat to insert reusable templates", s.quick_replies_enabled, Message::SetQuickRepliesEnabled),
+            toggle("qr", "Quick replies (/shortcut)", "Type / in a chat to insert one. {name}, {me}, {date} and {time} in it are filled in", s.quick_replies_enabled, Message::SetQuickRepliesEnabled),
             Item::Body(
                 body(12.0)
                     .child(

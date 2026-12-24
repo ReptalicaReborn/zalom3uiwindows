@@ -80,11 +80,13 @@ const ICON_ARROW_DOWN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBo
 /// Width of the chat info drawer (`chat_info.rs`).
 const INFO_DRAWER_WIDTH: f32 = 320.0;
 
+/// In a window narrower than this, the open chat takes the place of the chat list.
+pub(super) const NARROW_WIDTH: f32 = 700.0;
+
 /// Reserve room for the composer and message column after both dividers.
 pub(super) fn can_dock_info(width: f32) -> bool {
     width - list_pane_width(width) - INFO_DRAWER_WIDTH - 2.0 >= 440.0
 }
-
 
 /// A logical row in the chat timeline: either a single message or a multi-photo album grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -815,16 +817,26 @@ pub fn view_chat_pane(
 
     // ---- Virtualized timeline body
     let timeline: AnyElement = if total_rows == 0 {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(px(40.0))
-            .child(
-                ty::body_medium("No messages yet. Say hello!").text_color(p.on_surface_variant),
-            )
-            .into_any_element()
+        let note = |text: &'static str| ty::body_medium(text).text_color(p.on_surface_variant);
+        let empty = col().size_full().items_center().justify_center().gap(px(16.0)).p(px(40.0));
+        if app.messages_by_thread.contains_key(&key) {
+            empty.child(note("No messages yet. Say hello!"))
+        } else if app.chats_not_loaded.contains(&key) {
+            let again = Message::SelectThread(thread.thread_ref());
+            empty
+                .child(note("The messages couldn't be loaded."))
+                .child(button("chat-load-again", "Try again", ButtonKind::Tonal, &p, again, cx))
+        } else {
+            // Not at once: most chats are there before anyone could see it.
+            let indicator = crate::ui::widgets::loading_indicator("chat-loading", 48.0, &p);
+            let delay = Animation::new(std::time::Duration::from_millis(600));
+            empty.child(div().child(indicator).with_animation(
+                ("chat-loading-delay", key_hash),
+                delay,
+                |el, t| el.opacity((2.0 * t - 1.0).max(0.0)),
+            ))
+        }
+        .into_any_element()
     } else {
         let env = Rc::new(ChatEnv {
             thread: thread.clone(),
@@ -1081,7 +1093,7 @@ fn chat_top_bar(
         .bg(p.chat.chat_bg)
         .border_b_1()
         .border_color(p.outline_variant);
-    if app.window_width < 700.0 {
+    if app.window_width < NARROW_WIDTH {
         bar = bar.child(
             icon_button("chat-back", ICON_BACK, p.on_surface, p, Message::CloseActiveThread, cx)
                 .motion(motion),

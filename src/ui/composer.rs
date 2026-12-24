@@ -17,7 +17,7 @@ use gpui_kit::{
     Styled, Window,
 };
 
-use crate::models::{ChatMessage, StickerInfo, ThreadSummary};
+use crate::models::{ChatMessage, GroupMember, QuickReplyTemplate, StickerInfo, ThreadSummary};
 use crate::ui::icons::{
     svg_icon, svg_icon_rotated, ICON_ADD, ICON_CLOSE, ICON_DELETE, ICON_EMOJI, ICON_MIC, ICON_PERSON,
     ICON_PHOTO, ICON_POLL, ICON_RECORD, ICON_SCHEDULE, ICON_SEARCH, ICON_SEND, ICON_STAR, ICON_STICKER,
@@ -29,12 +29,15 @@ use crate::ui::theme::{elevation_shadow, Color, M3Palette};
 use crate::ui::typography as ty;
 use crate::ui::widgets::{self, col, hscroll_area, pressable, row, scroll_area};
 use crate::ui::{ComposerPanel, Message, ZaloApp};
-use crate::utils::{fold_for_search, format_duration_secs, now_ms, typed_token};
+use crate::utils::{find_mentions, fold_for_search, format_duration_secs, now_ms, typed_token};
 
 const QUICK_EMOJIS: [&str; 24] = [
     "😀", "😂", "🥰", "😎", "🤔", "😭", "😡", "🙏", "👍", "👎", "❤️", "🔥", "🎉", "✨", "💯",
     "🤝", "👏", "🙌", "😴", "🤯", "🥳", "😅", "👀", "☕",
 ];
+
+/// Members or quick replies suggested at a time.
+const MAX_SUGGESTIONS: usize = 5;
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
@@ -229,9 +232,61 @@ fn reply_preview(reply: &ChatMessage, p: &M3Palette, motion: Motion, cx: &Contex
     )
 }
 
+/// How well what is typed matches something, the best first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Match {
+    Whole,
+    Start,
+    StartOfWord,
+    Inside,
+}
+
+/// How `typed` matches `text`, whatever the case and the accents.
+fn match_typed(text: &str, typed: &str) -> Option<Match> {
+    let (text, typed) = (fold_for_search(text), fold_for_search(typed));
+    if text == typed {
+        Some(Match::Whole)
+    } else if text.starts_with(&typed) {
+        Some(Match::Start)
+    } else if text.split_whitespace().any(|word| word.starts_with(&typed)) {
+        Some(Match::StartOfWord)
+    } else {
+        text.contains(&typed).then_some(Match::Inside)
+    }
+}
+
+/// The members to suggest once `@typed` is typed.
+fn suggest_members<'a>(members: &'a [GroupMember], typed: &str) -> Vec<&'a GroupMember> {
+    let mut found: Vec<_> = members.iter().filter_map(|m| Some((match_typed(&m.name, typed)?, m))).collect();
+    found.sort_by_key(|(how, _)| *how);
+    found.into_iter().take(MAX_SUGGESTIONS).map(|(_, m)| m).collect()
+}
+
+/// The quick replies to suggest once `/typed` is typed, and whether that is (the start of) their
+/// shortcut. Those that only have it somewhere come last.
+fn suggest_quick_replies<'a>(all: &'a [QuickReplyTemplate], typed: &str) -> Vec<(&'a QuickReplyTemplate, bool)> {
+    let how = |t: &QuickReplyTemplate| {
+        let by_shortcut = match_typed(&t.shortcut, typed).filter(|how| *how <= Match::Start);
+        by_shortcut.or_else(|| match_typed(&t.shortcut, typed).or(match_typed(&t.text, typed)).map(|_| Match::Inside))
+    };
+    let mut found: Vec<_> = all.iter().filter_map(|t| Some((how(t)?, t))).collect();
+    found.sort_by_key(|(how, _)| *how);
+    found.into_iter().take(MAX_SUGGESTIONS).map(|(how, t)| (t, how != Match::Inside)).collect()
+}
+
 /// A suggestion row used by the mention and quick reply lists.
-fn suggestion_row(id: String, p: &M3Palette, motion: Motion, msg: Message, cx: &Context<ZaloApp>) -> widgets::Pressable {
-    pressable(id, p.on_surface)
+/// The one that Enter picks stands out.
+fn suggestion_row(
+    id: String,
+    on_enter: bool,
+    p: &M3Palette,
+    motion: Motion,
+    msg: Message,
+    cx: &Context<ZaloApp>,
+) -> widgets::Pressable {
+    let row = pressable(id, p.on_surface);
+    let row = if on_enter { row.surface(p.secondary_container) } else { row };
+    row
         .radius(12.0)
         .motion(motion)
         .w_full()
@@ -331,45 +386,47 @@ pub fn view_composer(
     );
     // What stands before the caret decides what is suggested.
     let caret = input.read(cx).cursor();
-    let typed = input.read(cx).value();
-    let typed = typed.get(..caret).unwrap_or_default();
+    let text = input.read(cx).value();
+    let typed = text.get(..caret).unwrap_or_default();
+    let open = app.suggestions_closed_for.as_deref() != Some(text.as_ref());
+    let mut suggested = None;
 
     // `@mention` suggestions in groups.
-    if let Some((at, name)) = typed_token(typed, '@').filter(|_| is_group) {
-        let name = fold_for_search(name);
+    if let Some((at, name)) = typed_token(typed, '@').filter(|_| open && is_group) {
         let members = app.thread_info.get(&key).map(|info| info.members.as_slice()).unwrap_or_default();
-        let matches: Vec<_> =
-            members.iter().filter(|m| fold_for_search(&m.name).contains(&name)).take(5).collect();
+        let matches = suggest_members(members, name);
         if !matches.is_empty() {
+            // Enter doesn't turn someone who was picked into another one with a longer name.
+            let picked = find_mentions(&text, &app.composer_mentions).iter().any(|(_, place)| place.start == at);
+            let pick = |m: &GroupMember| Message::InsertMention {
+                uid: m.id.clone(),
+                name: m.name.clone(),
+                over: at..caret,
+            };
+            suggested = Some(matches.first().filter(|_| !picked).map(|m| pick(m)));
             let mut list = col();
-            for m in matches {
+            for (n, m) in matches.into_iter().enumerate() {
                 list = list.child(
-                    suggestion_row(
-                        format!("mention-{}", m.id),
-                        p,
-                        motion,
-                        Message::InsertMention { uid: m.id.clone(), name: m.name.clone(), over: at..caret },
-                        cx,
-                    )
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(widgets::avatar(
-                        &m.name,
-                        app.person_image(&m.id),
-                        &format!("user:{}", m.id),
-                        false,
-                        32.0,
-                        app.settings.hide_avatars,
-                        p,
-                    ))
-                    .child(
-                        ty::body_large(m.name.clone())
-                            .text_color(p.on_surface)
-                            .min_w(px(0.0))
-                            .truncate(),
-                    ),
+                    suggestion_row(format!("mention-{}", m.id), n == 0 && !picked, p, motion, pick(m), cx)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(widgets::avatar(
+                            &m.name,
+                            app.person_image(&m.id),
+                            &format!("user:{}", m.id),
+                            false,
+                            32.0,
+                            app.settings.hide_avatars,
+                            p,
+                        ))
+                        .child(
+                            ty::body_large(m.name.clone())
+                                .text_color(p.on_surface)
+                                .min_w(px(0.0))
+                                .truncate(),
+                        ),
                 );
             }
             stack = stack.child(motion::enter(
@@ -382,35 +439,25 @@ pub fn view_composer(
     }
 
     // `/` quick replies.
-    if let Some((at, shortcut)) = typed_token(typed, '/').filter(|_| app.settings.quick_replies_enabled) {
-        let shortcut = fold_for_search(shortcut);
-        let templates: Vec<_> = app
-            .settings
-            .quick_replies
-            .iter()
-            .filter(|t| fold_for_search(&t.shortcut).contains(&shortcut))
-            .take(5)
-            .collect();
+    if let Some((at, shortcut)) = typed_token(typed, '/').filter(|_| open && app.settings.quick_replies_enabled) {
+        let templates = suggest_quick_replies(&app.settings.quick_replies, shortcut);
         if !templates.is_empty() {
+            let pick = |t: &QuickReplyTemplate| Message::ApplyQuickReply { text: t.text.clone(), over: at..caret };
+            suggested = Some(templates.first().filter(|(_, by_shortcut)| *by_shortcut).map(|(t, _)| pick(t)));
             let mut list = col();
-            for tpl in templates {
+            for (n, (tpl, by_shortcut)) in templates.into_iter().enumerate() {
+                let on_enter = n == 0 && by_shortcut;
                 list = list.child(
-                    suggestion_row(
-                        format!("quick-reply-{}", tpl.id),
-                        p,
-                        motion,
-                        Message::ApplyQuickReply { text: tpl.text.clone(), over: at..caret },
-                        cx,
-                    )
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(ty::label_large(format!("/{}", tpl.shortcut)).text_color(p.primary))
-                    .child(
-                        ty::body_medium(truncate_chars(&tpl.text, 80))
-                            .text_color(p.on_surface_variant)
-                            .truncate(),
-                    ),
+                    suggestion_row(format!("quick-reply-{}", tpl.id), on_enter, p, motion, pick(tpl), cx)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(ty::label_large(format!("/{}", tpl.shortcut)).text_color(p.primary))
+                        .child(
+                            ty::body_medium(truncate_chars(&tpl.text, 80))
+                                .text_color(p.on_surface_variant)
+                                .truncate(),
+                        ),
                 );
             }
             stack = stack.child(motion::enter(
@@ -421,6 +468,8 @@ pub fn view_composer(
             ));
         }
     }
+
+    app.suggested.replace(suggested.map(|on_enter| (text.to_string(), on_enter)));
 
     // Drawer: grows and shrinks on the spatial spring; keeps the last open panel while closing.
     let last_panel = window.use_keyed_state("composer-last-panel", cx, |_, _| ComposerPanel::None);
@@ -915,5 +964,48 @@ fn drawer_panel(
                 28.0,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_member_whose_name_is_typed_comes_first() {
+        let members: Vec<_> = ["Linh Trần", "Nguyễn Văn An", "An Bình", "An", "Hoa"]
+            .into_iter()
+            .map(|name| GroupMember { id: name.to_string(), name: name.to_string() })
+            .collect();
+        let found = |typed: &str| -> Vec<&str> {
+            suggest_members(&members, typed).into_iter().map(|m| m.name.as_str()).collect()
+        };
+        assert_eq!(found("an"), ["An", "An Bình", "Nguyễn Văn An", "Linh Trần"]);
+        assert_eq!(found("Trân"), ["Linh Trần"]);
+        assert_eq!(found("").len(), 5);
+        assert!(found("minh").is_empty());
+    }
+
+    #[test]
+    fn quick_replies_are_found_by_shortcut_first_and_then_by_text() {
+        let reply = |shortcut: &str, text: &str| QuickReplyTemplate {
+            id: shortcut.to_string(),
+            shortcut: shortcut.to_string(),
+            text: text.to_string(),
+        };
+        let all = [
+            reply("bank", "Địa chỉ ngân hàng"),
+            reply("home", "Nhà ở phố Huế"),
+            reply("diachi", "12 phố Huế"),
+            reply("dia", "Đĩa nhạc"),
+        ];
+        let found = |wanted: &str| -> Vec<(&str, bool)> {
+            suggest_quick_replies(&all, wanted).into_iter().map(|(t, by)| (t.shortcut.as_str(), by)).collect()
+        };
+        assert_eq!(found("dia"), [("dia", true), ("diachi", true), ("bank", false)]);
+        assert_eq!(found("Địa"), found("dia"));
+        assert_eq!(found("hue"), [("home", false), ("diachi", false)]);
+        assert_eq!(found(""), [("bank", true), ("home", true), ("diachi", true), ("dia", true)]);
+        assert_eq!(found("x"), []);
     }
 }

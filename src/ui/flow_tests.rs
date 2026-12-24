@@ -121,6 +121,10 @@ fn group(id: &str) -> ThreadRef {
     ThreadRef::new("group", id)
 }
 
+fn escape() -> Message {
+    Message::KeyPressed { key: "escape".to_string(), modifiers: Modifiers::default() }
+}
+
 fn message(id: &str, chat: &ThreadRef, ts: i64, text: &str) -> Value {
     json!({ "id": id, "threadId": chat.id, "threadKind": chat.kind, "fromId": "x", "ts": ts, "text": text })
 }
@@ -417,8 +421,7 @@ async fn the_pin_in_the_search_lists_the_hidden_chats() {
     assert_eq!(rig.app.active_thread, Some(user("111")));
 
     // Closing the search, whichever way, takes the PIN back.
-    let escape = Message::KeyPressed { key: "escape".to_string(), modifiers: Modifiers::default() };
-    for close in [Message::ToggleGlobalSearch, escape] {
+    for close in [Message::ToggleGlobalSearch, escape()] {
         rig.send(close).await;
         rig.send(Message::CloseActiveThread).await;
         rig.send(Message::ToggleGlobalSearch).await;
@@ -660,6 +663,52 @@ async fn a_picked_emoji_is_part_of_the_draft() {
     assert_eq!(rig.app.composer_text, "ok 👍");
     rig.send(Message::ApplyQuickReply { text: "On my way".to_string(), over: 0..7 }).await;
     assert_eq!(rig.app.settings.drafts["user:111"], "On my way");
+}
+
+#[tokio::test]
+async fn enter_picks_the_suggestion_that_stands_out_and_otherwise_sends() {
+    let mut rig = Rig::new().await;
+    let sent = "POST /api/threads/group/9/messages";
+    rig.core.reply(sent, 201, message("m1", &group("9"), 1000, "Hi @Đức Anh"));
+    rig.send(Message::SelectThread(group("9"))).await;
+    let suggest = |rig: &mut Rig, text: &str, on_enter: bool| {
+        let pick = Message::InsertMention { uid: "5".into(), name: "Đức Anh".into(), over: 3..text.len() };
+        *rig.app.suggested.get_mut() = Some((text.to_string(), on_enter.then_some(pick)));
+    };
+    rig.send(Message::ComposerTextChanged("Hi @Đứ".to_string())).await;
+    suggest(&mut rig, "Hi @Đứ", true);
+    rig.send(Message::ComposerSubmit).await;
+    assert_eq!(rig.app.composer_text, "Hi @Đức Anh ");
+    assert!(rig.core.calls(sent).is_empty());
+    // None to pick, or they are for what was there before.
+    for (n, for_text) in ["Hi @Đức Anh ", "Hi @Đứ"].into_iter().enumerate() {
+        rig.send(Message::ComposerTextChanged("Hi @Đức Anh ".to_string())).await;
+        suggest(&mut rig, for_text, n == 1);
+        rig.send(Message::ComposerSubmit).await;
+        assert_eq!((rig.core.calls(sent).len(), rig.app.composer_text.as_str()), (n + 1, ""), "{for_text}");
+    }
+
+    // Escape closes them first, and only for this text.
+    rig.app.composer_panel = ComposerPanel::Emoji;
+    rig.send(Message::ComposerTextChanged("@".to_string())).await;
+    suggest(&mut rig, "@", false);
+    rig.send(escape()).await;
+    assert_eq!(rig.app.suggestions_closed_for.as_deref(), Some("@"));
+    assert_eq!(rig.app.composer_panel, ComposerPanel::Emoji);
+}
+
+#[tokio::test]
+async fn placeholders_in_a_quick_reply_are_filled_in() {
+    let mut rig = Rig::new().await;
+    rig.app.status.own_name = Some("Lan".to_string());
+    rig.chats(json!([{ "id": "111", "kind": "user", "name": "Đức" }])).await;
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.send(Message::ComposerTextChanged("/dc".to_string())).await;
+    let text = "Chào {name}, {Me} đây. {date} {time} {code}".to_string();
+    rig.send(Message::ApplyQuickReply { text, over: 0..3 }).await;
+    let filled = rig.app.composer_text.strip_prefix("Chào Đức, Lan đây. ").unwrap();
+    let when = filled.strip_suffix(" {code}").unwrap();
+    assert!(when.contains('/') && when.contains(':') && !when.contains('{'), "{filled}");
 }
 
 #[tokio::test]
@@ -1097,6 +1146,126 @@ async fn opening_a_chat_shows_its_messages() {
         assert_eq!(rig.app.composer_panel, ComposerPanel::None);
         rig.app.chat_info_open = false;
     }
+}
+
+#[tokio::test]
+async fn an_opened_chat_gets_what_is_typed() {
+    let mut rig = Rig::new().await;
+    let focus = Effect::FocusInput(chat::COMPOSER_INPUT_ID.into());
+    assert!(rig.send(Message::SelectThread(user("111"))).await.contains(&focus));
+    rig.send(Message::ToggleInChatSearch).await;
+    assert!(rig.send(escape()).await.contains(&focus));
+    // Not when there is something in front of it, such as the lock screen.
+    rig.app.app_locked = true;
+    assert!(!rig.send(Message::SelectThread(user("222"))).await.contains(&focus));
+    rig.app.app_locked = false;
+    rig.app.settings_open = true;
+    assert!(!rig.send(Message::SelectThread(user("111"))).await.contains(&focus));
+}
+
+#[tokio::test]
+async fn escape_closes_one_thing_at_a_time() {
+    let mut rig = Rig::new().await;
+    rig.chats(json!([{ "id": "111", "kind": "user" }])).await;
+    for (window_width, chat_stays) in [(500.0, false), (1400.0, true)] {
+        rig.app.window_width = window_width;
+        rig.send(Message::SelectThread(user("111"))).await;
+        let quoted = serde_json::from_value(message("m1", &user("111"), 1000, "hi")).unwrap();
+        rig.send(Message::StartReply(quoted)).await;
+        rig.app.chat_info_open = true;
+        rig.app.composer_panel = ComposerPanel::Emoji;
+        rig.app.recording_voice_for = Some(user("111"));
+
+        let left = |rig: &Rig| {
+            let panel = rig.app.composer_panel != ComposerPanel::None;
+            (panel, rig.app.reply_to.is_some(), rig.app.chat_info_open, rig.app.active_thread.is_some())
+        };
+        assert_eq!(left(&rig), (true, true, true, true));
+        rig.send(escape()).await;
+        assert_eq!(left(&rig), (false, true, true, true));
+        rig.send(escape()).await;
+        assert_eq!(left(&rig), (false, false, true, true));
+        // The info pane is over the chat only if there's no room for it next to it.
+        rig.send(escape()).await;
+        assert_eq!(left(&rig), (false, false, chat_stays, true));
+        // A recording would be lost with the chat.
+        rig.send(escape()).await;
+        assert_eq!(left(&rig), (false, false, chat_stays, true));
+        rig.app.recording_voice_for = None;
+        rig.send(escape()).await;
+        assert_eq!(left(&rig), (false, false, chat_stays, chat_stays));
+    }
+}
+
+#[tokio::test]
+async fn one_menu_is_open_at_a_time() {
+    let mut rig = Rig::new().await;
+    let open = |rig: &Rig| {
+        (rig.app.expanded_msg_id.is_some(), rig.app.thread_menu_open.is_some(), rig.app.list_menu_open)
+    };
+    rig.send(Message::ToggleMessageActions("m1".to_string())).await;
+    assert_eq!(open(&rig), (true, false, false));
+    rig.send(Message::ToggleThreadMenu("user:111".to_string())).await;
+    assert_eq!(open(&rig), (false, true, false));
+    rig.send(Message::ToggleListMenu).await;
+    assert_eq!(open(&rig), (false, false, true));
+    rig.send(Message::ToggleMessageActions("m1".to_string())).await;
+    assert_eq!(open(&rig), (true, false, false));
+    rig.send(Message::ToggleMessageActions("m1".to_string())).await;
+    assert_eq!(open(&rig), (false, false, false));
+}
+
+#[tokio::test]
+async fn what_is_sent_comes_into_view() {
+    let mut rig = Rig::new().await;
+    let file = rig.dir.join("report.pdf");
+    std::fs::write(&file, b"%PDF").unwrap();
+    rig.send(Message::SelectThread(user("111"))).await;
+    let sticker = StickerInfo { id: 1, ..Default::default() };
+    let to = |chat: &str| {
+        [
+            Message::SendSticker { tref: user(chat), sticker: sticker.clone() },
+            Message::SendContactCard { tref: user(chat), user_id: "5".to_string() },
+            Message::UploadFile { tref: user(chat), path: file.clone() },
+            Message::PollCreated { tref: user(chat), res: Ok(()) },
+        ]
+    };
+    let scroll_up = |rig: &mut Rig| (rig.app.chat_scrolled_up, rig.app.chat_unread_below) = (true, 2);
+    for send in to("111").into_iter().chain([Message::SendMessage]) {
+        scroll_up(&mut rig);
+        rig.app.composer_text = "hi".to_string();
+        let label = format!("{send:?}");
+        rig.send(send).await;
+        assert_eq!((rig.app.chat_scrolled_up, rig.app.chat_unread_below), (false, 0), "{label}");
+    }
+    for send in to("222") {
+        scroll_up(&mut rig);
+        rig.send(send).await;
+        assert!(rig.app.chat_scrolled_up, "it went to another chat");
+    }
+}
+
+#[tokio::test]
+async fn a_chat_that_did_not_load_does_not_look_empty() {
+    let mut rig = Rig::new().await;
+    let page = "GET /api/threads/user/111/messages";
+    let shows = |rig: &Rig| {
+        (rig.app.messages_by_thread.contains_key("user:111"), rig.app.chats_not_loaded.contains("user:111"))
+    };
+    rig.core.fail(page, "Zalo is unreachable");
+    rig.send(Message::SelectThread(user("111"))).await;
+    assert_eq!(shows(&rig), (false, true));
+
+    rig.core.reply(page, 200, json!({ "messages": [] }));
+    let task = rig.app.update(Message::SelectThread(user("111")));
+    assert_eq!(shows(&rig), (false, false), "it's loading");
+    rig.finish(task).await;
+    assert_eq!(shows(&rig), (true, false));
+
+    // What is there stays if it can't be loaded again.
+    rig.core.fail(page, "Zalo is unreachable");
+    rig.send(Message::SelectThread(user("111"))).await;
+    assert_eq!(shows(&rig), (true, false));
 }
 
 #[tokio::test]

@@ -112,8 +112,6 @@ pub enum Effect {
     TypeInComposer { over: Option<Range<usize>>, text: String },
     /// Scroll the open chat so this display row is visible.
     ScrollChatToRow(usize),
-    /// Scroll the open chat to the newest message.
-    ScrollChatToBottom,
     /// Put text on the clipboard. The window does it: on Linux a clipboard lasts as long as its owner.
     CopyText(String),
     /// Close the window but keep the app running in the tray (eco tray mode).

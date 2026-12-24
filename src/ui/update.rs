@@ -274,6 +274,13 @@ impl ZaloApp {
         }
     }
 
+    /// Closes the menu that is open: that of the chat list, of a chat or of a message.
+    fn close_menus(&mut self) {
+        self.list_menu_open = false;
+        self.thread_menu_open = None;
+        self.expanded_msg_id = None;
+    }
+
     fn close_search(&mut self) {
         self.search_open = false;
         self.search_query.clear();
@@ -1045,6 +1052,7 @@ impl ZaloApp {
         self.hidden_pin_input.clear();
         self.hidden_pin_error = None;
         self.messages_by_thread.clear();
+        self.chats_not_loaded.clear();
         self.ws_refreshes = WsRefreshes::default();
         self.loading_older_threads.clear();
         self.no_more_history_threads.clear();
@@ -1910,7 +1918,7 @@ impl ZaloApp {
     /// Sends the file at `path` to `tref` as an attachment. A `temporary` file is ours to delete
     /// afterwards.
     fn send_file_task(
-        &self,
+        &mut self,
         tref: &ThreadRef,
         name: String,
         path: PathBuf,
@@ -1921,6 +1929,7 @@ impl ZaloApp {
             .append_pair("name", &name)
             .finish();
         let endpoint = format!("/api/threads/{}/{}/attachments?{query}", tref.kind, tref.id);
+        self.show_sent(tref);
         let b = self.backend.clone();
         let s = self.settings.server.clone();
         Task::perform(
@@ -2021,13 +2030,39 @@ impl ZaloApp {
         self.group_rename_input =
             self.thread(&tref.kind, &tref.id).map(|t| t.name.clone()).unwrap_or_default();
 
+        self.chats_not_loaded.remove(&key);
         let mut tasks = vec![
             self.fetch_messages_task(tref.clone(), None),
             self.fetch_thread_info_task(tref),
+            self.focus_message_box(),
         ];
         // Opening a chat reads it: the badge goes at once and the core sends "seen".
         tasks.extend(self.mark_open_chat_read());
         Task::batch(tasks)
+    }
+
+    /// Has the open chat get what is typed from now on.
+    fn focus_message_box(&self) -> Task<Message> {
+        if self.active_thread.is_some() && self.chat_screen_in_use() {
+            Task::focus_input(chat::COMPOSER_INPUT_ID)
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Goes to the end of the open chat, and stays there when messages are added.
+    fn scroll_to_newest(&mut self) {
+        self.chat_list.scroll_to_end();
+        self.chat_list.set_follow_mode(gpui_kit::FollowMode::Tail);
+        self.chat_scrolled_up = false;
+        self.chat_unread_below = 0;
+    }
+
+    /// Something is on its way to `chat`: if that is open, the user gets to see it.
+    fn show_sent(&mut self, chat: &ThreadRef) {
+        if self.active_thread.as_ref() == Some(chat) {
+            self.scroll_to_newest();
+        }
     }
 
     fn close_chat(&mut self) {
@@ -2065,6 +2100,7 @@ impl ZaloApp {
         );
         let b = self.backend.clone();
         let s = self.settings.server.clone();
+        self.show_sent(&tref);
         self.show_toast("Sending voice message…");
         Task::perform(
             async move {
@@ -2227,18 +2263,23 @@ impl ZaloApp {
                             self.settings_open = false;
                         }
                     } else if self.in_chat_search_open {
-                        self.in_chat_search_open = false;
-                        self.in_chat_search_query.clear();
-                        self.in_chat_search_cursor = 0;
+                        return Task::done(Message::ToggleInChatSearch);
                     } else if self.search_open {
                         self.close_search();
+                        return self.focus_message_box();
                     } else if self.multi_select_mode {
                         self.multi_select_mode = false;
                         self.selected_msg_ids.clear();
-                    } else {
-                        self.expanded_msg_id = None;
-                        self.thread_menu_open = None;
+                    } else if self.suggested.get_mut().as_ref().is_some_and(|(text, _)| *text == self.composer_text) {
+                        self.suggestions_closed_for = Some(self.composer_text.clone());
+                    } else if self.composer_panel != ComposerPanel::None {
                         self.composer_panel = ComposerPanel::None;
+                    } else if self.reply_to.is_some() {
+                        self.reply_to = None;
+                    } else if self.chat_info_open && !chat::can_dock_info(self.window_width) {
+                        self.chat_info_open = false;
+                    } else if self.window_width < chat::NARROW_WIDTH && self.recording_voice_for.is_none() {
+                        self.close_chat();
                     }
                 }
                 Task::none()
@@ -2309,8 +2350,7 @@ impl ZaloApp {
                         // The chat would open behind these.
                         self.settings_open = false;
                         self.active_modal = None;
-                        self.list_menu_open = false;
-                        self.thread_menu_open = None;
+                        self.close_menus();
                         tasks.push(Task::done(Message::SelectThread(chat)));
                     }
                     Task::batch(tasks)
@@ -2654,7 +2694,9 @@ impl ZaloApp {
                 }
             }
             Message::ToggleListMenu => {
-                self.list_menu_open = !self.list_menu_open;
+                let open = !self.list_menu_open;
+                self.close_menus();
+                self.list_menu_open = open;
                 Task::none()
             }
             Message::GlobalSearchChanged(q) => {
@@ -2715,11 +2757,9 @@ impl ZaloApp {
                 Task::none()
             }
             Message::ToggleThreadMenu(key) => {
-                if self.thread_menu_open.as_deref() == Some(key.as_str()) {
-                    self.thread_menu_open = None;
-                } else {
-                    self.thread_menu_open = Some(key);
-                }
+                let open = self.thread_menu_open.as_ref() != Some(&key);
+                self.close_menus();
+                self.thread_menu_open = open.then_some(key);
                 Task::none()
             }
             Message::SelectThread(tref) => {
@@ -3066,6 +3106,9 @@ impl ZaloApp {
                         }
                     }
                     Err(err) => {
+                        if !self.messages_by_thread.contains_key(&key) {
+                            self.chats_not_loaded.insert(key);
+                        }
                         self.show_toast(format!("Failed to load messages: {err}"));
                     }
                 }
@@ -3096,7 +3139,7 @@ impl ZaloApp {
                 self.in_chat_search_cursor = 0;
                 if !self.in_chat_search_open {
                     self.in_chat_search_query.clear();
-                    Task::none()
+                    self.focus_message_box()
                 } else {
                     Task::focus_input(chat::IN_CHAT_SEARCH_INPUT_ID)
                 }
@@ -3136,10 +3179,7 @@ impl ZaloApp {
                 }
             }
             Message::ScrollChatToBottom => {
-                self.chat_list.scroll_to_end();
-                self.chat_list.set_follow_mode(gpui_kit::FollowMode::Tail);
-                self.chat_scrolled_up = false;
-                self.chat_unread_below = 0;
+                self.scroll_to_newest();
                 Task::none()
             }
             Message::ToggleChatInfo => {
@@ -3224,7 +3264,10 @@ impl ZaloApp {
                 {
                     return Task::none();
                 }
-                Task::done(Message::SendMessage)
+                match self.suggested.take() {
+                    Some((text, Some(pick))) if text == self.composer_text => Task::done(pick),
+                    _ => Task::done(Message::SendMessage),
+                }
             }
             Message::SendMessage => {
                 let text = self.composer_text.trim().to_string();
@@ -3289,6 +3332,7 @@ impl ZaloApp {
                     .entry(tref.key())
                     .or_default()
                     .push(optimistic);
+                self.show_sent(&tref);
 
                 // Standalone URL (no reply quote, no mentions) → try `/link` for a rich link
                 // preview, and fall back to plain `/messages` if link preview lookup fails.
@@ -3419,6 +3463,14 @@ impl ZaloApp {
                 Task::effect(Effect::TypeInComposer { over: Some(over), text })
             }
             Message::ApplyQuickReply { text, over } => {
+                let chat = self.active_thread.as_ref().and_then(|chat| self.thread(&chat.kind, &chat.id));
+                let text = crate::utils::fill_placeholders(&text, |placeholder| match placeholder {
+                    "name" => chat.map(|chat| chat.name.clone()),
+                    "me" => Some(self.status.own_name.clone().unwrap_or_default()),
+                    "date" => Some(crate::utils::format_date(now_ms())),
+                    "time" => Some(crate::utils::format_clock(now_ms())),
+                    _ => None,
+                });
                 Task::effect(Effect::TypeInComposer { over: Some(over), text })
             }
             Message::ToggleComposerPanel(panel) => {
@@ -3557,6 +3609,7 @@ impl ZaloApp {
             }
             Message::SendContactCard { tref, user_id } => {
                 self.composer_panel = ComposerPanel::None;
+                self.show_sent(&tref);
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 Task::perform(
@@ -3619,6 +3672,7 @@ impl ZaloApp {
             },
             Message::SendSticker { tref, sticker } => {
                 self.composer_panel = ComposerPanel::None;
+                self.show_sent(&tref);
                 if self.settings.sticker_extras_enabled {
                     let recent = &mut self.settings.recent_stickers;
                     recent.retain(|s| s.id != sticker.id);
@@ -3728,11 +3782,9 @@ impl ZaloApp {
             }
             Message::ToggleMessageActions(id) => {
                 self.custom_react_input.clear();
-                if self.expanded_msg_id.as_deref() == Some(id.as_str()) {
-                    self.expanded_msg_id = None;
-                } else {
-                    self.expanded_msg_id = Some(id);
-                }
+                let open = self.expanded_msg_id.as_ref() != Some(&id);
+                self.close_menus();
+                self.expanded_msg_id = open.then_some(id);
                 Task::none()
             }
             Message::PeekMessage(id) => {
@@ -4174,7 +4226,10 @@ impl ZaloApp {
                 )
             }
             Message::PollCreated { tref, res } => match res {
-                Ok(()) => Task::done(Message::ActionResult(Ok("Poll created.".to_string()))),
+                Ok(()) => {
+                    self.show_sent(&tref);
+                    Task::done(Message::ActionResult(Ok("Poll created.".to_string())))
+                }
                 Err(err) => {
                     self.show_toast(format!("Couldn't create the poll: {err}"));
                     // What they typed is still in the form.
