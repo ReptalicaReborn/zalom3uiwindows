@@ -76,6 +76,8 @@ single-instance = "0.3"
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 libc = "0.2"
+# Maps the installed emoji font (GPUI maps fonts with the same version).
+memmap2 = "0.9"
 # Unpacks the verified `zalom3ui-linux-*.tar.gz` release bundle for in-place self-updates.
 flate2 = "1"
 tar = { version = "0.4", default-features = false }

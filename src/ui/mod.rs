@@ -11,6 +11,8 @@ pub mod chat;
 pub mod chat_info;
 pub mod composer;
 pub mod demo;
+#[cfg(target_os = "linux")]
+mod emoji_font;
 #[cfg(test)]
 mod flow_tests;
 pub mod icons;

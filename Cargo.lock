@@ -10504,6 +10504,7 @@ dependencies = [
  "jxl-oxide",
  "ksni",
  "libc",
+ "memmap2",
  "mousiki",
  "notify-rust",
  "open",
