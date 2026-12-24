@@ -391,9 +391,6 @@ impl MediaCache {
         if let Ok(mut mem) = self.memory.lock() {
             mem.clear();
         }
-        if !self.cache_dir.exists() {
-            return Ok(0);
-        }
         clear_dir_contents(&self.cache_dir)
     }
 
@@ -484,25 +481,31 @@ fn dir_disk_stats(dir: &std::path::Path) -> (u64, usize) {
     (total_bytes, file_count)
 }
 
+/// Empties `dir`. A file that is gone by the time it's its turn is fine: the window and the
+/// background process both use the cache.
 fn clear_dir_contents(dir: &std::path::Path) -> Result<u64, String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("Failed to read media cache directory {}: {e}", dir.display()))?;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("Failed to read media cache directory {}: {e}", dir.display())),
+    };
     let mut freed = 0u64;
     for entry in entries {
         let entry = entry.map_err(|e| format!("Failed to inspect media cache entry: {e}"))?;
         let path = entry.path();
-        let ft = entry
-            .file_type()
-            .map_err(|e| format!("Failed to stat {}: {e}", path.display()))?;
-        if ft.is_dir() {
+        let Ok(kind) = entry.file_type() else { continue };
+        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let removed = if kind.is_dir() {
             freed = freed.saturating_add(clear_dir_contents(&path)?);
             fs::remove_dir(&path)
-                .map_err(|e| format!("Failed to remove directory {}: {e}", path.display()))?;
         } else {
-            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
             fs::remove_file(&path)
-                .map_err(|e| format!("Failed to remove {}: {e}", path.display()))?;
-            freed = freed.saturating_add(len);
+        };
+        match removed {
+            Ok(()) if kind.is_dir() => {}
+            Ok(()) => freed = freed.saturating_add(len),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed to remove {}: {e}", path.display())),
         }
     }
     Ok(freed)
@@ -557,6 +560,20 @@ mod tests {
         assert_eq!(got2.as_ref(), expected.as_slice());
 
         cache.clear().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_may_vanish_while_the_cache_is_cleared() {
+        let dir = temp_dir("zalo-media-cache-race");
+        for n in 0..400 {
+            fs::write(dir.join(format!("{n}.bin")), b"x").unwrap();
+        }
+        let freed: u64 = std::thread::scope(|scope| {
+            let clearing: Vec<_> = (0..2).map(|_| scope.spawn(|| clear_dir_contents(&dir).unwrap())).collect();
+            clearing.into_iter().map(|thread| thread.join().unwrap()).sum()
+        });
+        assert_eq!((freed, dir_disk_stats(&dir)), (400, (0, 0)));
         let _ = fs::remove_dir_all(&dir);
     }
 

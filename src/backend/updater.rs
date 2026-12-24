@@ -40,6 +40,7 @@ const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Executable names inside the release bundles (`cargo build --bin zalom3ui-windows`).
+#[cfg(target_os = "linux")]
 const LINUX_BINARY_NAMES: &[&str] = &["zalom3ui-windows", "zalom3ui"];
 const WINDOWS_BINARY_NAME: &str = "zalom3ui-windows.exe";
 

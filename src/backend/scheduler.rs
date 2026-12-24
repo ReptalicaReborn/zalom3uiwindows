@@ -114,8 +114,8 @@ impl ItemList {
         due
     }
 
-    fn next_due_ms(&self, done: fn(&Value) -> bool) -> Option<i64> {
-        self.lock().iter().filter(|item| !done(item)).filter_map(extract_due_ms).min()
+    fn next_due_after(&self, ms: i64, done: fn(&Value) -> bool) -> Option<i64> {
+        self.lock().iter().filter(|item| !done(item)).filter_map(extract_due_ms).filter(|due| *due > ms).min()
     }
 }
 
@@ -216,8 +216,13 @@ impl SchedulerStore {
     /// Earliest due timestamp (epoch ms) across scheduled messages and reminders that are still
     /// to be sent or fired.
     pub fn next_due_ms(&self) -> Option<i64> {
-        let message = self.scheduled.next_due_ms(has_failed);
-        let reminder = self.reminders.next_due_ms(has_fired);
+        self.next_due_after(i64::MIN)
+    }
+
+    /// The same, leaving out what was due by `ms`.
+    fn next_due_after(&self, ms: i64) -> Option<i64> {
+        let message = self.scheduled.next_due_after(ms, has_failed);
+        let reminder = self.reminders.next_due_after(ms, has_fired);
         message.into_iter().chain(reminder).min()
     }
 
@@ -420,18 +425,21 @@ enum Wait {
 }
 
 /// Pure wake-up planning. `after_tick` is true right after a tick ran; an item that is still due
-/// then failed transiently, so it is retried after `retry` instead of spinning.
-fn plan_wait(next_due: Option<i64>, now: i64, after_tick: bool, retry: Duration) -> Wait {
+/// then failed transiently, so it is retried after `retry` instead of spinning. `upcoming`, the
+/// first one due later than `now`, doesn't wait for that.
+fn plan_wait(
+    next_due: Option<i64>,
+    upcoming: Option<i64>,
+    now: i64,
+    after_tick: bool,
+    retry: Duration,
+) -> Wait {
+    let until = |due: i64| Duration::from_millis((due - now).min(MAX_SLEEP_MS) as u64);
     match next_due {
         None => Wait::Park,
-        Some(d) if d <= now => {
-            if after_tick {
-                Wait::Sleep(retry)
-            } else {
-                Wait::Now
-            }
-        }
-        Some(d) => Wait::Sleep(Duration::from_millis((d - now).min(MAX_SLEEP_MS) as u64)),
+        Some(due) if due > now => Wait::Sleep(until(due)),
+        Some(_) if after_tick => Wait::Sleep(upcoming.map_or(retry, |due| retry.min(until(due)))),
+        Some(_) => Wait::Now,
     }
 }
 
@@ -450,10 +458,13 @@ where
     F: FnMut(i64) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    const FIRST_RETRY: Duration = Duration::from_millis(RETRY_BASE_MS);
     let mut after_tick = false;
-    let mut retry = Duration::from_millis(RETRY_BASE_MS);
+    let mut retry = FIRST_RETRY;
     loop {
-        match plan_wait(store.next_due_ms(), now_ms(), after_tick, retry) {
+        let now = now_ms();
+        let due = store.next_due_ms();
+        match plan_wait(due, store.next_due_after(now), now, after_tick, retry) {
             Wait::Now => {
                 tick(now_ms()).await;
                 // Drop the permit left by the tick's own removals so it neither causes a spurious
@@ -465,19 +476,19 @@ where
             }
             Wait::Park => {
                 store.notify.notified().await;
-                retry = Duration::from_millis(RETRY_BASE_MS);
+                retry = FIRST_RETRY;
             }
             Wait::Sleep(d) => {
-                let backing_off = after_tick && store.next_due_ms().is_some_and(|due| due <= now_ms());
+                let backing_off = due.is_some_and(|due| due <= now);
                 tokio::select! {
                     _ = tokio::time::sleep(d) => {
-                        if backing_off {
+                        if !backing_off {
+                            retry = FIRST_RETRY;
+                        } else if d == retry {
                             retry = next_retry(retry);
                         }
                     }
-                    _ = store.notify.notified() => {
-                        retry = Duration::from_millis(RETRY_BASE_MS);
-                    }
+                    _ = store.notify.notified() => retry = FIRST_RETRY,
                 }
             }
         }
@@ -786,21 +797,20 @@ mod tests {
     #[test]
     fn plan_wait_parks_when_idle_sleeps_until_due_and_backs_off_after_failed_tick() {
         let retry = Duration::from_secs(5);
-        assert_eq!(plan_wait(None, 1_000, false, retry), Wait::Park);
-        assert_eq!(plan_wait(None, 1_000, true, retry), Wait::Park);
-        assert_eq!(plan_wait(Some(1_000), 1_000, false, retry), Wait::Now);
-        assert_eq!(plan_wait(Some(500), 1_000, false, retry), Wait::Now);
+        let plan = |due: Option<i64>, upcoming, after_tick| plan_wait(due, upcoming, 1_000, after_tick, retry);
+        assert_eq!(plan(None, None, false), Wait::Park);
+        assert_eq!(plan(None, None, true), Wait::Park);
+        assert_eq!(plan(Some(1_000), None, false), Wait::Now);
+        assert_eq!(plan(Some(500), Some(1_250), false), Wait::Now);
         // Still due right after a tick -> transient failure -> retry delay, never a busy loop.
-        assert_eq!(plan_wait(Some(500), 1_000, true, retry), Wait::Sleep(retry));
-        assert_eq!(
-            plan_wait(Some(1_250), 1_000, false, retry),
-            Wait::Sleep(Duration::from_millis(250))
-        );
+        assert_eq!(plan(Some(500), None, true), Wait::Sleep(retry));
+        // Unless something else is due before that.
+        assert_eq!(plan(Some(500), Some(9_000), true), Wait::Sleep(retry));
+        assert_eq!(plan(Some(500), Some(1_250), true), Wait::Sleep(Duration::from_millis(250)));
+        assert_eq!(plan(Some(1_250), Some(1_250), false), Wait::Sleep(Duration::from_millis(250)));
         // Far-future items are capped so wall-clock jumps are noticed within a minute.
-        assert_eq!(
-            plan_wait(Some(1_000 + 3_600_000), 1_000, false, retry),
-            Wait::Sleep(Duration::from_secs(60))
-        );
+        let far = Some(1_000 + 3_600_000);
+        assert_eq!(plan(far, far, false), Wait::Sleep(Duration::from_secs(60)));
 
         let mut r = Duration::from_millis(RETRY_BASE_MS);
         let mut seen = Vec::new();
@@ -886,6 +896,28 @@ mod tests {
         assert_eq!(ids, ["r-early"]);
         assert!(t1.elapsed() < Duration::from_secs(2));
         assert!(store.next_due_ms().is_some());
+
+        handle.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_reminder_is_on_time_while_a_message_cannot_be_sent() {
+        use tokio::time::{timeout, Instant};
+
+        let dir = temp_dir("zalo-sched-stuck");
+        let store = Arc::new(SchedulerStore::open(&dir));
+        let started = Instant::now();
+        store.reminders_add(json!({ "id": "r", "remindAt": now_ms() + 700 })).unwrap();
+        // The ticks here don't do anything about messages, as if there was no connection.
+        store.scheduled_add(message("stuck", "9", now_ms() + 100)).unwrap();
+        let (handle, mut rx) = spawn_test_loop(&store);
+        for expected in [vec![], vec!["r".to_string()]] {
+            assert_eq!(timeout(Duration::from_secs(4), rx.recv()).await.unwrap().unwrap(), expected);
+        }
+        assert!(started.elapsed() >= Duration::from_millis(650), "too early: {:?}", started.elapsed());
+        // From here on there is only the retry to wait for.
+        assert!(timeout(Duration::from_millis(500), rx.recv()).await.is_err());
 
         handle.abort();
         let _ = fs::remove_dir_all(&dir);

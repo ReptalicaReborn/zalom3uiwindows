@@ -302,9 +302,10 @@ pub fn wait_for_instances_to_exit(root_dir: &Path, timeout: Duration) -> bool {
 
 /// Reaps a detached child process on Unix so exited `--ui` / `--daemon` children never linger
 /// as `<defunct>` zombies (without using `SIGCHLD = SIG_IGN`, which would break `Command::output`).
-fn reap_child_in_background(mut child: std::process::Child) {
+fn reap_child_in_background(child: std::process::Child) {
     #[cfg(unix)]
     {
+        let mut child = child;
         let _ = std::thread::Builder::new()
             .name("zalo-child-reaper".to_string())
             .spawn(move || {

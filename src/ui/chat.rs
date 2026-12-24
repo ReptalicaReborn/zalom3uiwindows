@@ -168,6 +168,23 @@ pub fn effective_attachment_body_text(msg: &ChatMessage) -> Option<String> {
     Some(clean)
 }
 
+/// The text that the bubble of `msg` shows, next to what is attached.
+pub fn shown_text(msg: &ChatMessage) -> Option<String> {
+    match msg.attachment.as_ref().and_then(|a| a.kind.as_deref()) {
+        Some("photo" | "gif" | "video") => effective_media_caption(msg),
+        _ => effective_attachment_body_text(msg),
+    }
+}
+
+/// What "Copy" copies: the text, or the address of a link without one.
+fn text_to_copy(msg: &ChatMessage) -> Option<String> {
+    let link = || {
+        let link = msg.attachment.as_ref().filter(|a| matches!(a.kind.as_deref(), Some("link" | "embed")))?;
+        link.href.clone().filter(|href| !href.trim().is_empty())
+    };
+    shown_text(msg).or_else(link)
+}
+
 /// Inserts zero-width break opportunities (`U+200B`) inside long unbroken tokens (URLs, hashes,
 /// long strings without spaces) so GPUI wraps them inside narrow chat bubbles instead of
 /// overflowing small windows. Never mutates the underlying `ChatMessage::text` used for copying.
@@ -2869,13 +2886,13 @@ fn focused_message_overlay(
             motion,
             cx,
         ));
-        if !msg.text.trim().is_empty() && msg.attachment.is_none() {
+        if let Some(text) = text_to_copy(msg) {
             items.push(toolbar_item(
                 "tb-copy",
                 ICON_COPY,
                 "Copy",
                 false,
-                Message::CopyText(msg.text.clone()),
+                Message::CopyText(text),
                 p,
                 motion,
                 cx,
@@ -2891,7 +2908,8 @@ fn focused_message_overlay(
             motion,
             cx,
         ));
-        if app.settings.translation_enabled && !msg.text.trim().is_empty() {
+        let text = shown_text(msg).filter(|text| !text.trim().is_empty());
+        if let Some(text) = text.clone().filter(|_| app.settings.translation_enabled) {
             items.push(toolbar_item(
                 "tb-translate",
                 ICON_TRANSLATE,
@@ -2899,7 +2917,7 @@ fn focused_message_overlay(
                 false,
                 Message::TranslateMessage {
                     msg_id: msg.id.clone(),
-                    text: msg.text.clone(),
+                    text,
                 },
                 p,
                 motion,
@@ -2942,7 +2960,7 @@ fn focused_message_overlay(
             .thread_info
             .get(&thread.key())
             .is_none_or(crate::ui::ThreadInfoState::can_pin_note);
-        if is_group && can_pin_note && !msg.text.trim().is_empty() {
+        if let Some(text) = text.filter(|_| is_group && can_pin_note) {
             items.push(toolbar_item(
                 "tb-pin",
                 ICON_PIN_OUTLINED,
@@ -2950,7 +2968,7 @@ fn focused_message_overlay(
                 false,
                 Message::PinMessageAsNote {
                     group_id: thread.id.clone(),
-                    text: msg.text.clone(),
+                    text,
                 },
                 p,
                 motion,
@@ -4113,6 +4131,9 @@ mod tests {
         assert_eq!(effective_media_caption(&p2), None);
         assert_eq!(effective_media_caption(&p3).as_deref(), Some("Real caption"));
 
+        assert_eq!(text_to_copy(&p1), None);
+        assert_eq!(text_to_copy(&p3).as_deref(), Some("Real caption"));
+
         let msgs = vec![p1, p2, p3];
         let flags = compute_bubble_grouping(&msgs);
         let items = group_messages_for_display(&msgs, &flags, true);
@@ -4123,6 +4144,21 @@ mod tests {
                 MessageDisplayItem::Single(2),
             ]
         );
+    }
+
+    #[test]
+    fn copying_a_message_with_a_link_card_gives_what_was_written_or_the_address() {
+        let mut link = photo_msg("l1", "u1", false, 1_000);
+        let card = link.attachment.as_mut().unwrap();
+        (card.kind, card.href) = (Some("link".to_string()), Some("https://example.com/a".to_string()));
+        for (text, copied) in [
+            ("", "https://example.com/a"),
+            ("https://example.com/a", "https://example.com/a"),
+            ("Look at https://example.com/a", "Look at https://example.com/a"),
+        ] {
+            link.text = text.to_string();
+            assert_eq!(text_to_copy(&link).as_deref(), Some(copied), "{text}");
+        }
     }
 
     #[test]

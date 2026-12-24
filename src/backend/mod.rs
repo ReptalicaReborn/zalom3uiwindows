@@ -836,15 +836,17 @@ pub(crate) fn apply_xdg_autostart(
         .map_err(|e| format!("Failed to write autostart entry {}: {e}", path.display()))
 }
 
-/// Builds the XDG `.desktop` autostart entry, quoting `Exec` per the Desktop Entry spec.
+/// Builds the XDG `.desktop` autostart entry, quoting `Exec` per the Desktop Entry spec: a character
+/// is escaped inside the quotes with a backslash, and every backslash in the file with another one.
 pub fn format_xdg_autostart_entry(exe: &Path, start_minimized: bool) -> String {
     let raw = exe.display().to_string();
     let mut quoted = String::with_capacity(raw.len() + 2);
     quoted.push('"');
     for ch in raw.chars() {
         match ch {
-            '"' | '`' | '$' | '\\' => {
-                quoted.push('\\');
+            '\\' => quoted.push_str(r"\\\\"),
+            '"' | '`' | '$' => {
+                quoted.push_str(r"\\");
                 quoted.push(ch);
             }
             '%' => quoted.push_str("%%"),
@@ -1144,13 +1146,13 @@ mod tests {
     fn xdg_autostart_entry_quotes_exec_and_toggles_file() {
         let exe = Path::new("/opt/My Apps/zalo$1%x");
         let entry = format_xdg_autostart_entry(exe, true);
-        assert!(entry.contains("Exec=\"/opt/My Apps/zalo\\$1%%x\" --minimized\n"), "{entry}");
+        assert!(entry.contains(r#"Exec="/opt/My Apps/zalo\\$1%%x" --minimized"#), "{entry}");
         assert!(entry.starts_with("[Desktop Entry]\n"));
 
         let dir = temp_dir("zalo-xdg-autostart");
         apply_xdg_autostart(&dir, exe, true, false).unwrap();
         let written = std::fs::read_to_string(dir.join(XDG_AUTOSTART_FILE)).unwrap();
-        assert!(written.contains("Exec=\"/opt/My Apps/zalo\\$1%%x\"\n"), "{written}");
+        assert!(written.contains("Exec=\"/opt/My Apps/zalo\\\\$1%%x\"\n"), "{written}");
         apply_xdg_autostart(&dir, exe, false, false).unwrap();
         assert!(!dir.join(XDG_AUTOSTART_FILE).exists());
         apply_xdg_autostart(&dir, exe, false, false).unwrap();
