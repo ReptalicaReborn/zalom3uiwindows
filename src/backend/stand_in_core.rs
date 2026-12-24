@@ -105,6 +105,10 @@ impl StandInCore {
     }
 
     async fn send_events(State(core): State<Self>, ws: WebSocketUpgrade) -> Response {
+        let told = core.replies.lock().unwrap().get("GET /ws").map(|(status, _)| *status);
+        if let Some(refused) = told.filter(|status| *status != 101) {
+            return StatusCode::from_u16(refused).unwrap().into_response();
+        }
         let mut events = core.events.subscribe();
         ws.on_upgrade(async move |mut socket: WebSocket| {
             loop {

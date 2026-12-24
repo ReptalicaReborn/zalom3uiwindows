@@ -515,6 +515,10 @@ pub fn spawn_scheduler_loop(
             let presence = Arc::clone(&presence);
             let event_tx = event_tx.clone();
             async move {
+                // First, as sending can take a while.
+                if core_mgr.settings().desktop_settings().notes_reminders_enabled {
+                    fire_due_reminders(&store, &presence, &event_tx, now);
+                }
                 let Delivery { sent, given_up } = process_scheduled_due(&store, &core_mgr, now).await;
                 match sent {
                     0 => {}
@@ -523,9 +527,6 @@ pub fn spawn_scheduler_loop(
                 }
                 for message in &given_up {
                     announce_given_up(message, &presence, &event_tx);
-                }
-                if core_mgr.settings().desktop_settings().notes_reminders_enabled {
-                    fire_due_reminders(&store, &presence, &event_tx, now);
                 }
             }
         })

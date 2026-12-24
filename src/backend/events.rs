@@ -638,7 +638,7 @@ static LAST_CHIME_MS: AtomicU64 = AtomicU64::new(0);
 fn should_play_chime_at(now_ms: u64, last: &AtomicU64) -> bool {
     let mut prev = last.load(Ordering::Relaxed);
     loop {
-        if prev != 0 && now_ms.saturating_sub(prev) < CHIME_DEBOUNCE_MS {
+        if prev != 0 && now_ms.abs_diff(prev) < CHIME_DEBOUNCE_MS {
             return false;
         }
         match last.compare_exchange_weak(
@@ -952,6 +952,8 @@ impl EventSink {
             }
         };
         let mut wait = RECONNECT_AFTER;
+        // The windows may have loaded something in the time before a connection that didn't come
+        // about at once.
         let mut missed_events = false;
         loop {
             let connect = tokio_tungstenite::connect_async(request.clone());
@@ -962,12 +964,12 @@ impl EventSink {
                     }
                     self.pass_on_events_of(socket).await;
                     self.server_is_gone();
-                    missed_events = true;
                     wait = RECONNECT_AFTER;
                 }
                 Ok(Err(err)) => tracing::debug!("Can't connect to {}: {err}", request.uri()),
                 Err(_) => tracing::debug!("Can't connect to {}: no answer", request.uri()),
             }
+            missed_events = true;
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(RECONNECT_AFTER_MAX);
         }
@@ -1660,6 +1662,8 @@ mod tests {
         assert!(!should_play_chime_at(11_199, &last));
         assert!(should_play_chime_at(11_200, &last));
         assert!(!should_play_chime_at(12_000, &last));
+        // The clock was set back.
+        assert!(should_play_chime_at(5_000, &last));
     }
 
     #[test]
@@ -2030,6 +2034,22 @@ mod tests {
         hear(&mut events, "caught up", |event| matches!(event, BackendEvent::Resync).then_some(())).await;
         assert!(!presence.call_is_on(), "it ended in the meantime");
         eventually("connected again", || server.listeners() == 1).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn what_was_loaded_before_the_first_connection_is_checked() {
+        let server = StandInCore::start().await;
+        server.reply("GET /ws", 503, Value::Null);
+        let (sink, mut events, dir) = sink("late-events", server.settings());
+        let _loop = AbortOnDrop(
+            spawn_event_loop(Arc::clone(&sink.core_mgr), Arc::clone(&sink.presence), sink.event_tx.clone())
+                .abort_handle(),
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        server.reply("GET /ws", 101, Value::Null);
+        hear(&mut events, "caught up", |event| matches!(event, BackendEvent::Resync).then_some(())).await;
+        eventually("connected", || server.listeners() == 1).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

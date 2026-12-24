@@ -182,13 +182,12 @@ fn atomic_write_bytes_inner(path: &Path, bytes: &[u8], sync: bool) -> Result<(),
             .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
     }
     let tmp_path = unique_tmp_path(path);
-
-    {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        // Everything this app saves is somebody's private business.
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    // Everything this app saves is somebody's private business.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let write = || {
         let mut file = options
             .open(&tmp_path)
             .map_err(|e| format!("Failed to create temp file {}: {e}", tmp_path.display()))?;
@@ -197,12 +196,14 @@ fn atomic_write_bytes_inner(path: &Path, bytes: &[u8], sync: bool) -> Result<(),
         if sync {
             let _ = file.sync_all();
         }
-    }
-
+        Ok(())
+    };
+    let replace = || {
+        rename_when_free(&tmp_path, path).map_err(|e| format!("Failed to replace {}: {e}", path.display()))
+    };
     // If this fails, what was saved before is still there.
-    rename_when_free(&tmp_path, path).map_err(|e| {
+    write().and_then(|()| replace()).inspect_err(|_| {
         let _ = fs::remove_file(&tmp_path);
-        format!("Failed to replace {}: {e}", path.display())
     })
 }
 
