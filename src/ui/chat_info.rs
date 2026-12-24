@@ -84,12 +84,8 @@ pub fn view_chat_info(
         thread.name.clone()
     };
     let subtitle = if is_group {
-        let count = info.map(|i| i.members.len()).unwrap_or(0);
-        Some(if count > 0 {
-            format!("{count} members")
-        } else {
-            "Group conversation".to_string()
-        })
+        let count = info.and_then(ThreadInfoState::member_count);
+        Some(count.map_or("Group conversation".to_string(), |count| format!("{count} members")))
     } else {
         info.and_then(|i| i.last_online)
             .filter(|&t| t > 0)
@@ -377,7 +373,7 @@ pub fn view_chat_info(
 
         // ---- Members.
         if let Some(info) = info {
-            if !info.members.is_empty() {
+            if let Some(count) = info.member_count() {
                 let mut card = div().flex().flex_col().child(
                     row()
                         .w_full()
@@ -387,7 +383,7 @@ pub fn view_chat_info(
                         .pb(px(6.0))
                         .gap(px(8.0))
                         .child(
-                            ty::title_small(format!("{} members", info.members.len()))
+                            ty::title_small(format!("{count} members, you included"))
                                 .flex_1()
                                 .font_weight(SEMIBOLD)
                                 .text_color(p.on_surface),
@@ -685,8 +681,9 @@ pub fn view_chat_info(
     sections.push(info_card(look, &p).into_any_element());
 
     if is_group {
-        // ---- Group settings: pinned notes, disappearing messages, rename, leave.
-        let board_notes = info.map(|i| i.board_notes.as_slice()).unwrap_or(&[]);
+        // ---- Group settings: the group's board, disappearing messages, rename, leave.
+        let mut board_notes: Vec<_> = info.map(|i| i.board_notes.iter().collect()).unwrap_or_default();
+        board_notes.sort_by_key(|note| !note.pinned);
         let note_count = board_notes.len();
         let can_pin_note = allowed(ThreadInfoState::can_pin_note);
         let can_rename = allowed(ThreadInfoState::can_rename_group);
@@ -721,8 +718,10 @@ pub fn view_chat_info(
                             .px(px(12.0))
                             .flex()
                             .items_center()
+                            .gap(px(8.0))
                             .rounded(px(12.0))
                             .bg(p.surface_container_high)
+                            .children(note.pinned.then(|| svg_icon(ICON_PIN, 16.0, p.primary)))
                             .child(
                                 ty::body_medium(note.title.clone())
                                     .truncate()
@@ -754,7 +753,7 @@ pub fn view_chat_info(
             .child(info_row(
                 None,
                 ICON_PIN_OUTLINED,
-                "Pinned notes",
+                "Group board",
                 Some(match note_count {
                     0 => "None".to_string(),
                     n => n.to_string(),

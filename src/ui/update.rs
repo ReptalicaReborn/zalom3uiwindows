@@ -174,6 +174,16 @@ impl ZaloApp {
             chats.into_iter().partition(|chat| self.concealed.conceals(&chat.key()));
     }
 
+    /// Remembers that the user wrote in these chats, so they are no message requests, whoever has
+    /// the last word later.
+    fn note_written_in(&mut self, keys: impl IntoIterator<Item = String>) {
+        let known = self.settings.moved_to_main.len();
+        self.settings.moved_to_main.extend(keys);
+        if self.settings.moved_to_main.len() != known {
+            self.save_settings();
+        }
+    }
+
     /// Adds a chat that the core doesn't list yet.
     fn add_thread(&mut self, chat: ThreadSummary) {
         if self.thread(&chat.kind, &chat.id).is_some() {
@@ -1363,6 +1373,9 @@ impl ZaloApp {
             tasks.push(Task::done(Message::FetchPoll(pid)));
         }
         let key = msg.thread_key();
+        if msg.is_self && msg.thread_kind == "user" {
+            self.note_written_in([key.clone()]);
+        }
         let counts_as_unread = !msg.is_self
             && self.chat_scrolled_up
             && self.active_thread.as_ref().is_some_and(|a| {
@@ -1988,7 +2001,10 @@ impl ZaloApp {
             self.group_note_input.clear();
             self.composer_mentions.clear();
             self.reply_to = None;
+            self.composer_panel = ComposerPanel::None;
         }
+        // Beside the chat, the info follows it. Over the chat, it's in the way.
+        self.chat_info_open &= chat::can_dock_info(self.window_width);
         self.active_thread = Some(tref.clone());
         self.unlocked_chat = self.concealed.conceals(&key).then(|| tref.clone());
         self.chat_scrolled_up = false;
@@ -2021,6 +2037,7 @@ impl ZaloApp {
         self.chat_scrolled_up = false;
         self.chat_unread_below = 0;
         self.chat_info_open = false;
+        self.composer_panel = ComposerPanel::None;
         self.in_chat_search_open = false;
         self.in_chat_search_query.clear();
         self.in_chat_search_cursor = 0;
@@ -2577,6 +2594,8 @@ impl ZaloApp {
                                 tasks.push(task);
                             }
                         }
+                        let mine = |t: &&ThreadSummary| t.kind == "user" && t.last_message.as_ref().is_some_and(|m| m.is_self);
+                        self.note_written_in(list.iter().filter(mine).map(ThreadSummary::key).collect::<Vec<_>>());
                         self.set_threads(list);
                     }
                     Err(err) => tracing::debug!("Threads load error: {err}"),
@@ -2919,6 +2938,9 @@ impl ZaloApp {
                         let own_id = self.status.own_id.as_deref();
                         for m in &mut incoming {
                             normalize_own_message(m, own_id);
+                        }
+                        if key.starts_with("user:") && incoming.iter().any(|m| m.is_self) {
+                            self.note_written_in([key.clone()]);
                         }
                         incoming.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
                         let incoming_len = incoming.len();

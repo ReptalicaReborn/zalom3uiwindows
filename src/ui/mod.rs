@@ -38,7 +38,8 @@ use gpui_kit::{
     div, px, size, AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context,
     Entity, EntityInputHandler as _, ExternalPaths, FocusHandle, Global, InteractiveElement as _, IntoElement,
     KeyDownEvent, Keystroke, ListAlignment, ListState, MouseMoveEvent, ParentElement as _, Render, SharedString,
-    Styled as _, Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, Window, WindowAppearance,
+    WindowBounds, WindowOptions,
 };
 
 use crate::backend::relay::RelayStatusDto;
@@ -150,6 +151,23 @@ pub struct ThreadInfoState {
     pub own_role: Option<GroupRole>,
     /// What this group's settings keep plain members from doing.
     pub locks: GroupLocks,
+}
+
+impl ThreadInfoState {
+    /// How many are in the group, once that's known. The core leaves the user out of the members.
+    pub fn member_count(&self) -> Option<usize> {
+        (!self.members.is_empty()).then(|| self.members.len() + 1)
+    }
+
+    /// What to show of the group's board over the chat, and how much there is of that: what is
+    /// pinned, or else the newest entry.
+    pub fn board_banner(&self) -> Option<(&BoardNoteItem, String)> {
+        let pinned: Vec<_> = self.board_notes.iter().filter(|note| note.pinned).collect();
+        match pinned.first() {
+            Some(top) => Some((top, format!("{} pinned", pinned.len()))),
+            None => Some((self.board_notes.first()?, format!("{} on the group board", self.board_notes.len()))),
+        }
+    }
 }
 
 /// What the core answered about a chat. The parts it couldn't tell are `None`: what is known of
@@ -2049,6 +2067,17 @@ fn root_layers(
     root.into_any_element()
 }
 
+/// Covers the chat while a menu of the chat list is open: a click beside it only closes it.
+fn menu_dismisser(app: &ZaloApp, cx: &Context<ZaloApp>) -> Option<impl IntoElement> {
+    let close = match &app.thread_menu_open {
+        Some(key) => Message::ToggleThreadMenu(key.clone()),
+        None if app.list_menu_open => Message::ToggleListMenu,
+        None => return None,
+    };
+    let cover = div().id("list-menu-dismiss").occlude().absolute().inset_0();
+    Some(cover.on_click(ZaloApp::on_click(close, cx)))
+}
+
 /// The signed-in workspace: the adaptive split view (`list | chat | info`) on wide windows, or
 /// one pane at a time on narrow ones with Android-style push transitions between them.
 fn workspace(
@@ -2147,7 +2176,16 @@ fn workspace(
                 .child(thread_list::view_thread_list(app, p, false, window, cx)),
         )
         .child(divider())
-        .child(div().flex_1().h_full().min_w(px(0.0)).overflow_hidden().child(center));
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .h_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .child(center)
+                .children(menu_dismisser(app, cx)),
+        );
     if drawer.should_render() {
         if let Some(t) = active_thread.or(app.last_open_thread.as_ref()) {
             let cp = chat_palette(t);

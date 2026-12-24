@@ -1201,6 +1201,7 @@ pub struct DesktopSettings {
     pub vip_chats: HashSet<String>,
     #[serde(default)]
     pub message_requests_enabled: bool,
+    /// Chats that are no message requests: the user wrote in them, or moved them to the main list.
     #[serde(default)]
     pub moved_to_main: HashSet<String>,
     #[serde(default)]

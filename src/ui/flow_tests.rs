@@ -1010,6 +1010,93 @@ async fn pictures_that_were_held_back_load_when_clicked_and_videos_are_not_leafe
     assert_eq!(rig.app.lightbox_gallery.iter().map(|(url, _)| url.as_str()).collect::<Vec<_>>(), [first, last]);
 }
 
+#[tokio::test]
+async fn only_strangers_nobody_answered_are_message_requests() {
+    let mut rig = Rig::new().await;
+    rig.app.settings.message_requests_enabled = true;
+    let chat = |id: &str, more: Value| {
+        let mut chat = json!({
+            "id": id, "kind": "user", "name": id, "lastMessage": message(id, &user(id), 1, "hi"),
+        });
+        chat.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        chat
+    };
+    let mut answered = message("m", &user("answered"), 1, "ok");
+    answered["isSelf"] = json!(true);
+    let chats = json!([
+        chat("stranger", json!({})),
+        chat("friend", json!({})),
+        chat("me", json!({})),
+        chat("pinned", json!({ "pinned": true })),
+        chat("answered", json!({ "lastMessage": answered })),
+        chat("shop", json!({ "isOfficialAccount": true })),
+    ]);
+    let requests = |app: &ZaloApp| {
+        let friends = app.friends.iter().map(|f| f.id.as_str()).collect();
+        let is_request = |t: &&ThreadSummary| thread_list::is_request_thread(app, t, &t.key(), &friends);
+        app.threads.iter().filter(is_request).map(|t| t.id.clone()).collect::<Vec<_>>()
+    };
+    rig.chats(chats.clone()).await;
+    // Everyone could be a friend until the app knows who is.
+    assert!(requests(&rig.app).is_empty());
+    rig.app.friends = vec![Person { id: "friend".to_string(), ..Default::default() }];
+    assert_eq!(requests(&rig.app), ["stranger"]);
+
+    // They write back.
+    let mut chats = chats;
+    chats[4]["lastMessage"] = message("m2", &user("answered"), 2, "thanks");
+    rig.chats(chats.clone()).await;
+    assert_eq!(requests(&rig.app), ["stranger"]);
+
+    // Opening the chat shows that the user wrote there, before all this.
+    let mut old = message("m0", &user("stranger"), 0, "hello?");
+    old["isSelf"] = json!(true);
+    rig.core.reply("GET /api/threads/user/stranger/messages", 200, json!({ "messages": [old] }));
+    rig.send(Message::SelectThread(user("stranger"))).await;
+    assert!(requests(&rig.app).is_empty());
+}
+
+#[tokio::test]
+async fn opening_a_chat_shows_its_messages() {
+    let mut rig = Rig::new().await;
+    rig.chats(json!([{ "id": "111", "kind": "user" }, { "id": "222", "kind": "group" }])).await;
+    for (window_width, info_stays) in [(800.0, false), (1400.0, true)] {
+        rig.app.window_width = window_width;
+        rig.send(Message::SelectThread(user("111"))).await;
+        rig.send(Message::ToggleChatInfo).await;
+        rig.app.composer_panel = ComposerPanel::Attachments;
+        assert!(rig.app.chat_info_open);
+
+        rig.send(Message::SelectThread(group("222"))).await;
+        assert_eq!(rig.app.chat_info_open, info_stays, "{window_width}");
+        assert_eq!(rig.app.composer_panel, ComposerPanel::None);
+        rig.app.chat_info_open = false;
+    }
+}
+
+#[tokio::test]
+async fn the_user_counts_as_a_member_of_the_group() {
+    let mut rig = Rig::new().await;
+    let members = json!({ "members": [{ "id": "1", "name": "Lan" }, { "id": "2", "name": "Minh" }] });
+    rig.core.reply("GET /api/threads/group/222/info", 200, members);
+    let task = rig.app.fetch_thread_info_task(group("222"));
+    rig.finish(task).await;
+    assert_eq!(rig.app.thread_info["group:222"].member_count(), Some(3));
+    assert_eq!(ThreadInfoState::default().member_count(), None);
+}
+
+#[test]
+fn the_banner_counts_what_is_pinned_and_not_the_whole_board() {
+    let entry = |title: &str, pinned| BoardNoteItem { title: title.to_string(), pinned, ..Default::default() };
+    let board = |board_notes| ThreadInfoState { board_notes, ..Default::default() };
+    let banner = |info: &ThreadInfoState| info.board_banner().map(|(note, count)| (note.title.clone(), count));
+    assert_eq!(banner(&board(vec![])), None);
+    let some = board(vec![entry("poll", false), entry("rules", true), entry("note", false), entry("link", true)]);
+    assert_eq!(banner(&some), Some(("rules".to_string(), "2 pinned".to_string())));
+    let none = board(vec![entry("newest", false), entry("older", false)]);
+    assert_eq!(banner(&none), Some(("newest".to_string(), "2 on the group board".to_string())));
+}
+
 /// Opens a chat with one photo in it, which can be had from these links.
 async fn open_chat_with_photo(rig: &mut Rig, preview: &str, href: &str) {
     let mut photo = message("m1", &user("111"), 1000, "");

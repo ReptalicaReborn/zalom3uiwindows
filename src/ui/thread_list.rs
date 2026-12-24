@@ -125,10 +125,15 @@ struct Env {
     q_folded: Rc<String>,
 }
 
-fn is_request_thread(app: &ZaloApp, t: &ThreadSummary, key: &str, friend_ids: &HashSet<&str>) -> bool {
+/// Whether a chat is a message request: a stranger's, that the user neither answered nor pinned.
+/// While the friends aren't known, nobody is taken for a stranger.
+pub(super) fn is_request_thread(app: &ZaloApp, t: &ThreadSummary, key: &str, friend_ids: &HashSet<&str>) -> bool {
     app.settings.message_requests_enabled
         && t.kind == "user"
         && !t.is_official_account
+        && !t.pinned
+        && !t.last_message.as_ref().is_some_and(|m| m.is_self)
+        && app.status.own_id.as_deref() != Some(t.id.as_str())
         && !friend_ids.is_empty()
         && !friend_ids.contains(t.id.as_str())
         && !app.settings.moved_to_main.contains(key)

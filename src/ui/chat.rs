@@ -492,8 +492,7 @@ fn chat_display_name(app: &ZaloApp, thread: &ThreadSummary) -> String {
 
 fn default_subtitle(is_group: bool, info: Option<&ThreadInfoState>, now: i64) -> Option<String> {
     if is_group {
-        let count = info.map(|i| i.members.len()).unwrap_or(0);
-        (count > 0).then(|| format!("{count} members"))
+        info?.member_count().map(|count| format!("{count} members"))
     } else {
         info.and_then(|i| i.last_online)
             .filter(|&t| t > 0)
@@ -809,8 +808,8 @@ pub fn view_chat_pane(
 
     // ---- Pinned group board notes banner
     if let Some(info) = info {
-        if is_group && !info.board_notes.is_empty() {
-            top_section = top_section.child(pinned_banner(info, &p, motion, cx));
+        if is_group {
+            top_section = top_section.children(pinned_banner(info, &p, motion, cx));
         }
     }
 
@@ -1315,15 +1314,14 @@ fn in_chat_search_bar(
         .into_any_element()
 }
 
-/// `PinnedMessageBanner`: pin in a `primaryContainer` circle and the newest note.
+/// `PinnedMessageBanner`: pin in a `primaryContainer` circle and what is pinned.
 fn pinned_banner(
     info: &ThreadInfoState,
     p: &M3Palette,
     motion: Motion,
     cx: &Context<ZaloApp>,
-) -> AnyElement {
-    let top = info.board_notes.iter().find(|n| n.pinned).unwrap_or(&info.board_notes[0]);
-    let count = info.board_notes.len();
+) -> Option<AnyElement> {
+    let (top, count) = info.board_banner()?;
     let first_line = top
         .title
         .lines()
@@ -1336,13 +1334,11 @@ fn pinned_banner(
         .flex_1()
         .min_w(px(0.0))
         .child(ty::body_medium(line).text_color(p.on_surface).truncate());
-    if count > 1 {
-        texts = texts.child(
-            ty::body_small(format!("{count} pinned notes")).text_color(p.on_surface_variant),
-        );
+    if !count.starts_with("1 ") {
+        texts = texts.child(ty::body_small(count).text_color(p.on_surface_variant));
     }
 
-    pressable("chat-pinned-banner", p.on_surface)
+    let banner = pressable("chat-pinned-banner", p.on_surface)
         .surface(p.surface_container_high)
         .motion(motion)
         .w_full()
@@ -1364,8 +1360,8 @@ fn pinned_banner(
                 .justify_center()
                 .child(svg_icon(ICON_PIN_OUTLINED, 16.0, p.on_primary_container)),
         )
-        .child(texts)
-        .into_any_element()
+        .child(texts);
+    Some(banner.into_any_element())
 }
 
 // ============================================================================
