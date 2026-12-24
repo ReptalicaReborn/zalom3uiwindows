@@ -304,14 +304,27 @@ impl Attachment {
             .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
     }
 
-    pub fn display_image_url(&self) -> Option<&str> {
+    /// The links its picture can be had from, starting with the one to draw in a chat.
+    fn picture_links(&self) -> [Option<&str>; 2] {
+        let preview = self.remote_thumb();
+        let file = self.remote_href().filter(|_| self.clip_url().is_none());
         match self.kind.as_deref() {
-            Some("sticker") => self.remote_thumb(),
-            Some("photo" | "gif" | "video") => self
-                .remote_thumb()
-                .or_else(|| self.remote_href().filter(|_| self.clip_url().is_none())),
-            _ => None,
+            Some("sticker") => [preview, None],
+            // The preview of a GIF stands still.
+            Some("gif") => [file, preview],
+            Some("photo" | "video") => [preview, file],
+            _ => [None, None],
         }
+    }
+
+    pub fn display_image_url(&self) -> Option<&str> {
+        self.picture_links().into_iter().flatten().next()
+    }
+
+    /// Another link to the picture at `url`, if that is one of its links.
+    pub fn other_picture_url(&self, url: &str) -> Option<&str> {
+        let links = self.picture_links();
+        links.contains(&Some(url)).then(|| links.into_iter().flatten().find(|link| *link != url))?
     }
 
     /// The file behind a video, or behind a GIF that Zalo delivers as one. It takes a video player:
@@ -1576,6 +1589,22 @@ mod core_contract_tests {
         let still = Attachment { thumb: Some("https://v.example/still.jpg".into()), ..attachment("video", "https://v.example/clip.mp4") };
         assert_eq!(still.display_image_url(), Some("https://v.example/still.jpg"));
         assert_eq!(attachment("video", "file:///clip.mp4").clip_url(), None);
+    }
+
+    #[test]
+    fn a_picture_can_be_had_from_two_links() {
+        let [small, big] = ["https://p.example/small", "https://p.example/big.gif"];
+        // A photo is drawn from its preview. That of a GIF stands still.
+        for (kind, first, other) in [("photo", small, big), ("gif", big, small)] {
+            let picture = Attachment { thumb: Some(small.into()), ..attachment(kind, big) };
+            assert_eq!(picture.display_image_url(), Some(first), "{kind}");
+            assert_eq!(picture.other_picture_url(first), Some(other), "{kind}");
+            assert_eq!(picture.other_picture_url(other), Some(first), "{kind}");
+            assert_eq!(picture.other_picture_url("https://p.example/another"), None);
+        }
+        let clip = Attachment { thumb: Some(small.into()), ..attachment("video", big) };
+        assert_eq!((clip.display_image_url(), clip.other_picture_url(small)), (Some(small), None));
+        assert_eq!(attachment("photo", big).other_picture_url(big), None);
     }
 
     #[test]

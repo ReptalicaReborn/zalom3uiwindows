@@ -709,7 +709,15 @@ pub enum Message {
     StorageBreakdownLoaded(StorageBreakdown),
     ClearMediaCache,
     MediaCacheCleared(Result<(u64, StorageBreakdown), String>),
-    ImageLoaded { url: String, picture: Result<pictures::Decoded, String> },
+    ImageLoaded {
+        url: String,
+        /// The link that was tried: another one of the same picture, if `url` didn't work.
+        link: String,
+        max_side: u32,
+        picture: Result<pictures::Decoded, String>,
+    },
+    /// It's time to try a picture again. Drawing asks for it, if it's still on screen.
+    ImageRetryDue,
     ActionResult(Result<String, String>),
 
     // 2-process daemon synchronization
@@ -932,8 +940,8 @@ pub struct ZaloApp {
     pub image_inflight: HashSet<String>,
     /// Attachment links being downloaded to open, so a double click downloads once.
     pub attachments_opening: HashSet<String>,
-    /// Pictures whose last download or decode failed (shown as an error, not a spinner).
-    pub image_failed: HashSet<String>,
+    /// Pictures that couldn't be loaded so far. Those on screen are tried again a few times.
+    pub image_failed: HashMap<String, pictures::Failure>,
     pub lightbox_gallery: Vec<(String, String)>,
     pub lightbox_index: usize,
     pub lightbox_zoom: f32,
@@ -1230,7 +1238,7 @@ impl ZaloApp {
             pictures: pictures::PictureStore::default(),
             image_inflight: HashSet::new(),
             attachments_opening: HashSet::new(),
-            image_failed: HashSet::new(),
+            image_failed: HashMap::new(),
             lightbox_gallery: Vec::new(),
             lightbox_index: 0,
             lightbox_zoom: 1.0,
@@ -1533,9 +1541,41 @@ impl ZaloApp {
     }
 
     /// A downloaded picture ready for `img(ImageSource::Render(..))`, if it's in memory. A picture
-    /// dropped to save memory returns `None` and is fetched again after this frame.
+    /// dropped to save memory returns `None` and is fetched again after this frame, and so is one
+    /// that is due for another try.
     pub fn image(&self, url: &str) -> Option<pictures::Picture> {
-        self.pictures.get(url)
+        let picture = self.pictures.get(url);
+        if picture.is_none() {
+            if let Some(failure) = self.image_failed.get(url) {
+                self.pictures.want_again(url, failure);
+            }
+        }
+        picture
+    }
+
+    /// The profile picture at `url`. Those of the chat list are loaded beforehand, others by this.
+    pub fn avatar_image(&self, url: &str) -> Option<pictures::Picture> {
+        if url.is_empty() || self.settings.hide_avatars {
+            return None;
+        }
+        self.image_or_load(url, pictures::MAX_SIDE)
+    }
+
+    /// The profile picture of someone in a group. The core doesn't tell that of a stranger.
+    pub fn person_image(&self, user_id: &str) -> Option<pictures::Picture> {
+        let friend = self.friends.iter().find(|f| f.id == user_id).map(|f| f.avatar.as_str());
+        let url = friend.filter(|url| !url.is_empty());
+        self.avatar_image(url.or_else(|| Some(&self.thread("user", user_id)?.avatar))?)
+    }
+
+    /// Why [`Self::image`] has nothing.
+    pub fn missing_image(&self, url: &str) -> pictures::Missing {
+        match self.image_failed.get(url) {
+            _ if self.image_inflight.contains(url) => pictures::Missing::Loading,
+            Some(failure) if !failure.will_retry() => pictures::Missing::Failed,
+            None if !self.pictures.known(url) => pictures::Missing::HeldBack,
+            _ => pictures::Missing::Loading,
+        }
     }
 
     /// Whether the picture was downloaded, even if it's been dropped from memory since. Use this,
@@ -1551,8 +1591,8 @@ impl ZaloApp {
 
     /// The picture for `url` (or in a file the user picked), which is loaded for this if need be.
     pub fn image_or_load(&self, url: &str, max_side: u32) -> Option<pictures::Picture> {
-        let picture = self.pictures.get(url);
-        if picture.is_none() && !self.image_failed.contains(url) {
+        let picture = self.image(url);
+        if picture.is_none() && !self.image_failed.contains_key(url) {
             self.pictures.want(url, max_side);
         }
         picture
@@ -1797,19 +1837,14 @@ impl Render for ZaloApp {
         self.inputs.apply_focus_requests(window, cx);
 
         // ---- Pictures: stay within the memory budget, free the GPU textures of dropped pictures,
-        // and after this frame fetch again the dropped ones it drew.
+        // and fetch those this frame lacks once it is drawn. (The messages are drawn after this
+        // function returns, so it can't tell whether there are any.)
         self.pictures.enforce_budget();
         self.pictures.release_textures(window);
-        let fetch_wanted = |window: &mut Window, cx: &mut Context<Self>| {
-            let this = cx.weak_entity();
-            window.on_next_frame(move |_, cx| {
-                let _ = this.update(cx, |app, cx| app.fetch_wanted_pictures(cx));
-            });
-        };
-        let has_dropped = self.pictures.has_dropped();
-        if has_dropped {
-            fetch_wanted(window, cx);
-        }
+        let this = cx.weak_entity();
+        App::defer(cx, move |cx| {
+            let _ = this.update(cx, |app, cx| app.fetch_wanted_pictures(cx));
+        });
 
         // ---- Windows Hello: prompts are parented to this window.
         self.hwnd = native_window_handle(window);
@@ -1862,9 +1897,6 @@ impl Render for ZaloApp {
         } else {
             root_layers(app, &p, active_thread_summary.as_ref(), window, cx)
         };
-        if !has_dropped && self.pictures.has_wanted() {
-            fetch_wanted(window, cx);
-        }
         // Linux compositors without server-side decorations (GNOME): draw our own title bar.
         let window_title = self.last_title.clone();
         let content = titlebar::wrap(content, &window_title, &p, window, cx);

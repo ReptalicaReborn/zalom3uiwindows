@@ -17,14 +17,15 @@ use gpui_kit::{
 };
 
 use crate::models::{Attachment, ChatAccent, ThreadSummary};
-use crate::ui::chat::{clip_badges, open_media};
+use crate::ui::chat::{clip_badges, missing_picture, open_media};
 use crate::ui::icons::{
     svg_icon, svg_icon_rotated, ICON_BACK, ICON_BLOCK, ICON_CHECK, ICON_COPY, ICON_DELETE,
     ICON_DRAFTS, ICON_EDIT, ICON_EXPAND_MORE, ICON_EXPORT, ICON_LABEL, ICON_LINK, ICON_LOGOUT,
-    ICON_MARK_UNREAD, ICON_MUTE, ICON_PALETTE, ICON_PERSON_REMOVE, ICON_PHOTO, ICON_PIN,
+    ICON_MARK_UNREAD, ICON_MUTE, ICON_PALETTE, ICON_PERSON_REMOVE, ICON_PIN,
     ICON_PIN_OUTLINED, ICON_REMINDER, ICON_SEARCH, ICON_STAR, ICON_TIMER, ICON_UNMUTE,
 };
 use crate::ui::motion::{self, Motion};
+use crate::ui::pictures::Picture;
 use crate::ui::theme::{accent_swatch_color, hex, lerp_color, Color, M3Palette, Radius};
 use crate::ui::typography::{self as ty, BOLD, MEDIUM, SEMIBOLD};
 use crate::ui::widgets::{
@@ -103,7 +104,7 @@ pub fn view_chat_info(
         .items_center()
         .child(avatar(
             &thread.name,
-            app.image(&thread.avatar),
+            app.avatar_image(&thread.avatar),
             &key,
             is_group,
             92.0,
@@ -224,7 +225,6 @@ pub fn view_chat_info(
         .filter(|m| !m.recalled)
         .filter_map(|m| m.attachment.as_ref())
         .filter(|att| matches!(att.kind.as_deref(), Some("photo" | "gif" | "video")) && att.display_image_url().is_some())
-        .take(20)
         .collect();
     let mut media_card = div().flex().flex_col().child(card_title(
         "Shared media",
@@ -240,7 +240,17 @@ pub fn view_chat_info(
         );
     } else {
         let mut strip = hscroll_area(rid("media-strip")).gap(px(8.0)).px(px(16.0)).pb(px(16.0));
-        for (idx, att) in media.into_iter().enumerate() {
+        for (idx, att) in media.into_iter().take(20).enumerate() {
+            let url = att.display_image_url().unwrap_or_default();
+            let (visual, to_load) = match app.image(url) {
+                Some(image) => (rounded_image(image, 88.0, 88.0, Radius::all(14.0)), None),
+                // A clip plays without its preview.
+                None if att.clip_url().is_some() => (div().into_any_element(), None),
+                None => {
+                    let (what, to_load) = missing_picture(app, url, &p);
+                    (what.into_any_element(), to_load)
+                }
+            };
             let tile = pressable(rid(&format!("media-{idx}")), p.on_surface)
                 .surface(p.surface_container_highest)
                 .radius(14.0)
@@ -253,11 +263,8 @@ pub fn view_chat_info(
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_click_msg(open_media(att), cx);
-            let tile = match app.image(att.display_image_url().unwrap_or_default()) {
-                Some(image) => tile.child(rounded_image(image, 88.0, 88.0, Radius::all(14.0))),
-                None => tile.child(svg_icon(ICON_PHOTO, 24.0, p.on_surface_variant)),
-            };
+                .on_click_msg(to_load.unwrap_or_else(|| open_media(att)), cx)
+                .child(visual);
             strip = strip.child(tile.children(clip_badges(att, 32.0)));
         }
         media_card = media_card.child(strip);
@@ -418,6 +425,7 @@ pub fn view_chat_info(
                             rid(&format!("member-{idx}")),
                             &m.id,
                             &m.name,
+                            app.person_image(&m.id),
                             is_dep,
                             is_creator,
                             can_manage_deputies && !is_self_user,
@@ -534,7 +542,7 @@ pub fn view_chat_info(
                             .on_click_msg(Message::OpenChat(g.clone()), cx)
                             .child(avatar(
                                 &g_name,
-                                app.image(&g.avatar),
+                                app.avatar_image(&g.avatar),
                                 &g.key(),
                                 true,
                                 36.0,
@@ -1276,6 +1284,7 @@ fn member_row(
     id: SharedString,
     user_id: &str,
     name: &str,
+    picture: Option<Picture>,
     is_deputy: bool,
     is_creator: bool,
     can_manage_deputies: bool,
@@ -1308,7 +1317,7 @@ fn member_row(
         .flex_row()
         .items_center()
         .gap(px(10.0))
-        .child(avatar(name, None, user_id, false, 36.0, hide_avatars, p))
+        .child(avatar(name, picture, &format!("user:{user_id}"), false, 36.0, hide_avatars, p))
         .child(name_col);
     if can_manage_deputies && !is_creator {
         r = r.child(text_button(

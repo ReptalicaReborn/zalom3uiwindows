@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -767,7 +767,8 @@ impl ZaloApp {
         )
     }
 
-    /// Back from the tray: fetch the pictures now on screen that `release_memory_for_tray` dropped.
+    /// Fetches the pictures of the chat list and the open chat that weren't loaded so far: those of
+    /// what arrived while the window was hidden, or that data saver held back.
     pub(crate) fn reload_images_on_screen(&mut self) -> Task<Message> {
         let mut urls: Vec<String> = Vec::new();
         urls.extend(self.status.own_avatar.clone());
@@ -781,7 +782,7 @@ impl ZaloApp {
                 );
             }
         }
-        let mut tasks: Vec<Task<Message>> = urls.iter().filter_map(|u| self.queue_image_fetch(u)).collect();
+        let mut tasks: Vec<Task<Message>> = urls.iter().filter_map(|u| self.preload_image(u)).collect();
         if let Some(ActiveModal::Lightbox { url, .. }) = &self.active_modal {
             let url = url.clone();
             tasks.extend(self.queue_picture_fetch(&url, pictures::VIEWER_MAX_SIDE));
@@ -1220,6 +1221,15 @@ impl ZaloApp {
         self.queue_picture_fetch(url, pictures::MAX_SIDE)
     }
 
+    /// Fetches a picture before it's drawn. One that was dropped to save memory comes back when it
+    /// is drawn: bringing them all back at once would only drop them again.
+    fn preload_image(&mut self, url: &str) -> Option<Task<Message>> {
+        if self.pictures.known(url) {
+            return None;
+        }
+        self.queue_image_fetch(url)
+    }
+
     /// Whether `path` is a picture the user picked: a wallpaper or a sticker of their own. No other
     /// file on this computer is loaded, whatever a message names.
     fn is_picked_picture(&self, path: &str) -> bool {
@@ -1241,28 +1251,56 @@ impl ZaloApp {
         {
             return None;
         }
-        self.image_failed.remove(url);
+        Some(self.load_picture(url.to_string(), url.to_string(), max_side))
+    }
+
+    /// Loads the picture known as `url` from `link`: a file the user picked, or a download.
+    fn load_picture(&self, url: String, link: String, max_side: u32) -> Task<Message> {
+        let is_file = self.is_picked_picture(&link);
         let cache = self.backend.media_cache.clone();
-        let url_owned = url.to_string();
-        Some(Task::perform(
-            async move {
-                let bytes = if is_file {
-                    tokio::fs::read(&url_owned).await.map(Into::into).map_err(|e| e.to_string())
-                } else {
-                    cache.fetch_bytes(&url_owned).await
-                };
-                let picture = match bytes {
-                    Ok(bytes) => tokio::task::spawn_blocking(move || pictures::decode(&bytes, max_side))
-                        .await
-                        .ok()
-                        .flatten()
-                        .ok_or_else(|| "Not a picture".to_string()),
-                    Err(err) => Err(err),
-                };
-                (url_owned, picture)
-            },
-            |(url, picture)| Message::ImageLoaded { url, picture },
-        ))
+        let from = link.clone();
+        let picture = async move {
+            let bytes = if is_file {
+                tokio::fs::read(&from).await.map_err(|e| e.to_string())?.into()
+            } else {
+                cache.fetch_bytes(&from).await?
+            };
+            let decoding = tokio::task::spawn_blocking(move || {
+                let picture = pictures::decode(&bytes, max_side);
+                if picture.is_none() && !is_file {
+                    cache.forget(&from);
+                }
+                picture.ok_or_else(|| "Not a picture".to_string())
+            });
+            decoding.await.unwrap_or_else(|e| Err(e.to_string()))
+        };
+        Task::perform(picture, move |picture| Message::ImageLoaded { url, link, max_side, picture })
+    }
+
+    /// Another link to the picture at `url`, if a message has one.
+    fn other_picture_url(&self, url: &str) -> Option<String> {
+        self.messages_by_thread
+            .values()
+            .flatten()
+            .filter_map(|msg| msg.attachment.as_ref().or(msg.recalled_attachment.as_ref()))
+            .find_map(|att| att.other_picture_url(url))
+            .map(str::to_string)
+    }
+
+    /// The picture at `url` as it was sent, or else its preview.
+    pub(super) fn fetch_photo_file(
+        &self,
+        url: String,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, String>> {
+        let cache = self.backend.media_cache.clone();
+        let other = self.other_picture_url(&url);
+        async move {
+            let bytes = match (cache.fetch_bytes(&url).await, other) {
+                (Err(_), Some(other)) => cache.fetch_bytes(&other).await,
+                (result, _) => result,
+            };
+            bytes.map(|bytes| bytes.to_vec())
+        }
     }
 
     /// Tells the sound engine which microphone and speaker to use.
@@ -1311,7 +1349,7 @@ impl ZaloApp {
         normalize_own_message(&mut msg, self.status.own_id.as_deref());
         if !self.settings.data_saver {
             if let Some(u) = msg.picture_url() {
-                if let Some(t) = self.queue_image_fetch(u) {
+                if let Some(t) = self.preload_image(u) {
                     tasks.push(t);
                 }
             }
@@ -2535,7 +2573,7 @@ impl ZaloApp {
                         });
                         list.splice(0..0, new_chat.cloned());
                         for t in &list {
-                            if let Some(task) = self.queue_image_fetch(&t.avatar) {
+                            if let Some(task) = self.preload_image(&t.avatar) {
                                 tasks.push(task);
                             }
                         }
@@ -2887,7 +2925,7 @@ impl ZaloApp {
                         for m in &incoming {
                             if !self.settings.data_saver {
                                 if let Some(u) = m.picture_url() {
-                                    if let Some(t) = self.queue_image_fetch(u) {
+                                    if let Some(t) = self.preload_image(u) {
                                         tasks.push(t);
                                     }
                                 }
@@ -3743,7 +3781,10 @@ impl ZaloApp {
                 }
                 Task::none()
             }
-            Message::LoadMedia(url) => self.queue_image_fetch(&url).unwrap_or_else(Task::none),
+            Message::LoadMedia(url) => {
+                self.image_failed.remove(&url);
+                self.queue_image_fetch(&url).unwrap_or_else(Task::none)
+            }
             Message::RecallMessage { tref, msg_id } => {
                 self.expanded_msg_id = None;
                 let b = self.backend.clone();
@@ -4802,6 +4843,8 @@ impl ZaloApp {
                 self.lightbox_gallery = gallery;
                 self.lightbox_index = index;
                 self.lightbox_zoom = 1.0;
+                // This is what "Retry" does, too.
+                self.image_failed.remove(&url);
 
                 let mut tasks = Vec::new();
                 if let Some(t) = self.queue_picture_fetch(&url, pictures::VIEWER_MAX_SIDE) {
@@ -4824,13 +4867,13 @@ impl ZaloApp {
                 Task::batch(tasks)
             }
             Message::CopyImageToClipboard(url) => {
-                let cache = self.backend.media_cache.clone();
+                let photo = self.fetch_photo_file(url);
                 Task::perform(
                     async move {
-                        let bytes = cache.fetch_bytes(&url).await?;
+                        let bytes = photo.await?;
                         tokio::task::spawn_blocking(move || {
-                            let rgba = image::load_from_memory(&bytes)
-                                .map_err(|e| format!("Failed to decode image: {e}"))?
+                            let rgba = crate::image_file::decode(&bytes)
+                                .ok_or("Couldn't copy the image: this isn't a picture.")?
                                 .to_rgba8();
                             let (w, h) = rgba.dimensions();
                             lock_clipboard().get()?.set_image(arboard::ImageData {
@@ -4892,18 +4935,22 @@ impl ZaloApp {
                 url,
                 suggested_name,
             } => {
-                let cache = self.backend.media_cache.clone();
+                let photo = self.fetch_photo_file(url);
                 Task::perform(
                     async move {
-                        let bytes = cache.fetch_bytes(&url).await?;
-                        let Some(handle) = rfd::AsyncFileDialog::new()
-                            .set_file_name(&suggested_name)
-                            .save_file()
-                            .await
+                        let bytes = photo.await?;
+                        let (file, name) = tokio::task::spawn_blocking(move || {
+                            let (file, extension) = crate::image_file::for_keeping(bytes);
+                            (file, crate::backend::downloads::photo_name(&suggested_name, extension))
+                        })
+                        .await
+                        .map_err(|e| format!("Save failed: {e}"))?;
+                        let Some(handle) =
+                            rfd::AsyncFileDialog::new().set_file_name(&name).save_file().await
                         else {
                             return Ok(String::new());
                         };
-                        tokio::fs::write(handle.path(), &bytes)
+                        tokio::fs::write(handle.path(), &file)
                             .await
                             .map_err(|e| format!("Save failed: {e}"))?;
                         Ok(format!("Saved to {}", handle.path().display()))
@@ -5491,7 +5538,7 @@ impl ZaloApp {
             Message::SetDataSaver(v) => {
                 self.settings.data_saver = v;
                 self.save_settings();
-                Task::none()
+                self.reload_images_on_screen()
             }
             Message::BackupPasswordChanged(v) => {
                 self.backup_password = v;
@@ -5814,10 +5861,10 @@ impl ZaloApp {
                 }
                 Task::none()
             }
-            Message::ImageLoaded { url, picture } => {
-                self.image_inflight.remove(&url);
+            Message::ImageLoaded { url, link, max_side, picture } => {
                 match picture {
                     Ok(decoded) => {
+                        self.image_inflight.remove(&url);
                         self.image_failed.remove(&url);
                         if self.active_thread_uses_media_url(&url) {
                             self.chat_media_gen = self.chat_media_gen.wrapping_add(1);
@@ -5825,12 +5872,22 @@ impl ZaloApp {
                         self.pictures.insert(url, decoded);
                     }
                     Err(err) => {
-                        tracing::debug!("Picture failed to load ({url}): {err}");
-                        self.image_failed.insert(url);
+                        tracing::debug!("Picture failed to load ({link}): {err}");
+                        if link == url {
+                            if let Some(other) = self.other_picture_url(&url) {
+                                return self.load_picture(url, other, max_side);
+                            }
+                        }
+                        self.image_inflight.remove(&url);
+                        let failure = self.image_failed.entry(url).or_default();
+                        if let Some(delay) = failure.count(max_side, Instant::now()) {
+                            return Task::perform(tokio::time::sleep(delay), |()| Message::ImageRetryDue);
+                        }
                     }
                 }
                 Task::none()
             }
+            Message::ImageRetryDue => Task::none(),
             // ---- Inline voice note playback ----
             Message::ToggleVoicePlayback {
                 msg_id,
@@ -5883,6 +5940,7 @@ impl ZaloApp {
                             }
                             Err(e) => {
                                 player.fail_loading(gen);
+                                cache.forget(&url);
                                 Err(e)
                             }
                         }

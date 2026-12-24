@@ -460,7 +460,7 @@ fn contacts(
                             },
                             &*cx,
                         )
-                        .child(avatar(&f.name, app.image(&f.avatar), &format!("user:{}", f.id), false, 40.0, hide, p))
+                        .child(avatar(&f.name, app.avatar_image(&f.avatar), &format!("user:{}", f.id), false, 40.0, hide, p))
                         .child(
                             ty::body_large(f.name.clone())
                                 .text_color(p.on_surface)
@@ -482,7 +482,7 @@ fn contacts(
                 list = list.child(
                     list_card(p)
                         .flex_none()
-                        .child(avatar(&req.name, app.image(&req.avatar), &format!("user:{}", req.id), false, 40.0, hide, p))
+                        .child(avatar(&req.name, app.avatar_image(&req.avatar), &format!("user:{}", req.id), false, 40.0, hide, p))
                         .child(
                             col()
                                 .flex_1()
@@ -521,7 +521,7 @@ fn contacts(
                 list = list.child(
                     list_card(p)
                         .flex_none()
-                        .child(avatar(&req.name, app.image(&req.avatar), &format!("user:{}", req.id), false, 40.0, hide, p))
+                        .child(avatar(&req.name, app.avatar_image(&req.avatar), &format!("user:{}", req.id), false, 40.0, hide, p))
                         .child(ty::body_large(req.name.clone()).text_color(p.on_surface).flex_1().min_w(px(0.0)).truncate())
                         .child(small_button(
                             sid(format!("cancel-{}", req.id)),
@@ -571,7 +571,7 @@ fn contacts(
                     .gap(px(12.0))
                     .rounded(px(20.0))
                     .bg(p.surface_container)
-                    .child(avatar(&u.name, app.image(&u.avatar), &format!("user:{}", u.id), false, 48.0, hide, p))
+                    .child(avatar(&u.name, app.avatar_image(&u.avatar), &format!("user:{}", u.id), false, 48.0, hide, p))
                     .child(
                         col()
                             .flex_1()
@@ -633,7 +633,7 @@ fn contacts(
                         .gap(px(12.0))
                         .on_click_msg(Message::ToggleNewGroupMember(f.id.clone()), &*cx)
                         .child(check_box(checked, p))
-                        .child(avatar(&f.name, app.image(&f.avatar), &format!("user:{}", f.id), false, 32.0, hide, p))
+                        .child(avatar(&f.name, app.avatar_image(&f.avatar), &format!("user:{}", f.id), false, 32.0, hide, p))
                         .child(ty::body_medium(f.name.clone()).text_color(p.on_surface).flex_1().min_w(px(0.0)).truncate()),
                 );
             }
@@ -746,7 +746,7 @@ fn forward(app: &ZaloApp, count: usize, p: &M3Palette, cx: &Context<ZaloApp>) ->
                 .gap(px(12.0))
                 .on_click_msg(Message::ToggleForwardTarget(key.clone()), cx)
                 .child(check_box(selected, p))
-                .child(avatar(&t.name, app.image(&t.avatar), &key, t.kind == "group", 36.0, app.settings.hide_avatars, p))
+                .child(avatar(&t.name, app.avatar_image(&t.avatar), &key, t.kind == "group", 36.0, app.settings.hide_avatars, p))
                 .child(ty::body_large(t.name.clone()).text_color(p.on_surface).flex_1().min_w(px(0.0)).truncate()),
         );
     }
@@ -953,7 +953,7 @@ fn add_group_members(
                 .child(check_box(selected, p))
                 .child(avatar(
                     &f.name,
-                    app.image(&f.avatar),
+                    app.avatar_image(&f.avatar),
                     &f.id,
                     false,
                     36.0,
@@ -1199,10 +1199,10 @@ fn lightbox(
             }
         }
         // A failed (or unfetchable) picture shows a static error with Retry instead of an endless
-        // spinner, which would otherwise redraw every frame until the viewer is closed.
-        None if !app.image_inflight.contains(url)
-            && (app.image_failed.contains(url)
-                || !(url.starts_with("http://") || url.starts_with("https://"))) =>
+        // spinner, which would otherwise redraw every frame until the viewer is closed. It stays
+        // while the app tries again by itself.
+        None if app.image_failed.contains_key(url)
+            || !(url.starts_with("http://") || url.starts_with("https://")) =>
         {
             col()
                 .size_full()

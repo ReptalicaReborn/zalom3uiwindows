@@ -81,6 +81,13 @@ impl MemoryCache {
         self.entries.insert(key, bytes);
     }
 
+    fn remove(&mut self, key: &str) {
+        if let Some(bytes) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(bytes.len());
+            self.order.retain(|k| k != key);
+        }
+    }
+
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
@@ -351,6 +358,19 @@ impl MediaCache {
     /// returning the number of files removed.
     pub fn prune_disk(&self, max_bytes: u64, max_files: usize) -> usize {
         prune_disk_dir(&self.cache_dir, max_bytes, max_files)
+    }
+
+    /// Drops what was downloaded from `url`, which was no use (the sign-in page of a public Wi-Fi,
+    /// say), so that it's downloaded anew the next time it's asked for.
+    pub fn forget(&self, url: &str) {
+        let Ok(parsed) = validate_media_url(url) else {
+            return;
+        };
+        let key = cache_key_for_url(parsed.as_str());
+        if let Ok(mut mem) = self.memory.lock() {
+            mem.remove(&key);
+        }
+        let _ = fs::remove_file(self.disk_path_for_key(&key));
     }
 
     /// Drops the in-memory copies only; the disk cache stays (used while hidden to the tray).

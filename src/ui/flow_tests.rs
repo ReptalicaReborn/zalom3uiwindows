@@ -97,6 +97,17 @@ impl Rig {
         self.send(Message::Backend(BackendEvent::ZaloRaw(event.to_string()))).await;
     }
 
+    /// Draws the picture at `url`, and loads it if that asks for it. Returns whether it's there.
+    async fn draw(&mut self, url: &str) -> bool {
+        self.app.image_or_load(url, pictures::MAX_SIDE);
+        for (url, side) in self.app.pictures.take_wanted() {
+            if let Some(task) = self.app.queue_picture_fetch(&url, side) {
+                self.finish(task).await;
+            }
+        }
+        self.app.image(url).is_some()
+    }
+
     fn toast(&self) -> &str {
         self.app.toast.as_ref().map(|(text, _)| text.as_str()).unwrap_or("")
     }
@@ -997,6 +1008,97 @@ async fn pictures_that_were_held_back_load_when_clicked_and_videos_are_not_leafe
 
     drop(rig.app.update(Message::OpenLightbox { url: first.to_string(), title: "Photo".to_string() }));
     assert_eq!(rig.app.lightbox_gallery.iter().map(|(url, _)| url.as_str()).collect::<Vec<_>>(), [first, last]);
+}
+
+/// Opens a chat with one photo in it, which can be had from these links.
+async fn open_chat_with_photo(rig: &mut Rig, preview: &str, href: &str) {
+    let mut photo = message("m1", &user("111"), 1000, "");
+    photo["attachment"] = json!({ "kind": "photo", "href": href, "thumb": preview });
+    rig.core.reply("GET /api/threads/user/111/messages", 200, json!({ "messages": [photo] }));
+    rig.send(Message::SelectThread(user("111"))).await;
+}
+
+#[tokio::test]
+async fn a_photo_is_shown_from_whichever_of_its_links_works() {
+    let mut rig = Rig::new().await;
+    let preview = rig.core.serve("preview", 404, b"");
+    let href = rig.core.serve("photo", 200, &crate::image_file::samples::jpeg_as_jpeg_xl());
+    open_chat_with_photo(&mut rig, &preview, &href).await;
+    assert_eq!(rig.app.image_size(&preview), Some((16, 8)));
+    assert!(rig.app.image_failed.is_empty() && rig.app.image_inflight.is_empty());
+
+    // It's saved from the preview if there is nothing better.
+    rig.core.serve("preview", 200, &crate::image_file::samples::jpeg());
+    let gone = rig.core.serve("gone", 404, b"");
+    open_chat_with_photo(&mut rig, &preview, &gone).await;
+    assert_eq!(rig.app.fetch_photo_file(gone).await.unwrap(), crate::image_file::samples::jpeg());
+}
+
+#[tokio::test]
+async fn a_photo_that_does_not_load_is_tried_again_while_it_is_on_screen() {
+    let mut rig = Rig::new().await;
+    let photo = rig.core.serve("photo", 404, b"");
+    open_chat_with_photo(&mut rig, &photo, &photo).await;
+    let tries = |rig: &Rig| rig.core.calls("GET /files/photo").len();
+    assert_eq!((tries(&rig), rig.app.missing_image(&photo)), (1, pictures::Missing::Loading));
+
+    // Zalo has processed it by now, or the network is back.
+    rig.core.serve("photo", 200, &crate::image_file::samples::jpeg());
+    assert!(rig.draw(&photo).await);
+    assert!(rig.app.image_failed.is_empty());
+
+    let gone = rig.core.serve("gone", 404, b"");
+    open_chat_with_photo(&mut rig, &gone, &gone).await;
+    for _ in 0..10 {
+        assert!(!rig.draw(&gone).await);
+    }
+    assert_eq!(rig.core.calls("GET /files/gone").len(), 6);
+    assert_eq!(rig.app.missing_image(&gone), pictures::Missing::Failed);
+    rig.core.serve("gone", 200, &crate::image_file::samples::jpeg());
+    rig.send(Message::LoadMedia(gone.clone())).await;
+    assert!(rig.draw(&gone).await);
+}
+
+#[tokio::test]
+async fn a_download_that_is_no_picture_is_not_kept() {
+    let mut rig = Rig::new().await;
+    // Public Wi-Fi that wants a sign-in first answers for every server.
+    let photo = rig.core.serve("photo", 200, b"<html>Sign in</html>");
+    open_chat_with_photo(&mut rig, &photo, &photo).await;
+    rig.core.serve("photo", 200, &crate::image_file::samples::jpeg());
+    assert!(rig.draw(&photo).await);
+}
+
+#[tokio::test]
+async fn photos_load_once_data_saver_is_turned_off() {
+    let mut rig = Rig::new().await;
+    rig.send(Message::SetDataSaver(true)).await;
+    let photo = rig.core.serve("photo", 200, &crate::image_file::samples::jpeg());
+    open_chat_with_photo(&mut rig, &photo, &photo).await;
+    assert_eq!(rig.app.missing_image(&photo), pictures::Missing::HeldBack);
+    rig.send(Message::SetDataSaver(false)).await;
+    assert!(rig.app.image(&photo).is_some());
+}
+
+#[tokio::test]
+async fn people_in_a_group_have_the_pictures_known_from_elsewhere() {
+    let mut rig = Rig::new().await;
+    let [friend, contact] = ["friend", "contact"].map(|name| {
+        rig.core.serve(name, 200, &crate::image_file::samples::jpeg())
+    });
+    rig.core.reply("GET /api/friends", 200, json!([{ "id": "111", "name": "Lan", "avatar": friend }]));
+    let task = rig.app.fetch_friends_task();
+    rig.finish(task).await;
+    let chat = json!({ "id": "222", "kind": "user", "name": "Minh", "avatar": contact });
+    rig.app.set_threads(vec![serde_json::from_value(chat).unwrap()]);
+    for (id, url) in [("111", &friend), ("222", &contact)] {
+        assert!(rig.app.person_image(id).is_none());
+        rig.draw(url).await;
+        assert!(rig.app.person_image(id).is_some(), "{id}");
+    }
+    assert!(rig.app.person_image("333").is_none());
+    rig.app.settings.hide_avatars = true;
+    assert!(rig.app.person_image("111").is_none());
 }
 
 /// A `call` event of the core, about a call with Lan (`111`). `more` is added to it or replaces some.

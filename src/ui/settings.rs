@@ -356,7 +356,7 @@ fn view_top_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> Any
 
     if app.status.is_logged_in() {
         let name = app.status.own_name.clone().unwrap_or_else(|| "Zalo account".to_string());
-        let image = app.status.own_avatar.as_deref().and_then(|u| app.image(u));
+        let image = app.status.own_avatar.as_deref().and_then(|u| app.avatar_image(u));
         let key = app.status.own_id.clone().unwrap_or_else(|| "me".to_string());
         out.push(
             row()

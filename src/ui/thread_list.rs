@@ -573,7 +573,7 @@ pub fn view_thread_list(
 /// `MediumFlexibleTopAppBar` (expanded): a 64px action row, then the headline title.
 fn medium_top_bar(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> Div {
     let own_name = app.status.own_name.as_deref().unwrap_or("Me");
-    let own_avatar = app.status.own_avatar.as_deref().and_then(|u| app.image(u));
+    let own_avatar = app.status.own_avatar.as_deref().and_then(|u| app.avatar_image(u));
     let own_key = app.status.own_id.clone().unwrap_or_else(|| "me".to_string());
     let motion = app.motion();
 
@@ -1184,7 +1184,7 @@ fn thread_row(
 
     let avatar_el = avatar(
         &thread.name,
-        app.image(&thread.avatar),
+        app.avatar_image(&thread.avatar),
         &key,
         is_group,
         46.0,
@@ -1280,7 +1280,7 @@ fn contact_row(
         .on_click_msg(Message::OpenUserThread { user_id: id.clone(), name: name.clone() }, cx)
         .child(avatar(
             &name,
-            app.image(&avatar_url),
+            app.avatar_image(&avatar_url),
             &format!("user:{id}"),
             false,
             40.0,
@@ -1315,7 +1315,7 @@ fn hit_row(
         hit.thread_id.clone()
     };
     let title = shown_name(app, &hit.thread_kind, &title);
-    let avatar_img = thread.and_then(|t| app.image(&t.avatar));
+    let avatar_img = thread.and_then(|t| app.avatar_image(&t.avatar));
     let snippet: AnyElement = if app.settings.hide_previews {
         ty::body_medium("Message hidden")
             .truncate()
@@ -1485,7 +1485,7 @@ fn thread_actions_sheet(
         .gap(px(14.0))
         .child(avatar(
             &thread.name,
-            app.image(&thread.avatar),
+            app.avatar_image(&thread.avatar),
             &key,
             is_group,
             44.0,

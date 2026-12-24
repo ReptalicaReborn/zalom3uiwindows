@@ -355,7 +355,15 @@ pub fn view_composer(
                     .flex_row()
                     .items_center()
                     .gap(px(12.0))
-                    .child(widgets::avatar(&m.name, None, &m.id, false, 32.0, app.settings.hide_avatars, p))
+                    .child(widgets::avatar(
+                        &m.name,
+                        app.person_image(&m.id),
+                        &format!("user:{}", m.id),
+                        false,
+                        32.0,
+                        app.settings.hide_avatars,
+                        p,
+                    ))
                     .child(
                         ty::body_large(m.name.clone())
                             .text_color(p.on_surface)

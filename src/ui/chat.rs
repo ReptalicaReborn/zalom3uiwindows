@@ -31,13 +31,13 @@ use crate::models::{
 };
 use crate::ui::composer;
 use crate::ui::icons::{
-    delivery_icon_svg, svg_icon, svg_raw, ICON_BACK, ICON_BOOKMARK, ICON_CALL, ICON_CHECK_CIRCLE,
-    ICON_CLOSE, ICON_COPY, ICON_DELETE, ICON_EXPAND_MORE, ICON_FORWARD, ICON_LINK, ICON_MORE_VERT, ICON_PAUSE,
+    delivery_icon_svg, svg_icon, svg_raw, ICON_BACK, ICON_BOOKMARK, ICON_BROKEN_IMAGE, ICON_CALL,
+    ICON_CHECK_CIRCLE, ICON_CLOSE, ICON_COPY, ICON_DELETE, ICON_DOWNLOAD, ICON_EXPAND_MORE, ICON_FORWARD, ICON_LINK, ICON_MORE_VERT, ICON_PAUSE,
     ICON_PHOTO, ICON_PIN_OUTLINED, ICON_PLAY, ICON_POLL, ICON_RADIO_UNCHECKED, ICON_RECORD,
     ICON_REMINDER, ICON_REPLY, ICON_SEARCH, ICON_SEND, ICON_TRANSLATE, ICON_UNDO, ICON_VIDEOCAM,
 };
 use crate::ui::motion::{self, Motion};
-use crate::ui::pictures::WALLPAPER_MAX_SIDE;
+use crate::ui::pictures::{Missing, WALLPAPER_MAX_SIDE};
 use crate::ui::runtime::InputOptions;
 use crate::ui::theme::{
     elevation_shadow, grouped_bubble_radius, hex, sender_name_color, with_alpha, Color, M3Palette,
@@ -1065,7 +1065,7 @@ fn chat_top_bar(
         .on_click_msg(Message::ToggleChatInfo, cx)
         .child(avatar(
             &thread.name,
-            app.image(&thread.avatar),
+            app.avatar_image(&thread.avatar),
             &thread.key(),
             is_group,
             36.0,
@@ -1782,8 +1782,8 @@ fn view_message_item(
             if last_of_run {
                 slot = slot.child(avatar(
                     &msg.from_name,
-                    None,
-                    &msg.from_id,
+                    app.person_image(&msg.from_id),
+                    &format!("user:{}", msg.from_id),
                     false,
                     28.0,
                     app.settings.hide_avatars,
@@ -1926,10 +1926,11 @@ fn view_album_item(
                 },
             };
 
-            let tile_visual: AnyElement = match app.image(url) {
-                Some(image) => rounded_image(image, tile_w, tile_h, tile_radius),
-                None => with_radius(
-                    div()
+            let (tile_visual, to_load) = match app.image(url) {
+                Some(image) => (rounded_image(image, tile_w, tile_h, tile_radius), None),
+                None => {
+                    let (what, to_load) = missing_picture(app, url, p);
+                    let tile = div()
                         .w(px(tile_w))
                         .h(px(tile_h))
                         .flex_none()
@@ -1937,22 +1938,16 @@ fn view_album_item(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(svg_icon(ICON_PHOTO, 24.0, p.on_surface_variant)),
-                    tile_radius,
-                )
-                .into_any_element(),
+                        .child(what);
+                    (with_radius(tile, tile_radius).into_any_element(), to_load)
+                }
             };
+            let on_click = to_load.unwrap_or(Message::OpenLightbox { url: full_url, title });
 
             let clickable_tile = div()
                 .id(SharedString::from(format!("album-tile-{}", msg.id)))
                 .cursor_pointer()
-                .on_click(ZaloApp::on_click(
-                    Message::OpenLightbox {
-                        url: full_url,
-                        title,
-                    },
-                    cx,
-                ))
+                .on_click(ZaloApp::on_click(on_click, cx))
                 .on_mouse_down(
                     MouseButton::Right,
                     ZaloApp::on_event::<MouseDownEvent>(
@@ -2022,8 +2017,8 @@ fn view_album_item(
             if last_of_run {
                 slot = slot.child(avatar(
                     &first_msg.from_name,
-                    None,
-                    &first_msg.from_id,
+                    app.person_image(&first_msg.from_id),
+                    &format!("user:{}", first_msg.from_id),
                     false,
                     28.0,
                     app.settings.hide_avatars,
@@ -2318,6 +2313,7 @@ fn bubble(
             bottom_left: if has_caption { 0.0 } else { radius.bottom_left },
         };
 
+        let mut on_click = open_media(att);
         let media_el: AnyElement = {
             let visual = match app.image(url) {
                 Some(image) => {
@@ -2340,22 +2336,26 @@ fn bubble(
                         img_el
                     }
                 }
-                // Loading or dropped to save memory: hold the exact media box with a photo icon.
-                None => with_radius(
-                    div()
+                // Loading, failed, or dropped to save memory: hold the exact media box.
+                None => {
+                    let mut place = div()
                         .w(px(bubble_w))
                         .h(px(draw_h))
                         .flex_none()
                         .bg(p.surface_container_high)
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .child(svg_icon(ICON_PHOTO, 28.0, p.on_surface_variant)),
-                    img_radius,
-                )
-                .into_any_element(),
+                        .justify_center();
+                    // A clip plays without its preview.
+                    if att.clip_url().is_none() {
+                        let (what, to_load) = missing_picture(app, url, p);
+                        place = place.child(what);
+                        on_click = to_load.unwrap_or(on_click);
+                    }
+                    with_radius(place, img_radius).into_any_element()
+                }
             };
-            let picture = media_button(&msg.id, att, visual, cx);
+            let picture = media_button(&msg.id, att, visual, on_click, cx);
             if has_caption {
                 picture.into_any_element()
             } else {
@@ -3127,14 +3127,36 @@ pub(super) fn clip_badges(att: &Attachment, size: f32) -> Vec<Div> {
     badges
 }
 
-/// The picture of a photo, GIF or video, which opens it.
-fn media_button(msg_id: &str, att: &Attachment, picture: AnyElement, cx: &Context<ZaloApp>) -> Div {
+/// What to show in the place of a picture that isn't there (yet), and what a click on it does if
+/// that is to load it.
+pub(super) fn missing_picture(app: &ZaloApp, url: &str, p: &M3Palette) -> (Div, Option<Message>) {
+    let (icon, action) = match app.missing_image(url) {
+        Missing::Loading => (ICON_PHOTO, None),
+        Missing::Failed => (ICON_BROKEN_IMAGE, Some("Try again")),
+        Missing::HeldBack => (ICON_DOWNLOAD, Some("Load")),
+    };
+    let what = col()
+        .items_center()
+        .gap(px(4.0))
+        .child(svg_icon(icon, 26.0, p.on_surface_variant))
+        .children(action.map(|action| ty::label_small(action).text_color(p.on_surface_variant)));
+    (what, action.map(|_| Message::LoadMedia(url.to_string())))
+}
+
+/// The picture of a photo, GIF or video, which opens it (or loads it, by `on_click`).
+fn media_button(
+    msg_id: &str,
+    att: &Attachment,
+    picture: AnyElement,
+    on_click: Message,
+    cx: &Context<ZaloApp>,
+) -> Div {
     stop_bubble_click(
         div()
             .id(SharedString::from(format!("media-img-{msg_id}")))
             .relative()
             .cursor_pointer()
-            .on_click(ZaloApp::on_click(open_media(att), cx))
+            .on_click(ZaloApp::on_click(on_click, cx))
             .child(picture)
             .children(clip_badges(att, 48.0)),
     )
@@ -3167,19 +3189,18 @@ fn view_attachment(
                     .map(|(w, h)| compute_media_draw_size(w, h, 240.0, 240.0))
                     .unwrap_or((240.0, 180.0));
                 let visual = rounded_image_contain(image, w, h, Radius::all(14.0));
-                return media_button(&msg.id, att, visual, cx).into_any_element();
+                return media_button(&msg.id, att, visual, open_media(att), cx).into_any_element();
             }
             let is_clip = att.clip_url().is_some();
             let (icon, label, on_click) = match picture_url {
                 _ if is_clip => (ICON_PLAY, "Play video", Some(open_media(att))),
-                Some(url) if app.image_inflight.contains(url) => (ICON_PHOTO, "Loading media…", None),
                 Some(url) => {
-                    let label = if app.image_failed.contains(url) {
-                        "Couldn't load media. Click to try again."
-                    } else {
-                        "Media not loaded. Click to load."
-                    };
-                    (ICON_PHOTO, label, Some(Message::LoadMedia(url.to_string())))
+                    let load = Some(Message::LoadMedia(url.to_string()));
+                    match app.missing_image(url) {
+                        Missing::Loading => (ICON_PHOTO, "Loading media…", None),
+                        Missing::Failed => (ICON_BROKEN_IMAGE, "Couldn't load media. Click to try again.", load),
+                        Missing::HeldBack => (ICON_DOWNLOAD, "Media not loaded. Click to load.", load),
+                    }
                 }
                 None => (ICON_PHOTO, "Media unavailable", None),
             };
@@ -3493,7 +3514,7 @@ fn view_attachment(
                 .gap(px(10.0))
                 .child(avatar(
                     name,
-                    None,
+                    app.person_image(&uid),
                     &format!("user:{uid}"),
                     false,
                     40.0,
