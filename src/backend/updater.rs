@@ -23,6 +23,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::backend::core_manager::sanitize_filename;
+use crate::backend::settings_store::rename_when_free;
 
 /// Current crate version embedded at compile time.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -482,7 +483,8 @@ fn write_atomically(path: &Path, bytes: &[u8], executable: bool) -> Result<(), S
             file.set_permissions(fs::Permissions::from_mode(0o755))?;
         }
         file.sync_all()?;
-        fs::rename(&tmp, path)
+        drop(file);
+        rename_when_free(&tmp, path)
     };
     #[cfg(not(unix))]
     let _ = executable;
@@ -758,12 +760,12 @@ pub fn replace_executable(staged: &Path, target: &Path) -> Result<(), String> {
     {
         let old = target.with_extension("exe.old");
         let _ = fs::remove_file(&old);
-        if let Err(e) = fs::rename(target, &old) {
+        if let Err(e) = rename_when_free(target, &old) {
             let _ = fs::remove_file(&incoming);
             return Err(format!("Couldn't move the running Zalỏ aside: {e}"));
         }
-        if let Err(e) = fs::rename(&incoming, target) {
-            let _ = fs::rename(&old, target);
+        if let Err(e) = rename_when_free(&incoming, target) {
+            let _ = rename_when_free(&old, target);
             let _ = fs::remove_file(&incoming);
             return Err(format!("Couldn't install the update: {e}"));
         }

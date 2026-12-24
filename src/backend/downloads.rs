@@ -14,7 +14,7 @@ use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 
 use crate::backend::media_cache::{cache_key_for_url, validate_media_url};
-use crate::backend::settings_store::atomic_write_bytes_no_sync;
+use crate::backend::settings_store::{atomic_write_bytes_no_sync, rename_when_free};
 
 /// Longest file name written, in UTF-8 bytes (most filesystems stop at 255; this leaves room for
 /// a ` (n)` suffix).
@@ -197,7 +197,7 @@ fn move_to_free_name(part: &Path, dir: &Path, file_name: &str) -> io::Result<Pat
         match fs::File::options().write(true).create_new(true).open(&dest) {
             Ok(claimed) => {
                 drop(claimed);
-                if let Err(e) = fs::rename(part, &dest) {
+                if let Err(e) = rename_when_free(part, &dest) {
                     let _ = fs::remove_file(&dest);
                     return Err(e);
                 }

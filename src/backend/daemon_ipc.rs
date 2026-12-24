@@ -10,8 +10,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -28,9 +28,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
-use zalo_server::embedded::Body;
 
-use crate::backend::core_manager::CoreManager;
+use crate::backend::core_manager::{CoreManager, TRANSFER_TIMEOUT};
+use crate::backend::daemon_client::extract_error_message;
 use crate::backend::events::PresenceState;
 use crate::backend::media_cache::MediaCache;
 use crate::backend::relay::{self, RelayManager, RelayStatusDto};
@@ -40,7 +40,7 @@ use crate::backend::{
     apply_autostart, backup, compute_storage_breakdown, export,
     maybe_append_image_dimensions, BackendEvent, StorageBreakdown,
 };
-use crate::models::{DesktopSettings, ServerSettings};
+use crate::models::{ConcealedChats, DesktopSettings, ServerSettings};
 use crate::utils::now_ms;
 
 /// Wire protocol version written to `daemon.lock` and returned by `/daemon/health`.
@@ -91,7 +91,7 @@ pub struct AppLockState {
 /// Supervisor commands sent from HTTP/IPC handlers to the daemon's main loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonCommand {
-    /// Activate the existing GUI window or spawn a new `--ui` process.
+    /// Activate the existing GUI window. Whoever asked becomes the window if there is none.
     OpenWindow { wake_call_id: Option<String> },
     /// Gracefully flush GUI, stop relay & core, remove lock file, and exit the daemon.
     Quit,
@@ -116,6 +116,10 @@ pub enum DaemonPush {
         wake_call_id: Option<String>,
     },
     SettingsChanged { settings: DesktopSettings },
+    /// Which chats are hidden in Zalo; sent when the window attaches and whenever that changes.
+    ConcealedChats { chats: ConcealedChats },
+    /// Pushes were lost on the way, so what the window shows may be out of date.
+    Resync,
     Quit,
 }
 
@@ -138,6 +142,8 @@ pub enum GuiPush {
     CallActive {
         active: bool,
     },
+    /// The window is closing for good.
+    Leaving,
 }
 
 /// Response returned by `GET /daemon/health`.
@@ -153,12 +159,16 @@ pub struct DaemonHealthDto {
     pub connection_state: String,
 }
 
-/// Single-round-trip cold-start snapshot returned by `GET /daemon/bootstrap`.
+/// Single-round-trip cold-start snapshot returned by `GET /daemon/bootstrap`. What the core or
+/// server didn't answer is null.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonBootstrapDto {
     pub settings: DesktopSettings,
     pub status: Value,
+    /// Why there is no `status`.
+    #[serde(default)]
+    pub status_error: Option<String>,
     pub threads: Value,
     pub labels: Value,
     pub core_prefs: Value,
@@ -168,6 +178,9 @@ pub struct DaemonBootstrapDto {
     pub lock_state: AppLockState,
     pub unread_count: usize,
     pub connection_state: String,
+    /// None from a daemon of an older version, which doesn't look for them.
+    #[serde(default)]
+    pub concealed_chats: Option<ConcealedChats>,
 }
 
 /// Returns the path to `<root_dir>/daemon.lock`.
@@ -182,19 +195,12 @@ pub fn generate_ipc_token() -> String {
     hex::encode(bytes)
 }
 
-/// Atomically writes `daemon.lock` with restrictive permissions (`0600` on Unix).
+/// Atomically writes `daemon.lock`, which only the user can read.
 pub fn write_daemon_lock(root_dir: &Path, lock: &DaemonLock) -> Result<(), String> {
     let path = daemon_lock_path(root_dir);
     let json_bytes = serde_json::to_vec_pretty(lock)
         .map_err(|e| format!("Failed to serialize daemon.lock: {e}"))?;
-    atomic_write_bytes(&path, &json_bytes)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    atomic_write_bytes(&path, &json_bytes)
 }
 
 /// Reads and parses `<root_dir>/daemon.lock`, returning `None` if absent or malformed.
@@ -216,6 +222,16 @@ pub fn remove_daemon_lock_if_owned(root_dir: &Path, expected_pid: u32, expected_
     }
 }
 
+/// The window that is attached to the daemon.
+#[derive(Debug, Clone, Copy)]
+struct AttachedGui {
+    /// The `/daemon/ws` connection it is on.
+    connection: u64,
+    pid: u32,
+    /// It is closing for good, so it can't be shown any more.
+    leaving: bool,
+}
+
 /// Shared state for the daemon's local loopback HTTP+WS IPC server.
 #[derive(Clone)]
 pub struct DaemonIpcState {
@@ -226,23 +242,43 @@ pub struct DaemonIpcState {
     pub scheduler: Arc<SchedulerStore>,
     pub presence: Arc<PresenceState>,
     pub media_cache: Arc<MediaCache>,
-    pub http_client: reqwest::Client,
     pub event_tx: broadcast::Sender<BackendEvent>,
     pub push_tx: broadcast::Sender<DaemonPush>,
     pub cmd_tx: mpsc::UnboundedSender<DaemonCommand>,
     pub token: String,
     pub started_at_ms: i64,
-    pub gui_pid: Arc<AtomicU32>,
+    gui: Arc<Mutex<Option<AttachedGui>>>,
+    gui_connections: Arc<AtomicU64>,
     pub has_active_call: Arc<AtomicBool>,
     pub lock_state: Arc<RwLock<AppLockState>>,
     pub shutdown_rx: watch::Receiver<bool>,
 }
 
 impl DaemonIpcState {
+    fn lock_gui(&self) -> std::sync::MutexGuard<'_, Option<AttachedGui>> {
+        self.gui.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Returns the currently attached GUI PID, if any.
     pub fn attached_gui_pid(&self) -> Option<u32> {
-        let pid = self.gui_pid.load(Ordering::Acquire);
-        (pid != 0).then_some(pid)
+        self.lock_gui().map(|gui| gui.pid)
+    }
+
+    /// The PID of the attached window, unless that is about to close.
+    pub fn open_gui_pid(&self) -> Option<u32> {
+        self.lock_gui().filter(|gui| !gui.leaving).map(|gui| gui.pid)
+    }
+
+    /// Has everything act on the settings that took the place of `before`.
+    fn settings_changed(&self, before: &DesktopSettings) {
+        let settings = self.load_desktop_settings();
+        if before.autostart != settings.autostart || before.start_minimized != settings.start_minimized {
+            if let Err(message) = apply_autostart(settings.autostart, settings.start_minimized) {
+                tracing::warn!("{message}");
+                self.push_to_gui(DaemonPush::Toast { message });
+            }
+        }
+        self.push_to_gui(DaemonPush::SettingsChanged { settings: (*settings).clone() });
     }
 
     /// Sends a control push message to any connected GUI WebSocket client.
@@ -282,7 +318,6 @@ pub async fn start_daemon_ipc(
     scheduler: Arc<SchedulerStore>,
     presence: Arc<PresenceState>,
     media_cache: Arc<MediaCache>,
-    http_client: reqwest::Client,
     event_tx: broadcast::Sender<BackendEvent>,
     cmd_tx: mpsc::UnboundedSender<DaemonCommand>,
 ) -> Result<DaemonIpcHandle, String> {
@@ -316,13 +351,13 @@ pub async fn start_daemon_ipc(
         scheduler,
         presence,
         media_cache,
-        http_client,
         event_tx,
         push_tx,
         cmd_tx,
         token,
         started_at_ms,
-        gui_pid: Arc::new(AtomicU32::new(0)),
+        gui: Arc::new(Mutex::new(None)),
+        gui_connections: Arc::new(AtomicU64::new(0)),
         has_active_call: Arc::new(AtomicBool::new(false)),
         lock_state: Arc::new(RwLock::new(AppLockState {
             explicitly_locked: false,
@@ -449,31 +484,30 @@ async fn handle_api_proxy(
     if settings.server.on_device {
         relay::proxy_core_api(&state.core, method, uri, headers, body).await
     } else {
-        proxy_remote_http(&state.http_client, &settings.server, method, uri, headers, body).await
+        proxy_remote_http(&state.core, &settings.server, method, uri, headers, body, None).await
     }
 }
 
+/// `timeout`: how long this request may take, if not as long as any other.
 async fn proxy_remote_http(
-    http: &reqwest::Client,
+    core: &CoreManager,
     server: &ServerSettings,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
+    timeout: Option<Duration>,
 ) -> Response {
-    let base = server.server_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": "Remote server URL is not configured" })),
-        )
-            .into_response();
-    }
     let path_and_query = uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or(uri.path());
-    let url = format!("{base}{path_and_query}");
+    let url = match server.url(path_and_query) {
+        Ok(url) => url,
+        Err(err) => {
+            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))).into_response();
+        }
+    };
 
     let req_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
         Ok(m) => m,
@@ -486,9 +520,12 @@ async fn proxy_remote_http(
         }
     };
 
-    let mut req = http.request(req_method, &url);
-    if !server.token.trim().is_empty() {
-        req = req.bearer_auth(server.token.trim());
+    let mut req = core.remote_http().request(req_method, &url);
+    if let Some(timeout) = timeout {
+        req = req.timeout(timeout);
+    }
+    if let Some(token) = server.bearer() {
+        req = req.bearer_auth(token);
     }
     if let Some(ct) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
         req = req.header("Content-Type", ct);
@@ -506,7 +543,10 @@ async fn proxy_remote_http(
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            let bytes = resp.bytes().await.unwrap_or_default();
+            let bytes = match resp.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err) => return remote_server_error(err),
+            };
             let mut builder = Response::builder().status(status);
             if let Some(ct) = content_type {
                 if let Ok(val) = HeaderValue::from_str(&ct) {
@@ -517,12 +557,16 @@ async fn proxy_remote_http(
                 .body(axum::body::Body::from(bytes))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": format!("Remote server error: {err}") })),
-        )
-            .into_response(),
+        Err(err) => remote_server_error(err),
     }
+}
+
+fn remote_server_error(err: reqwest::Error) -> Response {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({ "error": format!("Remote server error: {err}") })),
+    )
+        .into_response()
 }
 
 async fn handle_ws_events(State(state): State<DaemonIpcState>, ws: WebSocketUpgrade) -> Response {
@@ -557,49 +601,31 @@ async fn handle_health(State(state): State<DaemonIpcState>) -> Json<DaemonHealth
         started_at_ms: state.started_at_ms,
         gui_pid: state.attached_gui_pid(),
         has_active_call: state.has_active_call.load(Ordering::Acquire),
-        unread_count: state.presence.unread_count(),
+        unread_count: state.presence.unread_count(&state.settings.notification_rules_cached()),
         connection_state: state.presence.connection_state(),
     })
 }
 
-async fn fetch_json_best_effort(state: &DaemonIpcState, path: &str, default_val: Value) -> Value {
-    let settings = state.load_desktop_settings();
-    if settings.server.on_device {
-        let Some(core) = state.core.current() else {
-            return default_val;
-        };
-        match core.request("GET", path, None, Body::new()).await {
-            Ok(res) if (200..300).contains(&res.status) => {
-                serde_json::from_slice(&res.body).unwrap_or(default_val)
-            }
-            _ => default_val,
-        }
-    } else {
-        let base = settings.server.server_url.trim().trim_end_matches('/');
-        if base.is_empty() {
-            return default_val;
-        }
-        let mut req = state.http_client.get(format!("{base}{path}"));
-        if !settings.server.token.trim().is_empty() {
-            req = req.bearer_auth(settings.server.token.trim());
-        }
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => {
-                resp.json::<Value>().await.unwrap_or(default_val)
-            }
-            _ => default_val,
-        }
+async fn fetch_json(state: &DaemonIpcState, path: &str) -> Result<Value, String> {
+    let (status, body) = state.core.api("GET", path, None).await?;
+    if !(200..300).contains(&status) {
+        return Err(extract_error_message(status, &body));
     }
+    serde_json::from_slice(&body).map_err(|e| format!("Failed to decode JSON from {path}: {e}"))
 }
 
 async fn handle_bootstrap(State(state): State<DaemonIpcState>) -> Json<DaemonBootstrapDto> {
     let settings = state.load_desktop_settings();
     let (status, threads, labels, core_prefs) = tokio::join!(
-        fetch_json_best_effort(&state, "/api/status", json!({ "state": "starting" })),
-        fetch_json_best_effort(&state, "/api/threads", json!([])),
-        fetch_json_best_effort(&state, "/api/labels", json!([])),
-        fetch_json_best_effort(&state, "/api/prefs", json!({})),
+        fetch_json(&state, "/api/status"),
+        fetch_json(&state, "/api/threads"),
+        fetch_json(&state, "/api/labels"),
+        fetch_json(&state, "/api/prefs"),
     );
+    let (status, status_error) = match status {
+        Ok(status) => (status, None),
+        Err(err) => (Value::Null, Some(err)),
+    };
     let relay_status = state.relay.get_status().ok();
     let scheduled = state.scheduler.scheduled_list();
     let reminders = state.scheduler.reminders_list();
@@ -612,35 +638,31 @@ async fn handle_bootstrap(State(state): State<DaemonIpcState>) -> Json<DaemonBoo
     Json(DaemonBootstrapDto {
         settings: (*settings).clone(),
         status,
-        threads,
-        labels,
-        core_prefs,
+        status_error,
+        threads: threads.unwrap_or_default(),
+        labels: labels.unwrap_or_default(),
+        core_prefs: core_prefs.unwrap_or_default(),
         relay_status,
         scheduled,
         reminders,
         lock_state,
-        unread_count: state.presence.unread_count(),
+        unread_count: state.presence.unread_count(&state.settings.notification_rules_cached()),
         connection_state: state.presence.connection_state(),
+        concealed_chats: Some(state.presence.watch_concealed().borrow().clone()),
     })
 }
 
 struct GuiConnectionGuard {
     state: DaemonIpcState,
-    registered_pid: Arc<AtomicU32>,
+    connection: u64,
 }
 
 impl Drop for GuiConnectionGuard {
     fn drop(&mut self) {
-        let my_pid = self.registered_pid.load(Ordering::Acquire);
-        if my_pid != 0 {
-            let _ = self.state.gui_pid.compare_exchange(
-                my_pid,
-                0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        } else {
-            self.state.gui_pid.store(0, Ordering::Release);
+        // Another window, or this one on a newer connection, may have taken over since.
+        let mut gui = self.state.lock_gui();
+        if gui.take_if(|gui| gui.connection == self.connection).is_none() {
+            return;
         }
         // Crash-safe reset so desktop notifications & unread alerts resume immediately.
         self.state.presence.set_window_focused(false);
@@ -653,36 +675,42 @@ async fn handle_daemon_ws(State(state): State<DaemonIpcState>, ws: WebSocketUpgr
     ws.on_upgrade(move |socket| run_daemon_ws(socket, state))
 }
 
-/// The current session status as the core's own `status` event.
-async fn status_push(state: &DaemonIpcState) -> Option<String> {
-    let status = fetch_json_best_effort(state, "/api/status", Value::Null).await;
-    status.is_object().then(|| {
-        serde_json::to_string(&DaemonPush::ZaloRaw {
-            raw: json!({ "type": "status", "status": status }).to_string(),
-        })
-        .unwrap_or_default()
-    })
+/// Sends one push to the window; false if it isn't there any more.
+async fn send_push(socket: &mut WebSocket, push: &DaemonPush) -> bool {
+    match serde_json::to_string(push) {
+        Ok(text) => socket.send(Message::Text(text.into())).await.is_ok(),
+        Err(_) => true,
+    }
+}
+
+/// Tells the window where the session and the call are now.
+async fn send_present_state(socket: &mut WebSocket, state: &DaemonIpcState) -> bool {
+    for raw in state.presence.status_event().into_iter().chain([state.presence.call_event()]) {
+        if !send_push(socket, &DaemonPush::ZaloRaw { raw }).await {
+            return false;
+        }
+    }
+    true
 }
 
 async fn run_daemon_ws(mut socket: WebSocket, state: DaemonIpcState) {
-    let registered_pid = Arc::new(AtomicU32::new(0));
-    let _guard = GuiConnectionGuard {
-        state: state.clone(),
-        registered_pid: Arc::clone(&registered_pid),
-    };
+    let connection = state.gui_connections.fetch_add(1, Ordering::Relaxed);
+    let _guard = GuiConnectionGuard { state: state.clone(), connection };
 
     let mut event_rx = state.event_tx.subscribe();
     let mut push_rx = state.push_tx.subscribe();
     let mut shutdown_rx = state.shutdown_rx.clone();
+    let mut concealed_rx = state.presence.watch_concealed();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(WS_HEARTBEAT_SECS));
     heartbeat.tick().await;
 
-    // A status change between the GUI's bootstrap request and the subscription above reached
-    // nobody (a login often finishes right then): tell the GUI where the session is now.
-    if let Some(text) = status_push(&state).await {
-        if socket.send(Message::Text(text.into())).await.is_err() {
-            return;
-        }
+    // What happened before the subscription above reached nobody: a login often finishes right
+    // then, and a call that rings may be what the window was opened for.
+    let chats = concealed_rx.borrow_and_update().clone();
+    if !send_push(&mut socket, &DaemonPush::ConcealedChats { chats }).await
+        || !send_present_state(&mut socket, &state).await
+    {
+        return;
     }
 
     loop {
@@ -697,7 +725,9 @@ async fn run_daemon_ws(mut socket: WebSocket, state: DaemonIpcState) {
                                 Some(DaemonPush::IncomingCallWake { call_id, caller_name, video })
                             }
                             BackendEvent::Toast(message) => Some(DaemonPush::Toast { message }),
+                            BackendEvent::Resync => Some(DaemonPush::Resync),
                             BackendEvent::CallVideoFrameReady
+                            | BackendEvent::CallCameraFailed(_)
                             | BackendEvent::TrayAction(_)
                             | BackendEvent::ActivateWindow { .. }
                             | BackendEvent::SettingsSynced(_)
@@ -706,10 +736,8 @@ async fn run_daemon_ws(mut socket: WebSocket, state: DaemonIpcState) {
                             | BackendEvent::DaemonReconnected => None,
                         };
                         if let Some(msg) = push {
-                            if let Ok(text) = serde_json::to_string(&msg) {
-                                if socket.send(Message::Text(text.into())).await.is_err() {
-                                    break;
-                                }
+                            if !send_push(&mut socket, &msg).await {
+                                break;
                             }
                         }
                     }
@@ -717,45 +745,35 @@ async fn run_daemon_ws(mut socket: WebSocket, state: DaemonIpcState) {
                         tracing::warn!(
                             "Daemon IPC event broadcast lagged by {skipped} events; requesting GUI resync"
                         );
-                        if let Ok(text) = serde_json::to_string(&DaemonPush::ZaloRaw {
-                            raw: r#"{"type":"threads"}"#.to_string(),
-                        }) {
-                            if socket.send(Message::Text(text.into())).await.is_err() {
-                                break;
-                            }
+                        if !send_present_state(&mut socket, &state).await
+                            || !send_push(&mut socket, &DaemonPush::Resync).await
+                        {
+                            break;
                         }
-                        // The skipped events may have held a status change.
-                        if let Some(text) = status_push(&state).await {
-                            if socket.send(Message::Text(text.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                        continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            Ok(()) = concealed_rx.changed() => {
+                let chats = concealed_rx.borrow_and_update().clone();
+                if !send_push(&mut socket, &DaemonPush::ConcealedChats { chats }).await {
+                    break;
                 }
             }
             push = push_rx.recv() => {
                 match push {
                     Ok(msg) => {
-                        if let Ok(text) = serde_json::to_string(&msg) {
-                            if socket.send(Message::Text(text.into())).await.is_err() {
-                                break;
-                            }
+                        if !send_push(&mut socket, &msg).await {
+                            break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(
-                            "Daemon IPC event broadcast lagged by {skipped} events; requesting GUI resync"
+                            "Daemon IPC push broadcast lagged by {skipped} messages; requesting GUI resync"
                         );
-                        if let Ok(text) = serde_json::to_string(&DaemonPush::ZaloRaw {
-                            raw: r#"{"type":"threads"}"#.to_string(),
-                        }) {
-                            if socket.send(Message::Text(text.into())).await.is_err() {
-                                break;
-                            }
+                        if !send_push(&mut socket, &DaemonPush::Resync).await {
+                            break;
                         }
-                        continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -764,7 +782,7 @@ async fn run_daemon_ws(mut socket: WebSocket, state: DaemonIpcState) {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(gui_msg) = serde_json::from_str::<GuiPush>(&text) {
-                            handle_gui_push(&state, &registered_pid, gui_msg).await;
+                            handle_gui_push(&state, connection, gui_msg);
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -792,28 +810,23 @@ async fn run_daemon_ws(mut socket: WebSocket, state: DaemonIpcState) {
     }
 }
 
-async fn handle_gui_push(state: &DaemonIpcState, registered_pid: &AtomicU32, msg: GuiPush) {
+/// `connection`: the one `msg` came on. Only the window that attached last has a say: one that is
+/// on its way out may still be talking while its successor is open already.
+fn handle_gui_push(state: &DaemonIpcState, connection: u64, msg: GuiPush) {
+    let mut gui = state.lock_gui();
+    if let GuiPush::RegisterGui { pid } = msg {
+        *gui = Some(AttachedGui { connection, pid, leaving: false });
+        return;
+    }
+    let Some(gui) = gui.as_mut().filter(|gui| gui.connection == connection) else {
+        return;
+    };
     match msg {
-        GuiPush::RegisterGui { pid } => {
-            registered_pid.store(pid, Ordering::Release);
-            state.gui_pid.store(pid, Ordering::Release);
-        }
+        GuiPush::RegisterGui { .. } => {}
+        GuiPush::Leaving => gui.leaving = true,
         GuiPush::Presence { focused, kind, id } => {
             state.presence.set_window_focused(focused);
-            state.presence.set_active(kind.clone(), id.clone());
-            if let Some(core) = state.core.current() {
-                let body = json!({ "kind": kind, "id": id });
-                if let Ok(bytes) = serde_json::to_vec(&body) {
-                    let _ = core
-                        .request(
-                            "PUT",
-                            "/api/presence",
-                            Some("application/json"),
-                            Body::from(bytes),
-                        )
-                        .await;
-                }
-            }
+            state.presence.set_active(kind, id);
         }
         GuiPush::ActivityPing { at_ms } => {
             if let Ok(mut guard) = state.lock_state.write() {
@@ -852,12 +865,17 @@ async fn handle_put_settings(
         )
             .into_response();
     }
-    if prev.autostart != incoming.autostart || prev.start_minimized != incoming.start_minimized {
-        let _ = apply_autostart(incoming.autostart, incoming.start_minimized);
+    if prev.server != incoming.server {
+        // What is asked after the answer is meant for the core that is used from now on.
+        let core = Arc::clone(&state.core);
+        let switched = tokio::task::spawn_blocking(move || core.follow_settings())
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(err) = switched {
+            tracing::error!("Failed to switch EmbeddedCore: {err}");
+        }
     }
-    state.push_to_gui(DaemonPush::SettingsChanged {
-        settings: incoming.clone(),
-    });
+    state.settings_changed(&prev);
     Json(incoming).into_response()
 }
 
@@ -873,7 +891,7 @@ async fn handle_open_window(
 ) -> Json<Value> {
     let wake_call_id = body.and_then(|Json(b)| b.wake_call_id);
     let _ = state.cmd_tx.send(DaemonCommand::OpenWindow { wake_call_id });
-    Json(json!({ "ok": true, "guiPid": state.attached_gui_pid() }))
+    Json(json!({ "ok": true, "guiPid": state.open_gui_pid() }))
 }
 
 async fn handle_quit(State(state): State<DaemonIpcState>) -> Json<Value> {
@@ -1034,11 +1052,16 @@ async fn handle_backup_restore(
 ) -> Response {
     let core = Arc::clone(&state.core);
     let scheduler = Arc::clone(&state.scheduler);
+    let before = state.load_desktop_settings();
     let res = tokio::task::spawn_blocking(move || {
         backup::restore_backup(&core, Some(&scheduler), &body.password, Path::new(&body.path))
     })
     .await
     .unwrap_or_else(|e| Err(format!("Backup restore task failed: {e}")));
+    if res.is_ok() {
+        state.relay.follow_settings().await;
+        state.settings_changed(&before);
+    }
     match res {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
@@ -1143,12 +1166,13 @@ async fn handle_upload_local_file(
             headers.insert(header::CONTENT_TYPE, val);
         }
         proxy_remote_http(
-            &state.http_client,
+            &state.core,
             &settings.server,
             Method::POST,
             uri,
             headers,
             bytes,
+            Some(TRANSFER_TIMEOUT),
         )
         .await
     }
@@ -1209,6 +1233,8 @@ async fn handle_put_lock_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::events::spawn_event_loop;
+    use crate::backend::stand_in_core::{eventually, StandInCore};
     use futures_util::SinkExt;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -1236,13 +1262,13 @@ mod tests {
         let relay = Arc::new(RelayManager::new(Arc::clone(&core), Arc::clone(&settings)));
         let scheduler = Arc::new(SchedulerStore::open(dir));
         let presence = Arc::new(PresenceState::new());
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
         let media_cache = Arc::new(MediaCache::new(dir.join("media_cache")));
         let (event_tx, _) = broadcast::channel(64);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        spawn_event_loop(Arc::clone(&core), Arc::clone(&presence), event_tx.clone());
+        while presence.status_event().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         let handle = start_daemon_ipc(
             dir.to_path_buf(),
@@ -1252,13 +1278,52 @@ mod tests {
             scheduler,
             presence,
             media_cache,
-            http_client,
             event_tx,
             cmd_tx,
         )
         .await
         .expect("start_daemon_ipc should succeed");
         (handle, cmd_rx)
+    }
+
+    type Window =
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+    /// Connects the way a window does.
+    async fn attach(handle: &DaemonIpcHandle) -> Window {
+        let mut req = handle.lock.ws_url("/daemon/ws").into_client_request().unwrap();
+        let bearer = format!("Bearer {}", handle.lock.token);
+        req.headers_mut().insert("Authorization", bearer.parse().unwrap());
+        tokio_tungstenite::connect_async(req).await.unwrap().0
+    }
+
+    async fn tell(window: &mut Window, push: GuiPush) {
+        let text = serde_json::to_string(&push).unwrap();
+        window.send(ClientWsMessage::Text(text.into())).await.unwrap();
+    }
+
+    fn reading(id: &str) -> GuiPush {
+        GuiPush::Presence { focused: true, kind: Some("user".to_string()), id: Some(id.to_string()) }
+    }
+
+    /// The next push, but for those about the hidden chats: they may come at any time.
+    async fn next_push(window: &mut Window) -> DaemonPush {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(2), window.next()).await;
+            let frame = frame.expect("a push").unwrap().unwrap();
+            let push = serde_json::from_str(&frame.into_text().unwrap()).unwrap();
+            if !matches!(push, DaemonPush::ConcealedChats { .. }) {
+                return push;
+            }
+        }
+    }
+
+    /// The next push, which has to be an event of the core.
+    async fn next_event(window: &mut Window) -> Value {
+        match next_push(window).await {
+            DaemonPush::ZaloRaw { raw } => serde_json::from_str(&raw).unwrap(),
+            other => panic!("expected an event, not {other:?}"),
+        }
     }
 
     #[test]
@@ -1441,55 +1506,19 @@ mod tests {
     async fn ipc_ws_relays_events_and_resets_presence_on_disconnect() {
         let dir = temp_dir("zalo-daemon-ws");
         let (handle, _cmd_rx) = spawn_test_ipc(&dir).await;
-        let ws_url = handle.lock.ws_url("/daemon/ws");
-        let mut req = ws_url.into_client_request().unwrap();
-        req.headers_mut().insert(
-            "Authorization",
-            tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
-                "Bearer {}",
-                handle.lock.token
-            ))
-            .unwrap(),
-        );
+        let mut ws = attach(&handle).await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
-
-        // The current session status comes first, so a change missed before connecting is caught up.
-        let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let DaemonPush::ZaloRaw { raw } = serde_json::from_str(&frame.into_text().unwrap()).unwrap()
-        else {
-            panic!("expected the session status first");
-        };
-        let raw: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(raw["type"], "status");
-        assert!(raw["status"]["state"].is_string(), "{raw}");
+        // Where the session and the call are comes first, so a change missed before connecting is
+        // caught up on.
+        let session = next_event(&mut ws).await;
+        assert_eq!(session["type"], "status");
+        assert!(session["status"]["state"].is_string(), "{session}");
+        assert_eq!(next_event(&mut ws).await, json!({ "type": "call", "call": null }));
 
         // Register GUI PID & active presence
-        ws.send(ClientWsMessage::Text(
-            serde_json::to_string(&GuiPush::RegisterGui { pid: 4242 })
-                .unwrap()
-                .into(),
-        ))
-        .await
-        .unwrap();
-        ws.send(ClientWsMessage::Text(
-            serde_json::to_string(&GuiPush::Presence {
-                focused: true,
-                kind: Some("user".to_string()),
-                id: Some("u-123".to_string()),
-            })
-            .unwrap()
-            .into(),
-        ))
-        .await
-        .unwrap();
-
-        // Give server a moment to process GUI frames
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tell(&mut ws, GuiPush::RegisterGui { pid: 4242 }).await;
+        tell(&mut ws, reading("u-123")).await;
+        eventually("the window is known", || handle.state.presence.active().is_some()).await;
         assert_eq!(handle.state.attached_gui_pid(), Some(4242));
         assert!(handle.state.presence.is_window_focused());
         assert_eq!(
@@ -1499,14 +1528,7 @@ mod tests {
 
         // Broadcast a BackendEvent::Toast and verify GUI receives it over /daemon/ws
         let _ = handle.state.event_tx.send(BackendEvent::Toast("ping".to_string()));
-        let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let text = frame.into_text().unwrap();
-        let parsed: DaemonPush = serde_json::from_str(&text).unwrap();
-        assert!(matches!(parsed, DaemonPush::Toast { message } if message == "ping"));
+        assert!(matches!(next_push(&mut ws).await, DaemonPush::Toast { message } if message == "ping"));
 
         // Close WS and verify crash-safe reset of gui_pid & presence
         drop(ws);
@@ -1521,6 +1543,128 @@ mod tests {
         assert_eq!(handle.state.attached_gui_pid(), None);
         assert!(!handle.state.presence.is_window_focused());
         assert_eq!(handle.state.presence.active(), None);
+
+        handle.state.core.stop().unwrap();
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_window_hears_of_the_call_it_was_opened_for() {
+        let dir = temp_dir("zalo-daemon-ring");
+        let (handle, _cmd_rx) = spawn_test_ipc(&dir).await;
+        let rings = json!({ "type": "call", "call": { "type": "incoming", "call": {
+            "callId": "c1", "callerId": "7", "video": false, "callerName": "Lan",
+        } } });
+        handle.state.presence.track_call(&rings);
+        let mut ws = attach(&handle).await;
+        next_event(&mut ws).await;
+        assert_eq!(next_event(&mut ws).await, rings);
+
+        handle.state.core.stop().unwrap();
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_window_is_told_which_chats_are_hidden() {
+        let dir = temp_dir("zalo-daemon-concealed");
+        let (handle, _cmd_rx) = spawn_test_ipc(&dir).await;
+        let list = |chat: &str| ConcealedChats::Known(crate::models::ConcealedList {
+            pin_md5: zalo_proto::md5_hex(b"7193"),
+            chats: [chat.to_string()].into(),
+        });
+        handle.state.presence.set_concealed(list("user:1"));
+
+        let url = format!("{}/daemon/bootstrap", handle.lock.http_base_url());
+        let request = reqwest::Client::new().get(url).bearer_auth(&handle.lock.token);
+        let mut boot: Value = request.send().await.unwrap().json().await.unwrap();
+        let read = |boot: &Value| {
+            serde_json::from_value::<DaemonBootstrapDto>(boot.clone()).unwrap().concealed_chats
+        };
+        assert_eq!(read(&boot), Some(list("user:1")));
+        // As a daemon of an older version answers.
+        boot.as_object_mut().unwrap().remove("concealedChats").unwrap();
+        assert_eq!(read(&boot), None);
+
+        let window = Arc::new(PresenceState::new());
+        let client = crate::backend::daemon_client::DaemonClient::new(dir.clone(), handle.lock.clone());
+        let _loop = client.spawn_ws_loop(broadcast::channel(64).0, Arc::clone(&window));
+        let knows = |chats: ConcealedChats| {
+            let concealed = window.watch_concealed();
+            move || *concealed.borrow() == chats
+        };
+        eventually("it hears which chats are hidden", knows(list("user:1"))).await;
+        for now in [list("group:2"), ConcealedChats::Unavailable, ConcealedChats::Unknown] {
+            handle.state.presence.set_concealed(now.clone());
+            eventually("it hears of every change", knows(now)).await;
+        }
+
+        handle.state.core.stop().unwrap();
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn only_the_window_that_attached_last_has_a_say() {
+        let dir = temp_dir("zalo-daemon-two");
+        let (handle, _cmd_rx) = spawn_test_ipc(&dir).await;
+        let state = &handle.state;
+        let mut old = attach(&handle).await;
+        tell(&mut old, GuiPush::RegisterGui { pid: 1 }).await;
+        tell(&mut old, reading("a")).await;
+        eventually("the first window is known", || state.presence.active().is_some()).await;
+        assert_eq!(state.open_gui_pid(), Some(1));
+
+        tell(&mut old, GuiPush::Leaving).await;
+        eventually("it can't be shown any more", || state.open_gui_pid().is_none()).await;
+        assert_eq!(state.attached_gui_pid(), Some(1));
+
+        let mut new = attach(&handle).await;
+        tell(&mut new, GuiPush::RegisterGui { pid: 2 }).await;
+        tell(&mut new, reading("b")).await;
+        let viewing = |id: &str| state.presence.active() == Some(("user".to_string(), id.to_string()));
+        eventually("the second window is known", || viewing("b")).await;
+        tell(&mut old, reading("a")).await;
+        tell(&mut old, GuiPush::CallActive { active: true }).await;
+        drop(old);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(viewing("b") && state.presence.is_window_focused());
+        assert!(!state.has_active_call.load(Ordering::Acquire));
+        assert_eq!(state.open_gui_pid(), Some(2));
+
+        state.core.stop().unwrap();
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn requests_after_a_switch_go_to_the_new_server() {
+        let dir = temp_dir("zalo-daemon-switch");
+        let (handle, _cmd_rx) = spawn_test_ipc(&dir).await;
+        let client = crate::backend::daemon_client::DaemonClient::new(dir.clone(), handle.lock.clone());
+        let switch = async |server: Value| {
+            let mut settings = client.get_settings().await.unwrap();
+            settings.server = serde_json::from_value(server).unwrap();
+            client.save_settings(&settings).await.unwrap();
+        };
+
+        let server = StandInCore::start().await;
+        server.reply("GET /api/status", 200, json!({ "state": "ready", "ownId": "me" }));
+        switch(server.settings()["server"].clone()).await;
+        assert!(handle.state.core.current().is_none(), "two cores would sign each other out");
+        let boot = client.bootstrap().await.unwrap();
+        assert_eq!((boot.status["ownId"].as_str(), boot.status_error), (Some("me"), None));
+
+        // Nobody is there.
+        switch(json!({ "onDevice": false, "serverUrl": "http://127.0.0.1:1" })).await;
+        let boot = client.bootstrap().await.unwrap();
+        assert!(boot.status.is_null());
+        assert!(boot.status_error.unwrap().contains("127.0.0.1:1"));
+
+        switch(json!({ "onDevice": true })).await;
+        let boot = client.bootstrap().await.unwrap();
+        assert_eq!(boot.status["state"], "logged_out");
 
         handle.state.core.stop().unwrap();
         handle.shutdown().await;

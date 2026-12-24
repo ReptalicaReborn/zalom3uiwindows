@@ -24,15 +24,19 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use url::form_urlencoded;
 
+use crate::backend::core_manager::TRANSFER_TIMEOUT;
 use crate::backend::daemon_ipc::{
     read_daemon_lock, AppLockState, DaemonBootstrapDto, DaemonHealthDto, DaemonLock, DaemonPush,
     GuiPush,
 };
+use crate::backend::events::PresenceState;
 use crate::backend::relay::{RelayQrDto, RelayStatusDto};
 use crate::backend::{BackendEvent, StorageBreakdown};
-use crate::models::DesktopSettings;
+use crate::models::{ConcealedChats, DesktopSettings};
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longer than what the daemon asks for the window may take: signing in or answering a call can
+/// keep it busy for most of a minute, and it gives up on a remote server by itself.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(90);
 const WS_BACKOFF_INITIAL: Duration = Duration::from_millis(300);
 const WS_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
@@ -123,6 +127,16 @@ impl DaemonClient {
         path_and_query: &str,
         body_json: Option<Value>,
     ) -> Result<(u16, Vec<u8>), String> {
+        self.request_raw_within(HTTP_TIMEOUT, method, path_and_query, body_json).await
+    }
+
+    async fn request_raw_within(
+        &self,
+        timeout: Duration,
+        method: &str,
+        path_and_query: &str,
+        body_json: Option<Value>,
+    ) -> Result<(u16, Vec<u8>), String> {
         let lock = self.current_lock();
         let path = if path_and_query.starts_with('/') {
             path_and_query.to_string()
@@ -133,7 +147,7 @@ impl DaemonClient {
         let http_method = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|e| format!("Invalid HTTP method '{method}': {e}"))?;
 
-        let mut req = self.http.request(http_method, &url).bearer_auth(&lock.token);
+        let mut req = self.http.request(http_method, &url).bearer_auth(&lock.token).timeout(timeout);
         if let Some(body) = body_json {
             req = req.json(&body);
         }
@@ -163,6 +177,19 @@ impl DaemonClient {
         }
         serde_json::from_slice(&bytes)
             .map_err(|e| format!("Failed to decode JSON from {path_and_query}: {e}"))
+    }
+
+    /// Has the daemon write, read or send a file of any size, and returns what it answers.
+    async fn transfer(&self, path: &str, body: Value) -> Result<Value, String> {
+        let (status, bytes) =
+            self.request_raw_within(TRANSFER_TIMEOUT, "POST", path, Some(body)).await?;
+        if !(200..300).contains(&status) {
+            return Err(extract_error_message(status, &bytes));
+        }
+        if bytes.is_empty() {
+            return Ok(json!({}));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| format!("Failed to decode JSON from {path}: {e}"))
     }
 
     /// Sends an authenticated HTTP request expecting any 2xx response without decoding a body.
@@ -205,17 +232,7 @@ impl DaemonClient {
             "contentType": content_type,
             "filePath": file_path.to_string_lossy(),
         });
-        let (status, bytes) = self
-            .request_raw("POST", "/daemon/upload-local-file", Some(body))
-            .await?;
-        if !(200..300).contains(&status) {
-            return Err(extract_error_message(status, &bytes));
-        }
-        if bytes.is_empty() {
-            return Ok(json!({}));
-        }
-        serde_json::from_slice(&bytes)
-            .map_err(|e| format!("Failed to parse upload JSON response: {e}"))
+        self.transfer("/daemon/upload-local-file", body).await
     }
 
     /// Fetches `GET /daemon/settings`.
@@ -340,9 +357,7 @@ impl DaemonClient {
             "password": password,
             "path": path.to_string_lossy(),
         });
-        let val: Value = self
-            .request_json("POST", "/daemon/backup/export", Some(body))
-            .await?;
+        let val = self.transfer("/daemon/backup/export", body).await?;
         val.get("path")
             .and_then(Value::as_str)
             .map(str::to_string)
@@ -355,8 +370,7 @@ impl DaemonClient {
             "password": password,
             "path": path.to_string_lossy(),
         });
-        self.request_empty("POST", "/daemon/backup/restore", Some(body))
-            .await
+        self.transfer("/daemon/backup/restore", body).await.map(|_| ())
     }
 
     /// Exports a chat transcript to disk (`POST /daemon/export/chat`).
@@ -375,9 +389,7 @@ impl DaemonClient {
             "format": format,
             "destPath": dest_path.to_string_lossy(),
         });
-        let val: Value = self
-            .request_json("POST", "/daemon/export/chat", Some(body))
-            .await?;
+        let val = self.transfer("/daemon/export/chat", body).await?;
         val.get("path")
             .and_then(Value::as_str)
             .map(str::to_string)
@@ -414,11 +426,17 @@ impl DaemonClient {
     /// Spawns the bidirectional `/daemon/ws` background loop that:
     /// - Authenticates with `Authorization: Bearer <token>`,
     /// - Registers the GUI process ID (`GuiPush::RegisterGui`),
-    /// - Translates incoming `DaemonPush` frames into `BackendEvent`s on `event_tx`,
+    /// - Translates incoming `DaemonPush` frames into `BackendEvent`s on `event_tx`, keeping track
+    ///   of the call that is on, and of the hidden chats, in `presence`,
     /// - Forwards outgoing `GuiPush` frames queued via [`Self::send_gui_push`],
     /// - Reloads `<root_dir>/daemon.lock` and reconnects with exponential backoff (`300ms` → `5s`)
-    ///   after disconnects, emitting `DaemonDisconnected` (once per drop) and `DaemonReconnected`.
-    pub fn spawn_ws_loop(&self, event_tx: broadcast::Sender<BackendEvent>) -> JoinHandle<()> {
+    ///   after disconnects, emitting `DaemonDisconnected` (once per drop) and `DaemonReconnected`,
+    ///   and telling the daemon again what it forgot about this window.
+    pub fn spawn_ws_loop(
+        &self,
+        event_tx: broadcast::Sender<BackendEvent>,
+        presence: Arc<PresenceState>,
+    ) -> JoinHandle<()> {
         let (push_tx, mut push_rx) = mpsc::unbounded_channel::<GuiPush>();
         {
             let mut guard = self
@@ -435,6 +453,9 @@ impl DaemonClient {
             let mut backoff = WS_BACKOFF_INITIAL;
             let mut attempt: u64 = 0;
             let mut disconnected_emitted = false;
+            // The daemon takes these back when the connection ends.
+            let mut last_presence: Option<GuiPush> = None;
+            let mut last_call: Option<GuiPush> = None;
 
             loop {
                 if attempt > 0 {
@@ -466,13 +487,19 @@ impl DaemonClient {
 
                 match tokio_tungstenite::connect_async(req).await {
                     Ok((mut ws_stream, _)) => {
-                        let register_msg = GuiPush::RegisterGui {
+                        let register = GuiPush::RegisterGui {
                             pid: std::process::id(),
                         };
-                        let registered = match serde_json::to_string(&register_msg) {
-                            Ok(text) => ws_stream.send(WsMessage::Text(text.into())).await.is_ok(),
-                            Err(_) => false,
-                        };
+                        let mut registered = true;
+                        for msg in [Some(&register), last_presence.as_ref(), last_call.as_ref()] {
+                            let Some(text) = msg.and_then(|msg| serde_json::to_string(msg).ok()) else {
+                                continue;
+                            };
+                            registered = ws_stream.send(WsMessage::Text(text.into())).await.is_ok();
+                            if !registered {
+                                break;
+                            }
+                        }
 
                         if registered {
                             backoff = WS_BACKOFF_INITIAL;
@@ -488,7 +515,13 @@ impl DaemonClient {
                                             Some(Ok(WsMessage::Text(text))) => {
                                                 match serde_json::from_str::<DaemonPush>(&text) {
                                                     Ok(push) => {
-                                                        let _ = event_tx.send(map_daemon_push(push));
+                                                        if let DaemonPush::ZaloRaw { raw } = &push {
+                                                            presence.track_raw_call(raw);
+                                                        }
+                                                        match map_daemon_push(push) {
+                                                            Ok(event) => _ = event_tx.send(event),
+                                                            Err(chats) => presence.set_concealed(chats),
+                                                        }
                                                     }
                                                     Err(err) => {
                                                         tracing::debug!("Ignoring unparseable daemon WS frame: {err}");
@@ -507,7 +540,13 @@ impl DaemonClient {
                                     outgoing = push_rx.recv() => {
                                         match outgoing {
                                             Some(gui_push) => {
-                                                if let Ok(text) = serde_json::to_string(&gui_push) {
+                                                let text = serde_json::to_string(&gui_push);
+                                                match gui_push {
+                                                    GuiPush::Presence { .. } => last_presence = Some(gui_push),
+                                                    GuiPush::CallActive { .. } => last_call = Some(gui_push),
+                                                    _ => {}
+                                                }
+                                                if let Ok(text) = text {
                                                     if ws_stream.send(WsMessage::Text(text.into())).await.is_err() {
                                                         break;
                                                     }
@@ -547,8 +586,11 @@ impl DaemonClient {
     }
 }
 
-fn map_daemon_push(push: DaemonPush) -> BackendEvent {
-    match push {
+/// The event a push stands for, or which chats are hidden in Zalo: the window follows that in its
+/// [`PresenceState`], in which nothing gets lost.
+fn map_daemon_push(push: DaemonPush) -> Result<BackendEvent, ConcealedChats> {
+    Ok(match push {
+        DaemonPush::ConcealedChats { chats } => return Err(chats),
         DaemonPush::ZaloRaw { raw } => BackendEvent::ZaloRaw(raw),
         DaemonPush::RelayStatus { status } => BackendEvent::RelayStatusChanged(status),
         DaemonPush::IncomingCallWake {
@@ -565,11 +607,12 @@ fn map_daemon_push(push: DaemonPush) -> BackendEvent {
             BackendEvent::ActivateWindow { wake_call_id }
         }
         DaemonPush::SettingsChanged { settings } => BackendEvent::SettingsSynced(settings),
+        DaemonPush::Resync => BackendEvent::Resync,
         DaemonPush::Quit => BackendEvent::DaemonQuit,
-    }
+    })
 }
 
-fn extract_error_message(status: u16, bytes: &[u8]) -> String {
+pub(crate) fn extract_error_message(status: u16, bytes: &[u8]) -> String {
     if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
         if let Some(err) = v
             .get("error")
@@ -601,7 +644,7 @@ fn encode_path_segment(segment: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -614,6 +657,7 @@ mod tests {
     use crate::backend::relay::RelayManager;
     use crate::backend::scheduler::SchedulerStore;
     use crate::backend::settings_store::SettingsStore;
+    use crate::backend::stand_in_core::eventually;
 
     fn temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -628,7 +672,7 @@ mod tests {
         dir
     }
 
-    async fn spawn_test_ipc(
+    pub(crate) async fn spawn_test_ipc(
         dir: &Path,
     ) -> (DaemonIpcHandle, mpsc::UnboundedReceiver<DaemonCommand>) {
         let settings = Arc::new(SettingsStore::open(dir));
@@ -637,11 +681,6 @@ mod tests {
         let relay = Arc::new(RelayManager::new(Arc::clone(&core), Arc::clone(&settings)));
         let scheduler = Arc::new(SchedulerStore::open(dir));
         let presence = Arc::new(PresenceState::new());
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .no_proxy()
-            .build()
-            .unwrap();
         let media_cache = Arc::new(MediaCache::new(dir.join("media_cache")));
         let (event_tx, _) = broadcast::channel(64);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -654,7 +693,6 @@ mod tests {
             scheduler,
             presence,
             media_cache,
-            http_client,
             event_tx,
             cmd_tx,
         )
@@ -874,7 +912,7 @@ mod tests {
         let client = DaemonClient::new(dir.clone(), handle.lock.clone());
 
         let (event_tx, mut event_rx) = broadcast::channel(64);
-        let ws_task = client.spawn_ws_loop(event_tx);
+        let ws_task = client.spawn_ws_loop(event_tx, Arc::new(PresenceState::new()));
 
         // Wait for WS handshake + GuiPush::RegisterGui
         for _ in 0..80 {
@@ -935,6 +973,37 @@ mod tests {
         let _ = ws_task.await;
         handle.state.core.stop().unwrap();
         handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_new_daemon_learns_what_the_window_shows() {
+        let dir = temp_dir("zalo-daemon-client-again");
+        let (first, _commands) = spawn_test_ipc(&dir).await;
+        let client = DaemonClient::new(dir.clone(), first.lock.clone());
+        let (event_tx, mut events) = broadcast::channel(64);
+        let connection = client.spawn_ws_loop(event_tx, Arc::new(PresenceState::new()));
+        client.send_gui_push(GuiPush::Presence {
+            focused: true,
+            kind: Some("user".to_string()),
+            id: Some("1".to_string()),
+        });
+        let knows = |daemon: &DaemonIpcHandle| {
+            let presence = &daemon.state.presence;
+            presence.is_window_focused() && presence.active() == Some(("user".to_string(), "1".to_string()))
+        };
+        eventually("the daemon knows", || knows(&first)).await;
+        first.state.core.stop().unwrap();
+        first.shutdown().await;
+
+        let (second, _commands) = spawn_test_ipc(&dir).await;
+        eventually("the one after it knows as well", || knows(&second)).await;
+        let reconnected = |event: &BackendEvent| matches!(event, BackendEvent::DaemonReconnected);
+        assert!(recv_matching(&mut events, Duration::from_secs(2), reconnected).await.is_some());
+
+        connection.abort();
+        second.state.core.stop().unwrap();
+        second.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

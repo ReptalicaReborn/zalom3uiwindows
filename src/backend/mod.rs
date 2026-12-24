@@ -7,6 +7,7 @@
 pub mod backup;
 pub mod call_media;
 pub mod camera;
+pub mod concealed_chats;
 pub mod core_manager;
 pub mod daemon;
 pub mod daemon_client;
@@ -18,6 +19,8 @@ pub mod media_cache;
 pub mod relay;
 pub mod scheduler;
 pub mod settings_store;
+#[cfg(test)]
+pub(crate) mod stand_in_core;
 pub mod tray;
 pub mod updater;
 pub mod voice_player;
@@ -27,18 +30,12 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
-use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
-use zalo_server::embedded::Body;
 
-use crate::models::{DesktopSettings, ServerSettings};
+use crate::models::{DesktopSettings, ServerSettings, ThreadRef};
 
 /// Fallback Tokio runtime used only if `DesktopBackend::new()` is invoked outside an active runtime.
 fn fallback_runtime_handle() -> tokio::runtime::Handle {
@@ -68,6 +65,8 @@ pub enum BackendEvent {
         video: bool,
     },
     CallVideoFrameReady,
+    /// The camera can't be used in the call that is on, and was turned off. Holds the reason.
+    CallCameraFailed(String),
     TrayAction(tray::TrayCommand),
     Toast(String),
     /// Daemon asked this GUI window to raise/focus itself (optionally waking an incoming call).
@@ -82,6 +81,8 @@ pub enum BackendEvent {
     DaemonDisconnected,
     /// Connection to the background daemon IPC WebSocket was restored.
     DaemonReconnected,
+    /// Events were missed, so what is shown may be out of date.
+    Resync,
 }
 
 /// On-disk storage usage grouped into Messages, Media Cache, Logs, and Other.
@@ -182,7 +183,7 @@ impl DesktopBackend {
         let rt_handle =
             tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback_runtime_handle());
         let _enter = rt_handle.enter();
-        let _ws_loop = client.spawn_ws_loop(event_tx.clone());
+        let _ws_loop = client.spawn_ws_loop(event_tx.clone(), Arc::clone(&presence));
 
         Self {
             core,
@@ -248,11 +249,8 @@ impl DesktopBackend {
             tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback_runtime_handle());
         let _enter = rt_handle.enter();
 
-        let desktop_settings = backend.load_desktop_settings();
-        if desktop_settings.server.on_device {
-            if let Err(err) = backend.core.start() {
-                tracing::error!("Failed to auto-start EmbeddedCore: {err}");
-            }
+        if let Err(err) = backend.core.start() {
+            tracing::error!("Failed to auto-start EmbeddedCore: {err}");
         }
 
         // Auto-start built-in Android Relay if previously enabled.
@@ -276,6 +274,7 @@ impl DesktopBackend {
         scheduler::spawn_scheduler_loop(
             Arc::clone(&backend.core),
             Arc::clone(&backend.scheduler),
+            Arc::clone(&backend.presence),
             backend.event_tx.clone(),
         );
 
@@ -312,19 +311,6 @@ impl DesktopBackend {
         core_manager::CoreManager::get_system_accent()
     }
 
-    fn remote_url(server: &ServerSettings, path_and_query: &str) -> Result<String, String> {
-        let base = server.server_url.trim().trim_end_matches('/');
-        if base.is_empty() {
-            return Err("Remote server URL is not configured".to_string());
-        }
-        let path = if path_and_query.starts_with('/') {
-            path_and_query.to_string()
-        } else {
-            format!("/{path_and_query}")
-        };
-        Ok(format!("{base}{path}"))
-    }
-
     fn extract_error_message(status: u16, bytes: &[u8]) -> String {
         if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
             if let Some(err) = v
@@ -354,42 +340,10 @@ impl DesktopBackend {
         if let Some(daemon) = &self.daemon {
             return daemon.request_raw(method, path_and_query, body).await;
         }
-        if server.on_device {
-            if self.core.current().is_none() {
-                self.core.start()?;
-            }
-            let (ct, req_body) = match body {
-                Some(v) => (Some("application/json"), Body::from(v.to_string().into_bytes())),
-                None => (None, Body::new()),
-            };
-            let res = self
-                .core
-                .request(method, path_and_query, ct, req_body)
-                .await?;
-            Ok((res.status, res.body.to_vec()))
-        } else {
-            let url = Self::remote_url(server, path_and_query)?;
-            let http_method = reqwest::Method::from_bytes(method.as_bytes())
-                .map_err(|e| format!("Invalid HTTP method '{method}': {e}"))?;
-            let mut req = self.http_client.request(http_method, &url);
-            let token = server.token.trim();
-            if !token.is_empty() {
-                req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
-            }
-            if let Some(v) = body {
-                req = req.json(&v);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("Request to {url} failed: {e}"))?;
-            let status = resp.status().as_u16();
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("Failed to read response from {url}: {e}"))?;
-            Ok((status, bytes.to_vec()))
+        if server.on_device && self.core.current().is_none() {
+            self.core.start()?;
         }
+        self.core.api_on(server, method, path_and_query, body).await
     }
 
     /// Sends an API request (daemon IPC, in-process `EmbeddedCore`, or remote server) and deserializes JSON.
@@ -469,18 +423,19 @@ impl DesktopBackend {
                 .await?;
             (res.status, res.body.to_vec())
         } else {
-            let url = Self::remote_url(server, &effective_path)?;
+            let url = server.url(&effective_path)?;
             let data = tokio::fs::read(file_path)
                 .await
                 .map_err(|e| format!("Failed to read {}: {e}", file_path.display()))?;
             let mut req = self
-                .http_client
+                .core
+                .remote_http()
                 .post(&url)
+                .timeout(core_manager::TRANSFER_TIMEOUT)
                 .header(reqwest::header::CONTENT_TYPE, content_type)
                 .body(data);
-            let token = server.token.trim();
-            if !token.is_empty() {
-                req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+            if let Some(token) = server.bearer() {
+                req = req.bearer_auth(token);
             }
             let resp = req
                 .send()
@@ -560,16 +515,23 @@ impl DesktopBackend {
         daemon.bootstrap().await
     }
 
-    /// Updates local window-focus state and syncs it to the daemon if attached.
-    pub fn set_window_focused(&self, focused: bool) {
-        self.presence.set_window_focused(focused);
+    /// Tells the notifications, and through them the core, which chat the user has in front of
+    /// them: none while the window isn't focused or shows something else.
+    pub fn set_viewing(&self, chat: Option<&ThreadRef>) {
+        let (kind, id) = chat.map(|chat| (chat.kind.clone(), chat.id.clone())).unzip();
+        self.presence.set_active(kind.clone(), id.clone());
+        self.presence.set_window_focused(chat.is_some());
         if let Some(daemon) = &self.daemon {
-            let active = self.presence.active();
-            let (kind, id) = match active {
-                Some((k, i)) => (Some(k), Some(i)),
-                None => (None, None),
-            };
+            let focused = chat.is_some();
             daemon.send_gui_push(daemon_ipc::GuiPush::Presence { focused, kind, id });
+        }
+    }
+
+    /// Tells the daemon that this window is about to close for good, so that a click on the tray
+    /// icon opens a new one from now on.
+    pub fn announce_leaving(&self) {
+        if let Some(daemon) = &self.daemon {
+            daemon.send_gui_push(daemon_ipc::GuiPush::Leaving);
         }
     }
 
@@ -587,31 +549,9 @@ impl DesktopBackend {
         }
     }
 
-    /// Updates local active-thread presence and notifies the backend (`PUT /api/presence`).
-    pub async fn set_presence(
-        &self,
-        server: &ServerSettings,
-        kind: Option<String>,
-        id: Option<String>,
-    ) {
-        self.presence.set_active(kind.clone(), id.clone());
-        if let Some(daemon) = &self.daemon {
-            daemon.send_gui_push(daemon_ipc::GuiPush::Presence {
-                focused: self.presence.is_window_focused(),
-                kind,
-                id,
-            });
-            return;
-        }
-        let body = json!({ "kind": kind, "id": id });
-        let _ = self
-            .request_empty(server, "PUT", "/api/presence", Some(body))
-            .await;
-    }
-
     /// Starts full-duplex call audio/video over the appropriate transport:
-    /// - 2-process daemon mode → `ws://127.0.0.1:<port>/ws/call-audio`
     /// - Remote server mode → `ws(s)://<server>/ws/call-audio`
+    /// - 2-process daemon mode → `ws://127.0.0.1:<port>/ws/call-audio`
     /// - 1-process on-device mode → direct `EmbeddedCore::open_audio()`
     pub fn start_call_media_for(
         &self,
@@ -620,29 +560,18 @@ impl DesktopBackend {
         record_peer: Option<(&str, &str)>,
     ) -> Result<(), String> {
         let tx = self.event_tx.clone();
+        if !server.on_device {
+            let ws_url = server.ws_url("/ws/call-audio")?;
+            let bearer = server.bearer().map(str::to_string);
+            return self
+                .call_media
+                .start_call_media_ws(ws_url, bearer, video, record_peer, tx);
+        }
         if let Some(daemon) = &self.daemon {
             let (ws_url, token) = daemon.ws_call_audio_target();
             return self
                 .call_media
                 .start_call_media_ws(ws_url, Some(token), video, record_peer, tx);
-        }
-        if !server.on_device {
-            let base = server.server_url.trim().trim_end_matches('/');
-            if base.is_empty() {
-                return Err("Remote server URL is not configured".to_string());
-            }
-            let ws_url = if let Some(rest) = base.strip_prefix("https://") {
-                format!("wss://{rest}/ws/call-audio")
-            } else if let Some(rest) = base.strip_prefix("http://") {
-                format!("ws://{rest}/ws/call-audio")
-            } else {
-                format!("ws://{base}/ws/call-audio")
-            };
-            let tok = server.token.trim();
-            let bearer = (!tok.is_empty()).then(|| tok.to_string());
-            return self
-                .call_media
-                .start_call_media_ws(ws_url, bearer, video, record_peer, tx);
         }
         let Some(core) = self.core.current() else {
             return Err("Embedded core is not running".to_string());
@@ -801,7 +730,9 @@ impl DesktopBackend {
             backup::restore_backup(&core, Some(&sched), &password, &src_path)
         })
         .await
-        .unwrap_or_else(|e| Err(format!("Backup restore task failed: {e}")))
+        .unwrap_or_else(|e| Err(format!("Backup restore task failed: {e}")))?;
+        self.relay.follow_settings().await;
+        Ok(())
     }
 
     /// Exports a conversation transcript/ZIP (locally or via daemon IPC).
@@ -827,83 +758,6 @@ impl DesktopBackend {
             daemon.quit_daemon().await?;
         }
         Ok(())
-    }
-
-    /// Spawns a reconnecting WebSocket client for Remote Server mode (`ws(s)://<server>/ws`),
-    /// forwarding all text event frames as `BackendEvent::ZaloRaw`.
-    pub fn spawn_remote_ws(&self, server: ServerSettings) -> JoinHandle<()> {
-        let event_tx = self.event_tx.clone();
-        let presence = Arc::clone(&self.presence);
-
-        tokio::spawn(async move {
-            let base = server.server_url.trim().trim_end_matches('/');
-            if base.is_empty() {
-                return;
-            }
-            let ws_base = if let Some(rest) = base.strip_prefix("https://") {
-                format!("wss://{rest}")
-            } else if let Some(rest) = base.strip_prefix("http://") {
-                format!("ws://{rest}")
-            } else if base.starts_with("ws://") || base.starts_with("wss://") {
-                base.to_string()
-            } else {
-                format!("ws://{base}")
-            };
-            let ws_url = format!("{ws_base}/ws");
-
-            let mut backoff = Duration::from_secs(1);
-
-            loop {
-                let mut req = match ws_url.as_str().into_client_request() {
-                    Ok(r) => r,
-                    Err(err) => {
-                        tracing::warn!("Invalid remote WebSocket URL {ws_url}: {err}");
-                        return;
-                    }
-                };
-                let token = server.token.trim();
-                if !token.is_empty() {
-                    if let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}")) {
-                        req.headers_mut().insert("Authorization", val);
-                    }
-                }
-
-                match tokio_tungstenite::connect_async(req).await {
-                    Ok((mut ws_stream, _)) => {
-                        backoff = Duration::from_secs(1);
-                        while let Some(msg) = ws_stream.next().await {
-                            match msg {
-                                Ok(WsMessage::Text(text)) => {
-                                    let raw = text.to_string();
-                                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                                        if val.get("type").and_then(Value::as_str) == Some("status")
-                                        {
-                                            if let Some(st) =
-                                                val.pointer("/status/state").and_then(Value::as_str)
-                                            {
-                                                presence.set_connection_state(st);
-                                            }
-                                        }
-                                    }
-                                    let _ = event_tx.send(BackendEvent::ZaloRaw(raw));
-                                }
-                                Ok(WsMessage::Ping(payload)) => {
-                                    let _ = ws_stream.send(WsMessage::Pong(payload)).await;
-                                }
-                                Ok(WsMessage::Close(_)) | Err(_) => break,
-                                Ok(_) => {}
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        tracing::debug!("Remote WebSocket connect error ({ws_url}): {err}");
-                    }
-                }
-
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(15));
-            }
-        })
     }
 }
 
@@ -1127,13 +981,15 @@ mod tests {
             .unwrap();
         assert_eq!(status.state, "logged_out");
 
-        backend
-            .set_presence(&server, Some("user".into()), Some("100".into()))
-            .await;
+        backend.set_viewing(Some(&ThreadRef::new("user", "100")));
         assert_eq!(
             backend.presence.active(),
             Some(("user".to_string(), "100".to_string()))
         );
+        assert!(backend.presence.is_window_focused());
+        backend.set_viewing(None);
+        assert_eq!(backend.presence.active(), None);
+        assert!(!backend.presence.is_window_focused());
 
         backend.core.stop().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1311,7 +1167,6 @@ mod tests {
         ));
         let scheduler = Arc::new(scheduler::SchedulerStore::open(&dir));
         let presence = Arc::new(events::PresenceState::new());
-        let http_client = reqwest::Client::new();
         let media_cache = Arc::new(media_cache::MediaCache::new(dir.join("media_cache")));
         let (event_tx, _) = broadcast::channel(64);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1324,7 +1179,6 @@ mod tests {
             scheduler,
             Arc::clone(&presence),
             media_cache,
-            http_client,
             event_tx,
             cmd_tx,
         )

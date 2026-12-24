@@ -12,22 +12,24 @@
 use std::time::Duration;
 
 use gpui_kit::{
-    div, img, px, Animation, AnimationExt as _, AnyElement, Context, Div, ImageSource,
-    IntoElement, ObjectFit, ParentElement, SpringAnimation, StyledImage as _, Styled, Window,
+    div, img, px, Animation, AnimationExt as _, AnyElement, Context, Div, ImageSource, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, SpringAnimation, StyledImage as _,
+    Styled, Window,
 };
 
 use crate::models::{ChatMessage, StickerInfo, ThreadSummary};
 use crate::ui::icons::{
-    svg_icon, svg_icon_rotated, ICON_ADD, ICON_CLOSE, ICON_EMOJI, ICON_MIC, ICON_PERSON,
-    ICON_PHOTO, ICON_POLL, ICON_RECORD, ICON_SCHEDULE, ICON_SEARCH, ICON_SEND, ICON_STICKER,
+    svg_icon, svg_icon_rotated, ICON_ADD, ICON_CLOSE, ICON_DELETE, ICON_EMOJI, ICON_MIC, ICON_PERSON,
+    ICON_PHOTO, ICON_POLL, ICON_RECORD, ICON_SCHEDULE, ICON_SEARCH, ICON_SEND, ICON_STAR, ICON_STICKER,
 };
 use crate::ui::motion::{self, Motion};
+use crate::ui::pictures::{Picture, MAX_SIDE};
 use crate::ui::runtime::InputOptions;
 use crate::ui::theme::{elevation_shadow, Color, M3Palette};
 use crate::ui::typography as ty;
 use crate::ui::widgets::{self, col, hscroll_area, pressable, row, scroll_area};
 use crate::ui::{ComposerPanel, Message, ZaloApp};
-use crate::utils::{fold_for_search, format_duration_secs, now_ms};
+use crate::utils::{fold_for_search, format_duration_secs, now_ms, typed_token};
 
 const QUICK_EMOJIS: [&str; 24] = [
     "😀", "😂", "🥰", "😎", "🤔", "😭", "😡", "🙏", "👍", "👎", "❤️", "🔥", "🎉", "✨", "💯",
@@ -97,6 +99,37 @@ where
         move |el, t: f32| el.opacity(t.clamp(0.0, 1.0)).relative().top(px((1.0 - t) * 12.0)),
     )
     .into_any_element()
+}
+
+/// A sticker to click on, with a star when it is a favorite.
+fn sticker_cell(
+    id: &str,
+    picture: Option<Picture>,
+    favorite: bool,
+    p: &M3Palette,
+    motion: Motion,
+) -> widgets::Pressable {
+    let preview: AnyElement = match picture {
+        Some(image) => img(ImageSource::Render(image))
+            .w(px(64.0))
+            .h(px(64.0))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        None => div()
+            .size(px(64.0))
+            .rounded(px(12.0))
+            .bg(p.surface_container_high)
+            .into_any_element(),
+    };
+    let star = favorite.then(|| div().absolute().top(px(2.0)).right(px(2.0)).child(svg_icon(ICON_STAR, 16.0, p.tertiary)));
+    pressable(id.to_string(), p.on_surface)
+        .radius(12.0)
+        .motion(motion)
+        .p(px(4.0))
+        .flex_none()
+        .relative()
+        .child(preview)
+        .children(star)
 }
 
 /// A rounded surface floating above the composer (suggestions and drawers).
@@ -287,74 +320,67 @@ pub fn view_composer(
         );
     }
 
+    let input = app.text_area(
+        crate::ui::chat::COMPOSER_INPUT_ID,
+        &app.composer_text,
+        InputOptions::placeholder("Message").auto_grow(1, 6).submit_on_enter(),
+        Message::ComposerTextChanged,
+        Some(Message::ComposerSubmit),
+        window,
+        cx,
+    );
+    // What stands before the caret decides what is suggested.
+    let caret = input.read(cx).cursor();
+    let typed = input.read(cx).value();
+    let typed = typed.get(..caret).unwrap_or_default();
+
     // `@mention` suggestions in groups.
-    if is_group {
-        if let Some(at_pos) = app.composer_text.rfind('@') {
-            let query = &app.composer_text[at_pos + 1..];
-            if !query.contains(' ') {
-                let qf = fold_for_search(query);
-                if let Some(info) = app.thread_info.get(&key) {
-                    let matches: Vec<_> = info
-                        .members
-                        .iter()
-                        .filter(|m| qf.is_empty() || fold_for_search(&m.name).contains(&qf))
-                        .take(5)
-                        .collect();
-                    if !matches.is_empty() {
-                        let mut list = col();
-                        for m in matches {
-                            list = list.child(
-                                suggestion_row(
-                                    format!("mention-{}", m.id),
-                                    p,
-                                    motion,
-                                    Message::InsertMention {
-                                        uid: m.id.clone(),
-                                        name: m.name.clone(),
-                                    },
-                                    cx,
-                                )
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(12.0))
-                                .child(widgets::avatar(
-                                    &m.name,
-                                    None,
-                                    &m.id,
-                                    false,
-                                    32.0,
-                                    app.settings.hide_avatars,
-                                    p,
-                                ))
-                                .child(
-                                    ty::body_large(m.name.clone())
-                                        .text_color(p.on_surface)
-                                        .min_w(px(0.0))
-                                        .truncate(),
-                                ),
-                            );
-                        }
-                        stack = stack.child(motion::enter(
-                            composer_drawer(list, p.surface_container_high, 16.0),
-                            "composer-mentions",
-                            motion::Enter::Rise(10.0),
-                            motion,
-                        ));
-                    }
-                }
+    if let Some((at, name)) = typed_token(typed, '@').filter(|_| is_group) {
+        let name = fold_for_search(name);
+        let members = app.thread_info.get(&key).map(|info| info.members.as_slice()).unwrap_or_default();
+        let matches: Vec<_> =
+            members.iter().filter(|m| fold_for_search(&m.name).contains(&name)).take(5).collect();
+        if !matches.is_empty() {
+            let mut list = col();
+            for m in matches {
+                list = list.child(
+                    suggestion_row(
+                        format!("mention-{}", m.id),
+                        p,
+                        motion,
+                        Message::InsertMention { uid: m.id.clone(), name: m.name.clone(), over: at..caret },
+                        cx,
+                    )
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(widgets::avatar(&m.name, None, &m.id, false, 32.0, app.settings.hide_avatars, p))
+                    .child(
+                        ty::body_large(m.name.clone())
+                            .text_color(p.on_surface)
+                            .min_w(px(0.0))
+                            .truncate(),
+                    ),
+                );
             }
+            stack = stack.child(motion::enter(
+                composer_drawer(list, p.surface_container_high, 16.0),
+                "composer-mentions",
+                motion::Enter::Rise(10.0),
+                motion,
+            ));
         }
     }
 
     // `/` quick replies.
-    if app.settings.quick_replies_enabled && app.composer_text.starts_with('/') {
-        let q = app.composer_text.trim_start_matches('/').to_ascii_lowercase();
+    if let Some((at, shortcut)) = typed_token(typed, '/').filter(|_| app.settings.quick_replies_enabled) {
+        let shortcut = fold_for_search(shortcut);
         let templates: Vec<_> = app
             .settings
             .quick_replies
             .iter()
-            .filter(|t| q.is_empty() || t.shortcut.to_ascii_lowercase().contains(&q))
+            .filter(|t| fold_for_search(&t.shortcut).contains(&shortcut))
             .take(5)
             .collect();
         if !templates.is_empty() {
@@ -365,7 +391,7 @@ pub fn view_composer(
                         format!("quick-reply-{}", tpl.id),
                         p,
                         motion,
-                        Message::ApplyQuickReply(tpl.text.clone()),
+                        Message::ApplyQuickReply { text: tpl.text.clone(), over: at..caret },
                         cx,
                     )
                     .flex()
@@ -434,7 +460,7 @@ pub fn view_composer(
     let outgoing = p.chat.outgoing;
     let on_outgoing = p.chat.on_outgoing;
     let has_text = !app.composer_text.trim().is_empty();
-    let recording = app.recording_voice;
+    let recording = app.recording_voice_for.is_some();
 
     let field: AnyElement = if recording {
         // `VoiceRecordingBar`
@@ -466,15 +492,6 @@ pub fn view_composer(
             )
             .into_any_element()
     } else {
-        let input = app.text_area(
-            crate::ui::chat::COMPOSER_INPUT_ID,
-            &app.composer_text,
-            InputOptions::placeholder("Message").auto_grow(1, 6).submit_on_enter(),
-            Message::ComposerTextChanged,
-            Some(Message::ComposerSubmit),
-            window,
-            cx,
-        );
         // Reply preview collapses in and out above the text.
         let reply_snapshot = window.use_keyed_state("composer-last-reply", cx, |_, _| None::<ChatMessage>);
         if let Some(r) = &app.reply_to {
@@ -624,11 +641,33 @@ pub fn view_composer(
             },
         ));
 
-    let mut composer_row = row().w_full().items_end().gap(px(8.0)).pt(px(4.0)).px(px(8.0)).pb(px(8.0));
-    if !recording {
-        composer_row = composer_row.child(plus);
-    }
-    composer_row = composer_row.child(field).child(trailing);
+    // While recording, the place of `+` holds the way out: throw the recording away.
+    let discard = || {
+        pressable("composer-rec-discard", p.on_surface_variant)
+            .surface(p.surface_container_high)
+            .radius(24.0)
+            .pressed_radius(14.0)
+            .motion(motion)
+            .size(px(48.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click_msg(Message::CancelVoiceRecording, cx)
+            .child(svg_icon(ICON_DELETE, 24.0, p.error))
+    };
+
+    let leading = if recording { discard() } else { plus };
+    let composer_row = row()
+        .w_full()
+        .items_end()
+        .gap(px(8.0))
+        .pt(px(4.0))
+        .px(px(8.0))
+        .pb(px(8.0))
+        .child(leading)
+        .child(field)
+        .child(trailing);
     stack.child(composer_row).into_any_element()
 }
 
@@ -750,11 +789,6 @@ fn drawer_panel(
                 window,
                 cx,
             );
-            let stickers: Vec<&StickerInfo> = if !app.sticker_results.is_empty() {
-                app.sticker_results.iter().take(24).collect()
-            } else {
-                app.settings.favorite_stickers.iter().take(24).collect()
-            };
             let mut body = col().gap(px(8.0)).p(px(4.0)).child(
                 row()
                     .h(px(42.0))
@@ -766,49 +800,76 @@ fn drawer_panel(
                     .child(svg_icon(ICON_SEARCH, 18.0, p.on_surface_variant))
                     .child(widgets::bare_input(&input)),
             );
-            if stickers.is_empty() {
-                body = body.child(
-                    div().p(px(4.0)).child(
-                        ty::body_medium("Type a word (hi, love, haha…) and press Enter.")
-                            .text_color(p.on_surface_variant),
-                    ),
-                );
+            let extras = app.settings.sticker_extras_enabled;
+            let hint = |text: &'static str| ty::body_medium(text).p(px(4.0)).text_color(p.on_surface_variant);
+            let cells = |shelf: &str, stickers: &[StickerInfo]| -> Vec<AnyElement> {
+                let cell = |(i, st): (usize, &StickerInfo)| {
+                    let id = format!("sticker-{shelf}-{}-{}", st.cat_id, st.id);
+                    let favorite = extras && app.settings.favorite_stickers.iter().any(|f| f.id == st.id);
+                    let cell = sticker_cell(&id, app.image_or_load(&st.url, MAX_SIDE), favorite, p, motion)
+                        .on_click_msg(Message::SendSticker { tref: thread.thread_ref(), sticker: st.clone() }, cx);
+                    let mut cell = div().flex_none().child(cell);
+                    if extras {
+                        cell = cell.on_mouse_down(
+                            MouseButton::Right,
+                            ZaloApp::on_event::<MouseDownEvent>(Message::ToggleFavoriteSticker(st.clone()), cx),
+                        );
+                    }
+                    rise_staggered(cell, format!("in-{id}"), i, motion).into_any_element()
+                };
+                stickers.iter().take(24).enumerate().map(cell).collect()
+            };
+            let grid = |cells: Vec<AnyElement>| div().flex().flex_row().flex_wrap().gap(px(4.0)).children(cells);
+            let shelf = |title: &'static str, cells: Vec<AnyElement>| {
+                col().gap(px(4.0)).child(ty::label_large(title).px(px(4.0)).text_color(p.on_surface_variant)).child(grid(cells))
+            };
+
+            if !app.sticker_results.is_empty() {
+                body = body.child(grid(cells("found", &app.sticker_results)));
             } else {
-                let mut grid = div().flex().flex_row().flex_wrap().gap(px(4.0));
-                for (i, st) in stickers.into_iter().enumerate() {
-                    let preview: AnyElement = match app.image(&st.url) {
-                        Some(image) => img(ImageSource::Render(image))
-                            .w(px(64.0))
-                            .h(px(64.0))
-                            .object_fit(ObjectFit::Contain)
+                body = body.child(hint("Type a word (hi, love, haha…) and press Enter."));
+                if extras {
+                    let (favorites, recent) = (&app.settings.favorite_stickers, &app.settings.recent_stickers);
+                    if !favorites.is_empty() {
+                        body = body.child(shelf("Favorites", cells("favorite", favorites)));
+                    }
+                    if !recent.is_empty() {
+                        body = body.child(shelf("Recent", cells("recent", recent)));
+                    }
+                    let mut mine: Vec<AnyElement> = Vec::new();
+                    for path in &app.settings.my_sticker_paths {
+                        let id = format!("my-sticker-{path}");
+                        let send = Message::SendMySticker { tref: thread.thread_ref(), path: path.clone() };
+                        let remove = Message::RemoveMySticker(path.clone());
+                        mine.push(
+                            div()
+                                .flex_none()
+                                .child(
+                                    sticker_cell(&id, app.image_or_load(path, MAX_SIDE), false, p, motion)
+                                        .on_click_msg(send, cx),
+                                )
+                                .on_mouse_down(MouseButton::Right, ZaloApp::on_event::<MouseDownEvent>(remove, cx))
+                                .into_any_element(),
+                        );
+                    }
+                    mine.push(
+                        pressable("my-sticker-add", p.on_surface)
+                            .surface(p.surface_container_high)
+                            .radius(12.0)
+                            .motion(motion)
+                            .size(px(72.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click_msg(Message::AddMyStickers, cx)
+                            .child(svg_icon(ICON_ADD, 24.0, p.on_surface_variant))
                             .into_any_element(),
-                        None => div()
-                            .size(px(64.0))
-                            .rounded(px(12.0))
-                            .bg(p.surface_container_high)
-                            .into_any_element(),
-                    };
-                    let cell = pressable(format!("sticker-{}-{}", st.cat_id, st.id), p.on_surface)
-                        .radius(12.0)
-                        .motion(motion)
-                        .p(px(4.0))
-                        .flex_none()
-                        .on_click_msg(
-                            Message::SendSticker {
-                                tref: thread.thread_ref(),
-                                sticker: st.clone(),
-                            },
-                            cx,
-                        )
-                        .child(preview);
-                    grid = grid.child(rise_staggered(
-                        cell,
-                        format!("sticker-in-{}-{}", st.cat_id, st.id),
-                        i,
-                        motion,
-                    ));
+                    );
+                    body = body
+                        .child(shelf("My stickers", mine))
+                        .child(hint("Right-click a sticker to star it, or one of your own to remove it."));
                 }
-                body = body.child(grid);
             }
             composer_drawer(
                 col().child(emoji_sticker_switcher(panel, p, motion, cx)).child(
@@ -832,7 +893,7 @@ fn drawer_panel(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .on_click_msg(Message::AppendEmoji(em.to_string()), cx)
+                    .on_click_msg(Message::InsertEmoji(em.to_string()), cx)
                     .child(ty::styled(*em, 24.0, ty::REGULAR, 30.0));
                 grid = grid.child(rise_staggered(cell, format!("emoji-in-{i}"), i, motion));
             }

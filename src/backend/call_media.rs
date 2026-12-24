@@ -408,6 +408,41 @@ pub fn build_wav_header(
     hdr
 }
 
+/// The tone that tells the other side they are being recorded: a short, quiet beep in our outgoing
+/// audio when the recording starts and every 15 seconds after, like the Android app's. It counts
+/// samples, so it keeps time with the audio.
+struct BeepTone {
+    position: usize,
+}
+
+impl BeepTone {
+    const PERIOD: usize = CALL_SAMPLE_RATE as usize * 15;
+    const LENGTH: usize = CALL_SAMPLE_RATE as usize / 4;
+    /// Faded in and out over 10 ms, so it doesn't click.
+    const FADE: usize = CALL_SAMPLE_RATE as usize / 100;
+    const FREQUENCY_HZ: f32 = 1000.0;
+    const PEAK: f32 = 0.08 * i16::MAX as f32;
+
+    fn new() -> Self {
+        Self { position: 0 }
+    }
+
+    /// Adds what is due of the beep to the next stretch of audio.
+    fn mix_into(&mut self, frame: &mut [i16]) {
+        for sample in frame {
+            let at = self.position;
+            self.position = (self.position + 1) % Self::PERIOD;
+            if at >= Self::LENGTH {
+                continue;
+            }
+            let edge = at.min(Self::LENGTH - 1 - at);
+            let gain = (edge as f32 / Self::FADE as f32).min(1.0);
+            let phase = std::f32::consts::TAU * Self::FREQUENCY_HZ * at as f32 / CALL_SAMPLE_RATE as f32;
+            *sample = sample.saturating_add((Self::PEAK * gain * phase.sin()) as i16);
+        }
+    }
+}
+
 struct ActiveRecording {
     path: PathBuf,
     file: File,
@@ -506,7 +541,8 @@ impl CallRecorder {
         Ok(())
     }
 
-    /// Finalizes the WAV header and closes the active recording, returning its path if active.
+    /// Finalizes the WAV header and closes the active recording, returning its path. `None` when
+    /// nothing was being recorded, or not a single sample came in: that file is removed.
     pub fn stop(&self) -> Result<Option<PathBuf>, String> {
         let active = self
             .active
@@ -516,6 +552,11 @@ impl CallRecorder {
         let Some(mut rec) = active else {
             return Ok(None);
         };
+        if rec.data_bytes == 0 {
+            drop(rec.file);
+            let _ = fs::remove_file(&rec.path);
+            return Ok(None);
+        }
 
         let header = build_wav_header(
             rec.data_bytes,
@@ -782,6 +823,8 @@ pub struct NativeCallEngine {
     active: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
     camera_on: Arc<AtomicBool>,
+    /// Whether the other side hears a beep now and then while a call is recorded.
+    record_beep: Arc<AtomicBool>,
     pli_requested: Arc<AtomicBool>,
     preferred_input_device: Mutex<Option<String>>,
     preferred_output_device: Mutex<Option<String>>,
@@ -799,6 +842,7 @@ impl NativeCallEngine {
             active: Arc::new(AtomicBool::new(false)),
             muted: Arc::new(AtomicBool::new(false)),
             camera_on: Arc::new(AtomicBool::new(false)),
+            record_beep: Arc::new(AtomicBool::new(true)),
             pli_requested: Arc::new(AtomicBool::new(false)),
             preferred_input_device: Mutex::new(None),
             preferred_output_device: Mutex::new(None),
@@ -830,6 +874,9 @@ impl NativeCallEngine {
     }
 
     /// Starts full-duplex call audio (and optional video decoding / recording) against `EmbeddedCore`.
+    ///
+    /// Starting over, for another microphone or speaker, leaves the camera the way it is: `video`
+    /// says what kind of call it is, only [`Self::set_camera_on`] says whether we are seen in it.
     pub fn start_call_media(
         &self,
         core: &Arc<EmbeddedCore>,
@@ -837,7 +884,9 @@ impl NativeCallEngine {
         record_peer: Option<(&str, &str)>,
         event_tx: broadcast::Sender<BackendEvent>,
     ) -> Result<(), String> {
+        let camera_on = self.is_camera_on();
         self.stop_call_media();
+        self.set_camera_on(camera_on);
 
         let audio = core
             .open_audio()
@@ -856,7 +905,9 @@ impl NativeCallEngine {
         record_peer: Option<(&str, &str)>,
         event_tx: broadcast::Sender<BackendEvent>,
     ) -> Result<(), String> {
+        let camera_on = self.is_camera_on();
         self.stop_call_media();
+        self.set_camera_on(camera_on);
 
         let channel = WsAudioChannel::connect(ws_url, bearer_token)?;
         let audio = Arc::new(CallAudioChannel::WebSocket(channel));
@@ -896,7 +947,6 @@ impl NativeCallEngine {
         }
         self.video_notify_pending.store(false, Ordering::Release);
         self.active.store(true, Ordering::Release);
-        self.camera_on.store(video, Ordering::Release);
         self.pli_requested.store(false, Ordering::Release);
 
         // If joining a video call, proactively request an initial keyframe from peer.
@@ -913,6 +963,7 @@ impl NativeCallEngine {
             let latest_video = Arc::clone(&self.latest_video);
             let video_notify_pending = Arc::clone(&self.video_notify_pending);
             let video_seq = Arc::clone(&self.video_seq);
+            let event_tx = event_tx.clone();
 
             std::thread::Builder::new()
                 .name("zalo-call-h264-dec".to_string())
@@ -1064,13 +1115,20 @@ impl NativeCallEngine {
                         continue;
                     }
 
-                    let packet = jitter.lock().ok().and_then(|mut jb| jb.pop());
+                    let (playing, packet) = match jitter.lock() {
+                        Ok(mut jb) => (jb.is_playing(), jb.pop()),
+                        Err(_) => break,
+                    };
                     let decoded_samples = match packet {
                         Some(pkt) => match decoder.decode(&pkt, &mut pcm, false) {
                             Ok(n) => n,
                             Err(_) => decoder.conceal(&mut pcm).unwrap_or(0),
                         },
-                        None => decoder.conceal(&mut pcm).unwrap_or(0),
+                        None if playing => decoder.conceal(&mut pcm).unwrap_or(0),
+                        None => {
+                            pcm.fill(0);
+                            pcm.len()
+                        }
                     };
 
                     if decoded_samples == 0 {
@@ -1107,6 +1165,7 @@ impl NativeCallEngine {
             let mic_ring = Arc::clone(&mic_ring);
             let mic_mix_pcm = Arc::clone(&mic_mix_pcm);
             let has_recorder = recorder.is_some();
+            let record_beep = Arc::clone(&self.record_beep);
 
             tokio::spawn(async move {
                 let mut encoder = match create_opus_encoder() {
@@ -1122,6 +1181,7 @@ impl NativeCallEngine {
                 let mut frame = [0i16; CALL_FRAME_SAMPLES];
                 let mut fill = 0usize;
                 let mut packet_buf = vec![0u8; 1275];
+                let mut beep = BeepTone::new();
 
                 while !stop.load(Ordering::Acquire) {
                     interval.tick().await;
@@ -1142,6 +1202,9 @@ impl NativeCallEngine {
 
                         if muted.load(Ordering::Acquire) {
                             frame.fill(0);
+                        }
+                        if has_recorder && record_beep.load(Ordering::Acquire) {
+                            beep.mix_into(&mut frame);
                         }
 
                         if has_recorder {
@@ -1172,9 +1235,12 @@ impl NativeCallEngine {
         };
 
         // 3) Dedicated OS thread owning cpal input & output streams (gracefully degrades if headless).
+        //    Tests leave the microphone, the speakers and the camera of the PC they run on alone.
         let preferred_in = self.preferred_input_device.lock().ok().and_then(|g| g.clone());
         let preferred_out = self.preferred_output_device.lock().ok().and_then(|g| g.clone());
-        let audio_thread = {
+        let audio_thread = if cfg!(test) {
+            None
+        } else {
             let stop = Arc::clone(&stop);
             let speaker_ring = Arc::clone(&speaker_ring);
             let mic_ring = Arc::clone(&mic_ring);
@@ -1195,7 +1261,9 @@ impl NativeCallEngine {
 
         // 4) Dedicated OS thread capturing webcam frames whenever `camera_on` is true, encoding
         //    H.264 Annex B (with initial + PLI + periodic keyframes), and sending `0x04` packets.
-        let camera_thread = {
+        let camera_thread = if cfg!(test) {
+            None
+        } else {
             let stop = Arc::clone(&stop);
             let camera_on = Arc::clone(&self.camera_on);
             let pli_requested = Arc::clone(&self.pli_requested);
@@ -1204,7 +1272,7 @@ impl NativeCallEngine {
             std::thread::Builder::new()
                 .name("zalo-call-camera".to_string())
                 .spawn(move || {
-                    run_call_camera_thread(stop, camera_on, pli_requested, audio);
+                    run_call_camera_thread(stop, camera_on, pli_requested, audio, event_tx);
                 })
                 .ok()
         };
@@ -1311,8 +1379,14 @@ impl NativeCallEngine {
         self.muted.load(Ordering::Acquire)
     }
 
+    /// Whether our camera is sent, now or (before the call connects) from the start.
     pub fn set_camera_on(&self, on: bool) {
         self.camera_on.store(on, Ordering::Release);
+    }
+
+    /// Whether the other side hears a beep now and then while a call is recorded.
+    pub fn set_record_beep(&self, on: bool) {
+        self.record_beep.store(on, Ordering::Release);
     }
 
     pub fn is_camera_on(&self) -> bool {
@@ -1406,27 +1480,71 @@ impl Drop for NativeCallEngine {
     }
 }
 
+/// How often in a row the camera may fail before the call goes on without it. More than once: right
+/// after a restart it can still be busy.
+const CAMERA_ATTEMPTS: u32 = 3;
+const CAMERA_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Runs `capture` whenever the camera is on, until `stop`. `capture` returns when the camera is
+/// turned off, or with the reason it doesn't work; it sets its argument once pictures arrive. When it
+/// keeps failing the camera is turned off, and `on_failure` gets the reason.
+fn run_while_camera_on(
+    stop: &AtomicBool,
+    camera_on: &AtomicBool,
+    retry_delay: Duration,
+    mut capture: impl FnMut(&mut bool) -> Result<(), String>,
+    on_failure: impl Fn(String),
+) {
+    let mut failures = 0;
+    while !stop.load(Ordering::Acquire) {
+        if !camera_on.load(Ordering::Acquire) {
+            failures = 0;
+            std::thread::sleep(Duration::from_millis(80));
+            continue;
+        }
+        let mut worked = false;
+        let Err(err) = capture(&mut worked) else {
+            failures = 0;
+            continue;
+        };
+        tracing::warn!("Call camera capture unavailable: {err}");
+        failures = if worked { 1 } else { failures + 1 };
+        if failures >= CAMERA_ATTEMPTS {
+            failures = 0;
+            // Unless it was turned off meanwhile, which is what counts then.
+            if camera_on.swap(false, Ordering::AcqRel) {
+                on_failure(err);
+            }
+            continue;
+        }
+        let retry_at = Instant::now() + retry_delay;
+        while Instant::now() < retry_at
+            && !stop.load(Ordering::Acquire)
+            && camera_on.load(Ordering::Acquire)
+        {
+            std::thread::sleep(retry_delay.min(Duration::from_millis(80)));
+        }
+    }
+}
+
 fn run_call_camera_thread(
     stop: Arc<AtomicBool>,
     camera_on: Arc<AtomicBool>,
     pli_requested: Arc<AtomicBool>,
     audio: Arc<CallAudioChannel>,
+    event_tx: broadcast::Sender<BackendEvent>,
 ) {
-    while !stop.load(Ordering::Acquire) {
-        if !camera_on.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(80));
-            continue;
-        }
-
+    let capture = |worked: &mut bool| {
         let mut encoder: Option<H264Encoder> = None;
         let mut last_dims: Option<(usize, usize)> = None;
         let mut last_keyframe = Instant::now() - Duration::from_secs(10);
         let mut encode_err_logged = false;
 
-        let res = crate::backend::camera::run_camera_capture_session(
+        crate::backend::camera::run_camera_capture_session(
             &stop,
             &camera_on,
             |width, height, rgba| {
+                *worked = true;
                 // Reinitialize OpenH264 if webcam resolution changed.
                 if last_dims != Some((width, height)) {
                     encoder = None;
@@ -1471,19 +1589,11 @@ fn run_call_camera_thread(
                     }
                 }
             },
-        );
-
-        if let Err(err) = res {
-            tracing::warn!("Call camera capture unavailable: {err}");
-            // Back off before retrying so a missing/busy webcam doesn't spin the CPU.
-            for _ in 0..25 {
-                if stop.load(Ordering::Acquire) || !camera_on.load(Ordering::Acquire) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(80));
-            }
-        }
-    }
+        )
+    };
+    run_while_camera_on(&stop, &camera_on, CAMERA_RETRY_DELAY, capture, |reason| {
+        let _ = event_tx.send(BackendEvent::CallCameraFailed(reason));
+    });
 }
 
 fn find_input_candidates(host: &cpal::Host, preferred: Option<&str>) -> Vec<cpal::Device> {
@@ -2184,6 +2294,94 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 8);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recording_without_a_sample_leaves_nothing_behind() {
+        let dir = temp_dir("zalo-call-rec-empty");
+        let rec = CallRecorder::new(dir.clone());
+
+        rec.start("call-1", "Alice").unwrap();
+        assert_eq!(rec.stop().unwrap(), None);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_recording_beep_is_short_quiet_and_repeats() {
+        let rate = CALL_SAMPLE_RATE as usize;
+        let mut audio = vec![0i16; rate * 31];
+        let mut beep = BeepTone::new();
+        // In frames, as a call delivers it.
+        for frame in audio.chunks_mut(CALL_FRAME_SAMPLES) {
+            beep.mix_into(frame);
+        }
+
+        let loudest = |from: usize, to: usize| audio[from..to].iter().map(|s| s.unsigned_abs()).max().unwrap();
+        let quarter = rate / 4;
+        for start in [0, 15 * rate, 30 * rate] {
+            let peak = loudest(start, start + quarter);
+            assert!((2_000..=2_700).contains(&peak), "beep at {start}: {peak}");
+        }
+        assert_eq!(loudest(quarter, 15 * rate), 0);
+        assert_eq!(loudest(15 * rate + quarter, 30 * rate), 0);
+
+        // It is added to what is said, and never wraps around.
+        let mut loud = vec![i16::MAX; quarter];
+        BeepTone::new().mix_into(&mut loud);
+        assert!(loud.iter().all(|&s| s > 0));
+        assert!(loud.contains(&i16::MAX));
+    }
+
+    #[test]
+    fn a_camera_that_keeps_failing_is_turned_off_once() {
+        let stop = AtomicBool::new(false);
+        let camera_on = AtomicBool::new(true);
+        let attempts = AtomicUsize::new(0);
+        let reasons = Mutex::new(Vec::new());
+        run_while_camera_on(
+            &stop,
+            &camera_on,
+            Duration::ZERO,
+            |_| {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Err("No webcam found".to_string())
+            },
+            |reason| {
+                reasons.lock().unwrap().push(reason);
+                stop.store(true, Ordering::Release);
+            },
+        );
+        assert_eq!(attempts.load(Ordering::Relaxed), CAMERA_ATTEMPTS as usize);
+        assert!(!camera_on.load(Ordering::Acquire));
+        assert_eq!(*reasons.lock().unwrap(), ["No webcam found"]);
+    }
+
+    #[test]
+    fn a_camera_that_is_only_busy_for_a_moment_stays_on() {
+        let stop = AtomicBool::new(false);
+        let camera_on = AtomicBool::new(true);
+        let attempts = AtomicUsize::new(0);
+        run_while_camera_on(
+            &stop,
+            &camera_on,
+            Duration::ZERO,
+            |worked| match attempts.fetch_add(1, Ordering::Relaxed) {
+                0 => Err("Busy".to_string()),
+                1..=5 => {
+                    // Pictures came, then it was unplugged and plugged in again.
+                    *worked = true;
+                    Err("Unplugged".to_string())
+                }
+                _ => {
+                    stop.store(true, Ordering::Release);
+                    Ok(())
+                }
+            },
+            |reason| panic!("gave up: {reason}"),
+        );
+        assert!(camera_on.load(Ordering::Acquire));
     }
 
     #[test]

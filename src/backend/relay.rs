@@ -63,6 +63,8 @@ pub struct RelayStatusDto {
     pub running: bool,
     pub host: String,
     pub port: u16,
+    #[serde(default)]
+    pub custom_url: Option<String>,
     pub token: String,
     pub urls: Vec<RelayUrlDto>,
     pub selected_url: String,
@@ -123,6 +125,16 @@ impl RelayManager {
         }
     }
 
+    /// Starts, restarts or stops the relay after the settings were replaced by others.
+    pub async fn follow_settings(&self) {
+        let cfg = self.settings.relay_config();
+        let applied =
+            self.configure(cfg.enabled, Some(cfg.host), Some(cfg.port), cfg.custom_url, Some(false)).await;
+        if let Err(err) = applied {
+            tracing::warn!("The Android Relay doesn't follow the settings: {err}");
+        }
+    }
+
     /// Returns the live status of the relay server, including detected URLs and QR SVG.
     pub fn get_status(&self) -> Result<RelayStatusDto, String> {
         let cfg = self.settings.relay_config();
@@ -158,6 +170,7 @@ impl RelayManager {
             running,
             host: cfg.host,
             port: display_port,
+            custom_url: cfg.custom_url,
             token: cfg.token,
             urls,
             selected_url,

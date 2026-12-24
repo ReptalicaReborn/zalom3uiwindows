@@ -10,7 +10,7 @@ use gpui_kit::{
     IntoElement, ParentElement as _, SharedString, SpringAnimation, Styled as _, Window,
 };
 
-use crate::models::{ChatAccent, ThemeMode};
+use crate::models::{ChatAccent, ConcealedChats, ThemeMode};
 use crate::ui::icons::{
     svg_icon, svg_raw, ICON_BACK, ICON_CHAT, ICON_CHECK, ICON_CHEVRON_RIGHT, ICON_CLOUD, ICON_CODE,
     ICON_COMPUTER, ICON_COPY, ICON_DELETE, ICON_DOWNLOAD, ICON_EXTRAS, ICON_LOCK, ICON_PALETTE,
@@ -21,12 +21,12 @@ use crate::ui::runtime::InputOptions;
 use crate::ui::theme::{accent_swatch_color, hex, lerp_color, Color, M3Palette};
 use crate::ui::typography as ty;
 use crate::ui::widgets::{
-    self, bare_input, col, connected_button_group, four_x_badge, group_row, icon_button, m3_select,
+    self, bare_input, col, connected_button_group, device_select, four_x_badge, group_row, icon_button,
     m3_slider, m3_switch, pill_chip, pressable, row, scroll_area, section_header, settings_group,
     spacer, ButtonKind,
 };
 use crate::ui::{Message, SettingsPage, ZaloApp};
-use crate::utils::{format_bytes, format_clock};
+use crate::utils::{format_bytes, format_when, now_ms};
 
 
 // Platform wording for OS-integration settings.
@@ -726,11 +726,32 @@ fn view_privacy_page(
         toggle("avatars", "Hide avatars", "Replace profile photos and initials with generic icons", s.hide_avatars, Message::SetHideAvatars),
         toggle("names", "Hide contact names", "Replace display names with generic labels", s.hide_names, Message::SetHideNames),
     ];
+    let hidden_chats = match app.concealed {
+        ConcealedChats::Known(_) => {
+            "Chats you hide in the Zalo app stay out of sight here too. Type their PIN in the search to see them."
+        }
+        ConcealedChats::Unknown => "Asking Zalo which chats you hid…",
+        ConcealedChats::Unavailable if s.server.on_device => {
+            "Zalo didn't say which chats you hid, so they may show up in the list."
+        }
+        ConcealedChats::Unavailable => {
+            "With a remote server, chats you hid in the Zalo app show up in the list."
+        }
+    };
     page_col(vec![
         header("App Lock", p),
         group(lock_items, app, p, cx),
         header("Screen Privacy", p),
         group(privacy_items, app, p, cx),
+        header("Hidden chats", p),
+        group(
+            vec![Item::Body(
+                body(14.0)
+                    .child(ty::body_medium(hidden_chats).text_color(p.on_surface_variant))
+                    .into_any_element(),
+            )],
+            app, p, cx,
+        ),
     ])
 }
 
@@ -745,23 +766,20 @@ fn device_row(
     sub: &'static str,
     devices: &[String],
     selected: &Option<String>,
-    make: fn(String) -> Message,
+    make: fn(Option<String>) -> Message,
     p: &M3Palette,
     cx: &Context<ZaloApp>,
 ) -> Item {
-    let options = devices
-        .iter()
-        .map(|d| (SharedString::from(d.clone()), make(d.clone())))
-        .collect();
     Item::Body(
         body(13.0)
             .gap(px(10.0))
             .child(label(title, sub, p).flex_none().w_full())
-            .child(div().w_full().child(m3_select(
+            .child(div().w_full().child(device_select(
                 key,
                 "System default",
-                selected.clone().map(SharedString::from),
-                options,
+                devices,
+                selected.as_deref(),
+                make,
                 p,
                 cx,
             )))
@@ -798,12 +816,12 @@ fn view_notifications_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloAp
         device_row(
             "settings-mic", "Microphone (Input)",
             "Audio input device used for 1:1 calls and voice messages",
-            &app.input_devices, &app.selected_input_device, Message::SelectInputDevice, p, cx,
+            &app.input_devices, &s.input_device, Message::SelectInputDevice, p, cx,
         ),
         device_row(
             "settings-speaker", "Speaker (Output)",
             "Audio output device used for 1:1 call playback",
-            &app.output_devices, &app.selected_output_device, Message::SelectOutputDevice, p, cx,
+            &app.output_devices, &s.output_device, Message::SelectOutputDevice, p, cx,
         ),
         Item::Body(
             row()
@@ -894,6 +912,12 @@ fn view_chats_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> A
 // ============================================================================
 // 5. Extras
 // ============================================================================
+
+/// The heading of a list that has to wait while its switch is off.
+fn waiting(title: &str, count: usize, on: bool) -> String {
+    let paused = if on || count == 0 { "" } else { ", paused while this is off" };
+    format!("{title} ({count}{paused})")
+}
 
 /// A list entry with a trailing outlined action; it rises in when it first appears.
 fn list_line(
@@ -1008,11 +1032,13 @@ fn view_extras_page(
     ));
 
     // Notes & reminders.
+    let reminders = app.reminders_in_sight();
+    let active_reminders = waiting("Active reminders", reminders.len(), s.notes_reminders_enabled);
     let mut rem_list = col().w_full().gap(px(4.0));
-    for r in &app.reminder_items {
+    for r in reminders {
         rem_list = rem_list.child(list_line(
             format!("rem-{}", r.id),
-            format!("{} · {} ({})", r.thread_name, r.text, format_clock(r.remind_at)),
+            format!("{} · {} ({})", r.thread_name, r.text, format_when(r.remind_at, now_ms())),
             "Cancel",
             Message::RemoveReminder(r.id.clone()),
             p, app, cx,
@@ -1024,7 +1050,7 @@ fn view_extras_page(
             toggle("notes", "Private notes & message reminders", "Store private per-chat notes and desktop reminders", s.notes_reminders_enabled, Message::SetNotesRemindersEnabled),
             Item::Body(
                 body(10.0)
-                    .child(ty::body_small(format!("Active reminders ({})", app.reminder_items.len())).text_color(p.on_surface_variant))
+                    .child(ty::body_small(active_reminders).text_color(p.on_surface_variant))
                     .child(rem_list)
                     .into_any_element(),
             ),
@@ -1071,7 +1097,7 @@ fn view_extras_page(
     sections.push(header("Keyword Alerts", p));
     sections.push(group(
         vec![
-            toggle("alerts", "Keyword alerts", "Always notify on messages containing your watched keywords", s.alerts_enabled, Message::SetAlertsEnabled),
+            toggle("alerts", "Keyword alerts", "Always notify when you are mentioned or a message contains one of your keywords", s.alerts_enabled, Message::SetAlertsEnabled),
             Item::Body(
                 body(10.0)
                     .child(
@@ -1098,12 +1124,14 @@ fn view_extras_page(
     ));
 
     // Stickers & scheduled.
+    let scheduled = app.scheduled_in_sight();
+    let queue = waiting("Scheduled queue", scheduled.len(), s.scheduled_enabled);
     let mut sched = col().w_full().gap(px(4.0));
-    for item in &app.scheduled_items {
+    for item in scheduled {
         sched = sched.child(list_line(
             format!("sched-{}", item.id),
-            format!("{}: {} ({})", item.thread_name, item.text, format_clock(item.send_at)),
-            "Cancel",
+            format!("{}: {} ({})", item.thread_name, item.text, item.status()),
+            if item.failed { "Remove" } else { "Cancel" },
             Message::RemoveScheduledMessage(item.id.clone()),
             p, app, cx,
         ));
@@ -1111,11 +1139,11 @@ fn view_extras_page(
     sections.push(header("Stickers & Scheduled Messages", p));
     sections.push(group(
         vec![
-            toggle("stickers", "Sticker favorites & My Stickers", "Pin favorite Zalo stickers and custom local stickers", s.sticker_extras_enabled, Message::SetStickerExtrasEnabled),
+            toggle("stickers", "Sticker favorites & My Stickers", "Right-click a sticker to star it, and keep your own pictures as stickers", s.sticker_extras_enabled, Message::SetStickerExtrasEnabled),
             toggle("scheduled", "Scheduled messages", "Queue messages to be delivered automatically at a future time", s.scheduled_enabled, Message::SetScheduledEnabled),
             Item::Body(
                 body(10.0)
-                    .child(ty::body_small(format!("Scheduled queue ({})", app.scheduled_items.len())).text_color(p.on_surface_variant))
+                    .child(ty::body_small(queue).text_color(p.on_surface_variant))
                     .child(sched)
                     .into_any_element(),
             ),
@@ -1202,7 +1230,8 @@ fn view_connection_page(
     window: &mut Window,
     cx: &mut Context<ZaloApp>,
 ) -> AnyElement {
-    let srv = &app.settings.server;
+    // What is being filled in, or else what is in use.
+    let srv = app.server_form.as_ref().unwrap_or(&app.settings.server);
     let motion = app.motion();
 
     let mode = connected_button_group(

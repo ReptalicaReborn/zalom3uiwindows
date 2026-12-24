@@ -8,7 +8,7 @@
 //!   `[38..]`   AES-256-GCM ciphertext + 16-byte authentication tag over a Deflate ZIP
 //!              containing `zalo/...`, `settings.json`, and optional `scheduled.json` / `reminders.json`.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,7 +23,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::backend::core_manager::CoreManager;
 use crate::backend::scheduler::SchedulerStore;
-use crate::backend::settings_store::atomic_write_bytes;
+use crate::backend::settings_store::{atomic_write_bytes, rename_when_free};
 
 const MAGIC: &[u8; 6] = b"ZBAK01";
 const PBKDF2_ITERS: u32 = 100_000;
@@ -107,8 +107,8 @@ fn add_dir_to_zip<W: Write + std::io::Seek>(
         let entry = entry.map_err(|e| format!("Directory iteration error: {e}"))?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        // Skip temporary atomic-write artifacts.
-        if name.contains(".tmp.") {
+        // Skip what files are written to before they take the place of the old ones.
+        if name.ends_with(".tmp") || name.contains(".tmp.") {
             continue;
         }
         let zip_path = if rel_prefix.is_empty() {
@@ -119,10 +119,14 @@ fn add_dir_to_zip<W: Write + std::io::Seek>(
         if path.is_dir() {
             add_dir_to_zip(zip, &path, &zip_path, options)?;
         } else if path.is_file() {
+            let data = match fs::read(&path) {
+                Ok(data) => data,
+                // The core is at work in the folder and may have deleted it since it was listed.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("Failed to read {}: {e}", path.display())),
+            };
             zip.start_file(&zip_path, options)
                 .map_err(|e| format!("Failed to add {zip_path} to backup zip: {e}"))?;
-            let data = fs::read(&path)
-                .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
             zip.write_all(&data)
                 .map_err(|e| format!("Failed to write {zip_path} to backup zip: {e}"))?;
         }
@@ -189,7 +193,44 @@ pub fn export_backup(
     Ok(dest_path.to_string_lossy().to_string())
 }
 
+/// A folder that is gone, with all in it, once this is dropped.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Unpacks the ZIP in a backup into the folder `to`.
+fn unpack(zip_bytes: &[u8], to: &Path) -> Result<(), String> {
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| format!("Corrupted ZIP inside backup: {e}"))?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed to read backup entry #{i}: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let target = to.join(sanitize_zip_rel_path(entry.name())?);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create dir {}: {e}", parent.display()))?;
+        }
+        let mut buf = Vec::new();
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed to decompress {}: {e}", entry.name()))?;
+        fs::write(&target, &buf).map_err(|e| format!("Failed to write {}: {e}", target.display()))?;
+    }
+    Ok(())
+}
+
+
 /// Decrypts, validates, and atomically restores a `.zalobak` archive, then restarts `EmbeddedCore`.
+/// If that fails, the core runs on the data it had before.
 pub fn restore_backup(
     core_mgr: &CoreManager,
     scheduler: Option<&SchedulerStore>,
@@ -204,99 +245,63 @@ pub fn restore_backup(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let staging = core_mgr.root_dir().join(format!("restore-staging-{ts}"));
-    fs::create_dir_all(&staging)
-        .map_err(|e| format!("Failed to create staging dir: {e}"))?;
+    let staging = TempDir(core_mgr.root_dir().join(format!("restore-staging-{ts}")));
+    unpack(&zip_bytes, &staging.0)?;
 
-    let extract_res = (|| -> Result<(), String> {
-        let mut archive = ZipArchive::new(Cursor::new(&zip_bytes))
-            .map_err(|e| format!("Corrupted ZIP inside backup: {e}"))?;
-
-        for i in 0..archive.len() {
-            let mut entry = archive
-                .by_index(i)
-                .map_err(|e| format!("Failed to read backup entry #{i}: {e}"))?;
-            if entry.is_dir() {
-                continue;
+    // The JSON files next to `zalo/` are checked before anything is replaced.
+    let mut files = Vec::new();
+    for file_name in ["scheduled.json", "reminders.json", "settings.json"] {
+        match fs::read(staging.0.join(file_name)) {
+            Ok(bytes) => {
+                serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .map_err(|e| format!("Unreadable {file_name} inside backup: {e}"))?;
+                files.push((file_name, bytes));
             }
-            let rel = sanitize_zip_rel_path(entry.name())?;
-            let target = staging.join(&rel);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create dir {}: {e}", parent.display()))?;
-            }
-            let mut out_file = File::create(&target)
-                .map_err(|e| format!("Failed to create {}: {e}", target.display()))?;
-            let mut buf = Vec::new();
-            entry
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("Failed to decompress {}: {e}", entry.name()))?;
-            out_file
-                .write_all(&buf)
-                .map_err(|e| format!("Failed to write {}: {e}", target.display()))?;
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed to read {file_name} from backup: {e}")),
         }
-        Ok(())
-    })();
-
-    if let Err(err) = extract_res {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(err);
     }
 
-    let was_running = core_mgr.current().is_some();
-    core_mgr.stop()?;
-
-    // Atomically replace `zalo/` directory with rollback on error.
-    let staged_zalo = staging.join("zalo");
+    let staged_zalo = staging.0.join("zalo");
     let live_zalo = core_mgr.data_dir();
     let prev_zalo = core_mgr.root_dir().join(format!("zalo.prev-{ts}"));
-
-    if staged_zalo.exists() {
-        let moved_prev = if live_zalo.exists() {
-            fs::rename(live_zalo, &prev_zalo)
-                .map_err(|e| format!("Failed to stage existing data dir: {e}"))?;
-            true
-        } else {
-            false
-        };
-
-        if let Err(e) = fs::rename(&staged_zalo, live_zalo) {
-            if moved_prev {
-                let _ = fs::rename(&prev_zalo, live_zalo);
+    let write_files = || -> Result<(), String> {
+        for (file_name, bytes) in &files {
+            if *file_name == "settings.json" {
+                core_mgr.settings().replace_file(bytes)?;
+            } else {
+                atomic_write_bytes(&core_mgr.root_dir().join(file_name), bytes)?;
             }
-            let _ = fs::remove_dir_all(&staging);
-            if was_running {
-                let _ = core_mgr.start();
-            }
-            return Err(format!("Failed to activate restored data dir: {e}"));
         }
+        Ok(())
+    };
 
-        if moved_prev {
+    core_mgr.with_core_stopped(|| {
+        if !staged_zalo.exists() {
+            return write_files();
+        }
+        let had_data = live_zalo.exists();
+        if had_data {
+            rename_when_free(live_zalo, &prev_zalo)
+                .map_err(|e| format!("Failed to set the present data aside: {e}"))?;
+        }
+        let restored = rename_when_free(&staged_zalo, live_zalo)
+            .map_err(|e| format!("Failed to activate restored data dir: {e}"))
+            .and_then(|()| write_files());
+        if restored.is_ok() {
             let _ = fs::remove_dir_all(&prev_zalo);
-        }
-    }
-
-    // Replace root JSON config files atomically.
-    for file_name in ["settings.json", "scheduled.json", "reminders.json"] {
-        let staged_file = staging.join(file_name);
-        if staged_file.is_file() {
-            if let Ok(bytes) = fs::read(&staged_file) {
-                let _ = atomic_write_bytes(&core_mgr.root_dir().join(file_name), &bytes);
+        } else {
+            let _ = fs::remove_dir_all(live_zalo);
+            if had_data {
+                let _ = rename_when_free(&prev_zalo, live_zalo);
             }
         }
-    }
+        restored
+    })?;
 
-    let _ = fs::remove_dir_all(&staging);
-
-    core_mgr.settings().reload_from_disk()?;
     if let Some(sched) = scheduler {
         sched.reload_from_disk();
     }
-
-    if was_running {
-        core_mgr.start()?;
-    }
-
     Ok(())
 }
 
@@ -362,6 +367,66 @@ mod tests {
         assert_eq!(fs::read(&sentinel).unwrap(), b"hello-zalo-backup");
 
         core_mgr.stop().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_restore_that_fails_leaves_everything_as_it_was() {
+        let dir = temp_dir("zalo-backup-bad");
+        let settings = Arc::new(SettingsStore::open(&dir));
+        let core_mgr = CoreManager::new(dir.clone(), Arc::clone(&settings));
+        core_mgr.start().unwrap();
+        let marker = core_mgr.data_dir().join("marker.txt");
+        fs::write(&marker, "ours").unwrap();
+        let restore = |files: &[(&str, &str)]| {
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, content) in files {
+                zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+                zip.write_all(content.as_bytes()).unwrap();
+            }
+            let path = dir.join("other.zalobak");
+            fs::write(&path, encrypt_zalobak("pw", &zip.finish().unwrap().into_inner()).unwrap()).unwrap();
+            let res = restore_backup(&core_mgr, None, "pw", &path);
+            assert!(core_mgr.current().is_some(), "the core has to run again");
+            let left: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with("restore-staging") || name.starts_with("zalo.prev"))
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+            (res, fs::read_to_string(&marker).unwrap_or_default())
+        };
+
+        let (res, now) = restore(&[("zalo/marker.txt", "theirs"), ("settings.json", "{ \"dra")]);
+        assert!(res.unwrap_err().contains("settings.json"));
+        assert_eq!(now, "ours");
+
+        // Goes wrong only when the data has been replaced already.
+        fs::create_dir_all(dir.join("scheduled.json/in the way")).unwrap();
+        let (res, now) = restore(&[("zalo/marker.txt", "theirs"), ("scheduled.json", "[]")]);
+        assert!(res.unwrap_err().contains("scheduled.json"));
+        assert_eq!(now, "ours");
+
+        fs::remove_dir_all(dir.join("scheduled.json")).unwrap();
+        let (res, now) = restore(&[("zalo/marker.txt", "theirs"), ("scheduled.json", "[]")]);
+        assert_eq!((res, now.as_str()), (Ok(()), "theirs"));
+        core_mgr.stop().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn half_written_files_stay_out_of_a_backup() {
+        let dir = temp_dir("zalo-backup-tmp");
+        let core_mgr = CoreManager::new(dir.clone(), Arc::new(SettingsStore::open(&dir)));
+        fs::create_dir_all(core_mgr.data_dir()).unwrap();
+        for name in ["store.json", "store.json.tmp", "store.json.tmp.12.3"] {
+            fs::write(core_mgr.data_dir().join(name), "{}").unwrap();
+        }
+        let path = dir.join("my.zalobak");
+        export_backup(&core_mgr, "pw", &path).unwrap();
+        let zip = decrypt_zalobak("pw", &fs::read(&path).unwrap()).unwrap();
+        let archive = ZipArchive::new(Cursor::new(zip)).unwrap();
+        assert_eq!(archive.file_names().collect::<Vec<_>>(), ["zalo/store.json"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

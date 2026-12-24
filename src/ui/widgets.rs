@@ -1007,6 +1007,7 @@ impl RenderOnce for M3Slider {
         let set_move = set_from;
         let drag_down = dragging.clone();
         let drag_move = dragging.clone();
+        let drag_out = dragging.clone();
         let drag_up = dragging;
         let cell_canvas = cell;
 
@@ -1028,6 +1029,9 @@ impl RenderOnce for M3Slider {
             })
             .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                 drag_up.update(cx, |d, _| *d = false);
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                drag_out.update(cx, |d, _| *d = false);
             })
             .child(
                 canvas(move |b, _, _| cell_canvas.set(b), |_, _, _, _| {})
@@ -1100,6 +1104,22 @@ pub fn m3_select(
     }
 }
 
+/// A select over the microphones or speakers, with the system's default first.
+pub fn device_select(
+    id: &'static str,
+    default: &'static str,
+    devices: &[String],
+    selected: Option<&str>,
+    choose: fn(Option<String>) -> Message,
+    p: &M3Palette,
+    cx: &Context<ZaloApp>,
+) -> M3Select {
+    let named = devices.iter().map(|name| (SharedString::from(name.clone()), choose(Some(name.clone()))));
+    let options = std::iter::once((default.into(), choose(None))).chain(named).collect();
+    let selected = selected.unwrap_or(default).to_string();
+    m3_select(id, default, Some(selected.into()), options, p, cx)
+}
+
 impl RenderOnce for M3Select {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let M3Select {
@@ -1163,13 +1183,15 @@ impl RenderOnce for M3Select {
                 .shadow(elevation_shadow(&p, 2))
                 .opacity(t)
                 .max_h(px(280.0 * t.max(0.05)))
-                .overflow_hidden();
+                .overflow_x_hidden()
+                .overflow_y_scroll();
             for (idx, (option, message)) in options.into_iter().enumerate() {
                 let close = open.clone();
                 let app = app.clone();
                 let is_sel = selected.as_ref() == Some(&option);
                 list = list.child(
                     pressable(SharedString::from(format!("{id}-opt-{idx}")), p.on_surface)
+                        .flex_none()
                         .h(px(48.0))
                         .px(px(16.0))
                         .flex()
@@ -1527,10 +1549,21 @@ pub fn dialog(
                         .w_full()
                         .max_w(px(max_width))
                         .max_h_full()
+                        .flex()
+                        .flex_col()
                         .relative()
                         .top(px((1.0 - t) * 24.0))
                         .opacity(t)
-                        .child(elevated_card(p, 28.0).w_full().overflow_hidden().child(content)),
+                        .child(
+                            // Scrolls when the window is too low for it: the buttons are at the end.
+                            elevated_card(p, 28.0)
+                                .id("dialog-card")
+                                .w_full()
+                                .min_h(px(0.0))
+                                .overflow_x_hidden()
+                                .overflow_y_scroll()
+                                .child(content),
+                        ),
                 ),
         )
         .into_any_element()

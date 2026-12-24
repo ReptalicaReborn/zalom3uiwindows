@@ -173,8 +173,10 @@ pub struct MediaCache {
 
 impl MediaCache {
     pub fn new(cache_dir: PathBuf) -> Self {
+        // No limit to how long it takes in all: a big photo may take a slow connection minutes.
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self::with_client(cache_dir, client)

@@ -2,7 +2,8 @@ fn main() {
     #[cfg(windows)]
     {
         let mut res = tauri_winres::WindowsResource::new();
-        res.set_icon("icons/icon.ico");
+        // GPUI takes the icon of its windows from the resource with this id.
+        res.set_icon_with_id("icons/icon.ico", "1");
         res.set("ProductName", "Zalỏ");
         res.set(
             "FileDescription",

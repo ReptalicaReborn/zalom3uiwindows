@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, img, list, px, relative, Animation, AnimationExt as _, AnyElement, Context, Div, Entity,
+    div, img, list, px, relative, Animation, AnimationExt as _, AnyElement, ClickEvent, Context, Div, Entity,
     HighlightStyle, ImageSource, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
     ObjectFit,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -37,6 +37,7 @@ use crate::ui::icons::{
     ICON_REMINDER, ICON_REPLY, ICON_SEARCH, ICON_SEND, ICON_TRANSLATE, ICON_UNDO, ICON_VIDEOCAM,
 };
 use crate::ui::motion::{self, Motion};
+use crate::ui::pictures::WALLPAPER_MAX_SIDE;
 use crate::ui::runtime::InputOptions;
 use crate::ui::theme::{
     elevation_shadow, grouped_bubble_radius, hex, sender_name_color, with_alpha, Color, M3Palette,
@@ -928,6 +929,22 @@ pub fn view_chat_pane(
         timeline_wrap.into_any_element()
     };
 
+    // ---- Wallpaper behind the messages: this chat's own, or the one for all chats
+    let wallpaper = app
+        .settings
+        .per_chat_wallpapers
+        .get(&key)
+        .or(app.settings.wallpaper_path.as_ref())
+        .and_then(|path| app.image_or_load(path, WALLPAPER_MAX_SIDE))
+        .map(|image| {
+            img(ImageSource::Render(image))
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+        });
+
     // ---- Bottom composer (shared component in `composer.rs`)
     let composer_el = composer::view_composer(app, thread, &p, window, cx);
 
@@ -939,7 +956,16 @@ pub fn view_chat_pane(
             col()
                 .size_full()
                 .child(top_section)
-                .child(div().flex_1().min_h(px(0.0)).w_full().child(timeline))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .relative()
+                        .overflow_hidden()
+                        .children(wallpaper)
+                        .child(div().size_full().relative().child(timeline)),
+                )
                 .child(composer_el),
         );
 
@@ -1296,7 +1322,7 @@ fn pinned_banner(
     motion: Motion,
     cx: &Context<ZaloApp>,
 ) -> AnyElement {
-    let top = &info.board_notes[0];
+    let top = info.board_notes.iter().find(|n| n.pinned).unwrap_or(&info.board_notes[0]);
     let count = info.board_notes.len();
     let first_line = top
         .title
@@ -1686,20 +1712,31 @@ fn view_message_item(
         cx,
     );
 
-    let on_click_msg = if selection {
+    let on_right_click = if selection {
         Message::ToggleSelectMessage(msg.id.clone())
     } else {
         Message::ToggleMessageActions(msg.id.clone())
     };
+    let view = cx.weak_entity();
+    let msg_id = msg.id.clone();
     let clickable = div()
         .id(SharedString::from(format!("msg-bubble-{}", msg.id)))
         .max_w(px(max_bubble))
         .min_w(px(0.0))
         .cursor_pointer()
-        .on_click(ZaloApp::on_click(on_click_msg.clone(), cx))
+        .on_click(move |ev: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            let msg_id = msg_id.clone();
+            let clicked = if selection {
+                Message::ToggleSelectMessage(msg_id)
+            } else {
+                Message::MessageClicked { msg_id, clicks: ev.click_count() }
+            };
+            let _ = view.update(cx, |app, cx| app.dispatch(clicked, cx));
+        })
         .on_mouse_down(
             MouseButton::Right,
-            ZaloApp::on_event::<MouseDownEvent>(on_click_msg, cx),
+            ZaloApp::on_event::<MouseDownEvent>(on_right_click, cx),
         )
         .child(the_bubble);
 
@@ -2282,8 +2319,6 @@ fn bubble(
         };
 
         let media_el: AnyElement = {
-            let full_url = att.remote_href().unwrap_or(url).to_string();
-            let title = att.title.clone().unwrap_or_else(|| "Photo".to_string());
             let visual = match app.image(url) {
                 Some(image) => {
                     let img_el = rounded_image_contain(image, draw_w, draw_h, img_radius);
@@ -2320,19 +2355,7 @@ fn bubble(
                 )
                 .into_any_element(),
             };
-            let picture = stop_bubble_click(
-                div()
-                    .id(SharedString::from(format!("media-img-{}", msg.id)))
-                    .cursor_pointer()
-                    .on_click(ZaloApp::on_click(
-                        Message::OpenLightbox {
-                            url: full_url,
-                            title,
-                        },
-                        cx,
-                    ))
-                    .child(visual),
-            );
+            let picture = media_button(&msg.id, att, visual, cx);
             if has_caption {
                 picture.into_any_element()
             } else {
@@ -2388,25 +2411,31 @@ fn bubble(
 
     let footer = bubble_footer(app, msg, meta, container_bg);
     if msg.recalled {
-        if let Some(orig) = msg.recalled_text.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(original) = msg.kept_original() {
             // "Keep recalled messages": the original stays readable but dimmed, with a tag.
-            inner = inner
-                .child(
-                    row()
-                        .gap(px(4.0))
-                        .pb(px(4.0))
-                        .child(svg_icon(ICON_UNDO, 14.0, meta))
-                        .child(ty::label_small("Recalled").italic().text_color(meta)),
-                )
-                .child(highlighted_body_text(
-                    &msg.id, cx, orig,
+            inner = inner.child(
+                row()
+                    .gap(px(4.0))
+                    .pb(px(4.0))
+                    .child(svg_icon(ICON_UNDO, 14.0, meta))
+                    .child(ty::label_small("Recalled").italic().text_color(meta)),
+            );
+            if let Some(att) = &original.attachment {
+                inner = inner.child(div().pb(px(4.0)).opacity(0.6).child(view_attachment(
+                    app, thread, att, &original, content, p, motion, window, cx,
+                )));
+            }
+            if let Some(text) = effective_attachment_body_text(&original) {
+                inner = inner.child(highlighted_body_text(
+                    &msg.id, cx, &text,
                     with_alpha(content, 0.6),
                     is_self,
                     &msg.mentions,
                     match_state,
                     p,
-                ))
-                .child(div().w_full().flex().justify_end().pt(px(2.0)).child(footer));
+                ));
+            }
+            inner = inner.child(div().w_full().flex().justify_end().pt(px(2.0)).child(footer));
         } else {
             inner = inner.child(text_with_footer(
                 ty::body_large("Message recalled")
@@ -2606,7 +2635,7 @@ fn reactions_row(
                     tref: thread.thread_ref(),
                     msg_id: msg.id.clone(),
                     reaction: rx.key.clone(),
-                    custom: !QUICK_REACTIONS.iter().any(|(k, _)| *k == rx.key),
+                    custom: rx.is_custom(),
                 },
                 cx,
             )
@@ -3049,6 +3078,68 @@ fn attachment_card(content: impl IntoElement, fg: Color) -> Div {
         .child(content)
 }
 
+/// Opens a photo or GIF in the viewer, and a clip in the system's video player.
+pub(super) fn open_media(att: &Attachment) -> Message {
+    let title = att.title.clone();
+    match att.clip_url() {
+        Some(clip) => Message::OpenAttachment {
+            url: clip.to_string(),
+            name: title.unwrap_or_else(|| "Video".to_string()),
+            // Without an extension the system wouldn't know what to play it with.
+            ext: att.file_ext.clone().or_else(|| Some("mp4".to_string())),
+        },
+        None => Message::OpenLightbox {
+            url: att.remote_href().or_else(|| att.display_image_url()).unwrap_or_default().to_string(),
+            title: title.unwrap_or_else(|| "Photo".to_string()),
+        },
+    }
+}
+
+/// Marks a picture as one that plays: a play button in the middle, the length in a corner.
+pub(super) fn clip_badges(att: &Attachment, size: f32) -> Vec<Div> {
+    if att.clip_url().is_none() {
+        return Vec::new();
+    }
+    let shade = Color::from_rgba(0.0, 0.0, 0.0, 0.55);
+    let mut badges = vec![div().absolute().inset_0().flex().items_center().justify_center().child(
+        div()
+            .size(px(size))
+            .rounded_full()
+            .bg(shade)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(svg_icon(ICON_PLAY, size * 0.6, Color::WHITE)),
+    )];
+    if let Some(ms) = att.duration.filter(|&ms| ms > 0) {
+        badges.push(
+            div()
+                .absolute()
+                .left(px(8.0))
+                .bottom(px(8.0))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded_full()
+                .bg(shade)
+                .child(ty::label_small(format_duration_secs(ms as u64 / 1000)).text_color(Color::WHITE)),
+        );
+    }
+    badges
+}
+
+/// The picture of a photo, GIF or video, which opens it.
+fn media_button(msg_id: &str, att: &Attachment, picture: AnyElement, cx: &Context<ZaloApp>) -> Div {
+    stop_bubble_click(
+        div()
+            .id(SharedString::from(format!("media-img-{msg_id}")))
+            .relative()
+            .cursor_pointer()
+            .on_click(ZaloApp::on_click(open_media(att), cx))
+            .child(picture)
+            .children(clip_badges(att, 48.0)),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn view_attachment(
     app: &ZaloApp,
@@ -3068,21 +3159,49 @@ fn view_attachment(
     };
     let sub = with_alpha(fg, 0.72);
     match kind {
-        "photo" | "gif" | "sticker" | "video" => attachment_card(
-            row()
-                .gap(px(8.0))
-                .child(svg_icon(ICON_PHOTO, 18.0, fg))
-                .child(
-                    ty::body_medium(if app.settings.data_saver {
-                        "Media not loaded (Data saver)"
+        "photo" | "gif" | "sticker" | "video" => {
+            let picture_url = att.display_image_url();
+            if let Some(image) = picture_url.and_then(|url| app.image(url)) {
+                let (w, h) = app
+                    .image_size(picture_url.unwrap_or_default())
+                    .map(|(w, h)| compute_media_draw_size(w, h, 240.0, 240.0))
+                    .unwrap_or((240.0, 180.0));
+                let visual = rounded_image_contain(image, w, h, Radius::all(14.0));
+                return media_button(&msg.id, att, visual, cx).into_any_element();
+            }
+            let is_clip = att.clip_url().is_some();
+            let (icon, label, on_click) = match picture_url {
+                _ if is_clip => (ICON_PLAY, "Play video", Some(open_media(att))),
+                Some(url) if app.image_inflight.contains(url) => (ICON_PHOTO, "Loading media…", None),
+                Some(url) => {
+                    let label = if app.image_failed.contains(url) {
+                        "Couldn't load media. Click to try again."
                     } else {
-                        "Loading media…"
-                    })
-                    .text_color(fg),
-                ),
-            fg,
-        )
-        .into_any_element(),
+                        "Media not loaded. Click to load."
+                    };
+                    (ICON_PHOTO, label, Some(Message::LoadMedia(url.to_string())))
+                }
+                None => (ICON_PHOTO, "Media unavailable", None),
+            };
+            let line = row()
+                .gap(px(8.0))
+                .child(svg_icon(icon, 18.0, fg))
+                .child(ty::body_medium(label).text_color(fg));
+            match on_click {
+                Some(on_click) => stop_bubble_click(
+                    pressable(SharedString::from(format!("media-{}", msg.id)), fg)
+                        .surface(with_alpha(fg, 0.10))
+                        .radius(14.0)
+                        .motion(motion)
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .on_click_msg(on_click, cx)
+                        .child(line),
+                )
+                .into_any_element(),
+                None => attachment_card(line, fg).into_any_element(),
+            }
+        }
 
         "voice" => {
             let att_dur_ms = att.duration.unwrap_or(0).max(0) as u64;
@@ -3321,11 +3440,11 @@ fn view_attachment(
             }
         }
 
-        "link" | "oa" | "zns" => {
+        "link" | "embed" | "oa" | "zns" => {
             let title = att.title.as_deref().unwrap_or("Link");
             let desc = att.description.as_deref().unwrap_or("");
             let domain = att.domain.as_deref().unwrap_or("");
-            let href = att.href.clone().unwrap_or_default();
+            let href = att.remote_href().unwrap_or_default().to_string();
             let cta = att.action_label.as_deref().unwrap_or("Open");
             let mut c = col()
                 .w_full()
@@ -3419,7 +3538,7 @@ fn view_attachment(
 
         "location" => {
             let title = att.title.as_deref().unwrap_or("Shared location");
-            let href = att.href.clone().unwrap_or_default();
+            let href = att.remote_href().unwrap_or_default().to_string();
             let mut r = row()
                 .gap(px(10.0))
                 .child(ty::body_medium(format!("📍 {title}")).text_color(fg));
@@ -3461,12 +3580,8 @@ fn view_attachment(
                 .gap(px(1.0))
                 .child(ty::body_medium(label).font_weight(MEDIUM).text_color(tint));
             if let Some(dur_ms) = att.duration.filter(|&d| d > 0) {
-                let secs = if dur_ms > 3_600 * 10 {
-                    (dur_ms / 1000) as u64
-                } else {
-                    dur_ms as u64
-                };
-                info_col = info_col.child(ty::label_small(format_duration_secs(secs)).text_color(sub));
+                let length = format_duration_secs(dur_ms as u64 / 1000);
+                info_col = info_col.child(ty::label_small(length).text_color(sub));
             }
 
             let header = row()
@@ -3524,6 +3639,18 @@ fn view_attachment(
 
         "poll" => {
             if let Some(pref) = &att.poll {
+                if pref.event.is_some() {
+                    // Somebody voted or closed it. The poll itself is further up.
+                    return row()
+                        .gap(px(6.0))
+                        .child(svg_icon(ICON_POLL, 18.0, fg))
+                        .child(
+                            ty::body_medium(format!("Poll updated: {}", pref.question))
+                                .min_w(px(0.0))
+                                .text_color(fg),
+                        )
+                        .into_any_element();
+                }
                 if let Some(detail) = app.polls.get(&pref.poll_id) {
                     return view_poll_card(app, detail, fg, p, motion, window, cx);
                 }
@@ -3549,7 +3676,7 @@ fn view_attachment(
                                 "Show poll",
                                 ButtonKind::Tonal,
                                 p,
-                                Message::FetchPoll(pid),
+                                Message::ShowPoll(pid),
                                 cx,
                             )
                             .h(px(34.0))
@@ -3597,8 +3724,8 @@ fn view_poll_card(
         )
         .child(
             ty::body_small(format!(
-                "{} votes · {}{}",
-                poll.total_votes,
+                "{} · {}{}",
+                poll.votes_label(),
                 if poll.closed || poll.expired {
                     "Closed"
                 } else {
@@ -3611,11 +3738,7 @@ fn view_poll_card(
 
     let can_vote = poll.can_vote && !poll.closed && !poll.expired;
     for opt in &poll.options {
-        let pct = if poll.total_votes > 0 {
-            (opt.votes as f32 / poll.total_votes as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let pct = poll.share(opt);
         let voted = opt.voted || poll.my_votes.contains(&opt.id);
         let bar_fill = if voted {
             with_alpha(fg, 0.28)
@@ -3668,11 +3791,13 @@ fn view_poll_card(
                         .min_w(px(0.0))
                         .truncate(),
                 )
-                .child(
-                    ty::label_medium(format!("{}%", (pct * 100.0).round() as i32))
-                        .text_color(sub)
-                        .whitespace_nowrap(),
-                ),
+                .when(!poll.results_hidden, |el| {
+                    el.child(
+                        ty::label_medium(format!("{}%", (pct * 100.0).round() as i32))
+                            .text_color(sub)
+                            .whitespace_nowrap(),
+                    )
+                }),
         );
 
         c = c.child(stop_bubble_click(opt_btn));

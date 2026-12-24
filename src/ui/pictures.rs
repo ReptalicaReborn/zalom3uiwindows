@@ -12,7 +12,7 @@
 //!   size meanwhile so the chat layout doesn't jump.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,6 +34,8 @@ pub type Picture = Arc<RenderImage>;
 pub const MAX_SIDE: u32 = 720;
 /// Longest side for the photo viewer, which fills the window.
 pub const VIEWER_MAX_SIDE: u32 = 2560;
+/// A chat's wallpaper, drawn behind the messages.
+pub const WALLPAPER_MAX_SIDE: u32 = 1920;
 /// Decoded pictures not drawn in the last [`RECENTLY_DRAWN`] are dropped once all decoded pictures
 /// together pass this. Each also has a GPU copy of the same size while it's kept.
 pub const BUDGET_BYTES: usize = 32 * 1024 * 1024;
@@ -223,8 +225,8 @@ pub struct PictureStore {
     entries: HashMap<String, Entry>,
     bytes: usize,
     dropped: HashMap<String, Dropped>,
-    /// Dropped pictures asked for while drawing; fetched again after the frame.
-    wanted: RefCell<HashSet<String>>,
+    /// Pictures asked for while drawing, and how big; fetched after the frame.
+    wanted: RefCell<HashMap<String, u32>>,
     /// Dropped pictures whose GPU textures haven't been freed yet (that needs the window).
     to_release: Vec<Picture>,
 }
@@ -237,10 +239,19 @@ impl PictureStore {
             entry.last_drawn.set(Instant::now());
             return Some(entry.decoded.picture.clone());
         }
-        if self.dropped.contains_key(url) {
-            self.wanted.borrow_mut().insert(url.to_string());
+        if let Some(dropped) = self.dropped.get(url) {
+            self.want(url, dropped.max_side);
         }
         None
+    }
+
+    /// Asks for a picture that isn't loaded.
+    pub fn want(&self, url: &str, max_side: u32) {
+        self.wanted.borrow_mut().entry(url.to_string()).or_insert(max_side);
+    }
+
+    pub fn has_wanted(&self) -> bool {
+        !self.wanted.borrow().is_empty()
     }
 
     /// Whether `url` was downloaded, even if it's been dropped from memory since.
@@ -265,10 +276,6 @@ impl PictureStore {
         }
     }
 
-    /// The size a dropped picture was decoded at, to fetch it again the same way.
-    pub fn dropped_max_side(&self, url: &str) -> Option<u32> {
-        self.dropped.get(url).map(|d| d.max_side)
-    }
 
     pub fn insert(&mut self, url: String, decoded: Decoded) {
         self.dropped.remove(&url);
@@ -284,8 +291,8 @@ impl PictureStore {
         }
     }
 
-    /// Dropped pictures asked for since the last call.
-    pub fn take_wanted(&self) -> Vec<String> {
+    /// Pictures asked for since the last call, and how big.
+    pub fn take_wanted(&self) -> Vec<(String, u32)> {
         self.wanted.borrow_mut().drain().collect()
     }
 
@@ -502,9 +509,9 @@ mod tests {
         store.clear();
         assert!(store.has_dropped());
         assert!(store.needs_fetch("a", MAX_SIDE));
-        assert_eq!(store.dropped_max_side("a"), Some(MAX_SIDE));
+
         assert!(store.get("a").is_none());
-        assert_eq!(store.take_wanted(), vec!["a".to_string()]);
+        assert_eq!(store.take_wanted(), vec![("a".to_string(), MAX_SIDE)]);
         assert!(store.take_wanted().is_empty());
 
         store.insert("a".into(), decoded(100));

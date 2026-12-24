@@ -14,10 +14,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use single_instance::SingleInstance;
 use zalom3ui_windows_lib::backend::daemon::{
-    ensure_daemon_running, parse_cli_mode, request_open_window_on_daemon, run_daemon_main,
-    scoped_instance_name, send_quit_to_running_daemon, wait_for_instances_to_exit, CliMode,
+    claim_window, ensure_daemon_running, parse_cli_mode, run_daemon_main,
+    send_quit_to_running_daemon, wait_for_instances_to_exit, CliMode, InstanceLock,
 };
 use zalom3ui_windows_lib::backend::daemon_ipc::DaemonLock;
 use zalom3ui_windows_lib::backend::settings_store::resolve_app_root_dir;
@@ -54,19 +53,9 @@ fn main() {
             }
         }
         CliMode::Daemon => {
-            let lock_name = scoped_instance_name("daemon", &root_dir);
-            let _daemon_instance = match SingleInstance::new(&lock_name) {
-                Ok(inst) => {
-                    if !inst.is_single() {
-                        tracing::info!("Zalỏ background daemon is already running; exiting.");
-                        return;
-                    }
-                    Some(inst)
-                }
-                Err(err) => {
-                    tracing::warn!("Daemon SingleInstance check failed ({err}); continuing.");
-                    None
-                }
+            let Some(_daemon_instance) = InstanceLock::claim("daemon", &root_dir) else {
+                tracing::info!("Zalỏ background daemon is already running; exiting.");
+                return;
             };
             if let Err(err) = run_daemon_main(Some(root_dir)) {
                 tracing::error!("Zalỏ background daemon exited with error: {err}");
@@ -115,23 +104,9 @@ fn launch_daemon_backed_gui(root_dir: PathBuf, wake_call_id: Option<String>) {
         }
     };
 
-    let gui_lock_name = scoped_instance_name("gui", &root_dir);
-    let _gui_instance = match SingleInstance::new(&gui_lock_name) {
-        Ok(inst) => {
-            if !inst.is_single() {
-                tracing::info!("Zalỏ GUI window is already open; activating existing window.");
-                let _ = request_open_window_on_daemon(&lock, wake_call_id);
-                return;
-            }
-            Some(inst)
-        }
-        Err(err) => {
-            tracing::warn!("GUI SingleInstance check failed ({err}); continuing.");
-            None
-        }
-    };
-
-    run_gpui_with_daemon(root_dir, lock);
+    if let Some(_gui_instance) = claim_window(&root_dir, &lock, wake_call_id) {
+        run_gpui_with_daemon(root_dir, lock);
+    }
 }
 
 fn run_gpui_with_daemon(root_dir: PathBuf, lock: DaemonLock) {
@@ -148,19 +123,12 @@ fn run_gpui_with_daemon(root_dir: PathBuf, lock: DaemonLock) {
 }
 
 fn run_gpui_single_process_locked(root_dir: &std::path::Path, start_minimized: bool) {
-    let lock_name = scoped_instance_name("single", root_dir);
-    let _instance = match SingleInstance::new(&lock_name) {
-        Ok(inst) => {
-            if !inst.is_single() {
-                tracing::info!("Another Zalỏ instance is already running; exiting.");
-                return;
-            }
-            Some(inst)
-        }
-        Err(err) => {
-            tracing::warn!("SingleInstance check failed ({err}); continuing.");
-            None
-        }
+    // This process has the core, so there must be no daemon with another one on the same data.
+    let (Some(_instance), Some(_daemon_instance)) =
+        (InstanceLock::claim("single", root_dir), InstanceLock::claim("daemon", root_dir))
+    else {
+        tracing::info!("Another Zalỏ instance is already running; exiting.");
+        return;
     };
     run_gpui_single_process(start_minimized);
 }

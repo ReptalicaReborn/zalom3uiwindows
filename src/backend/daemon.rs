@@ -17,8 +17,8 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::backend::core_manager::CoreManager;
 use crate::backend::daemon_ipc::{
-    read_daemon_lock, start_daemon_ipc, DaemonCommand, DaemonHealthDto, DaemonLock, DaemonPush,
-    DAEMON_PROTOCOL_VERSION,
+    read_daemon_lock, start_daemon_ipc, DaemonCommand, DaemonHealthDto, DaemonIpcState, DaemonLock,
+    DaemonPush, DAEMON_PROTOCOL_VERSION,
 };
 use crate::backend::events::{spawn_event_loop, PresenceState};
 use crate::backend::media_cache::MediaCache;
@@ -30,6 +30,13 @@ use crate::backend::BackendEvent;
 
 /// Timeout used when probing an existing daemon over `127.0.0.1`.
 const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_millis(350);
+/// How long a daemon that is running but doesn't answer yet may take to get ready: it reads all
+/// chats from disk first.
+const DAEMON_LOAD_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long to wait for a daemon that was just started before starting another.
+const DAEMON_RESPAWN_AFTER: Duration = Duration::from_secs(1);
+/// How long another window may take to open or to close.
+const WINDOW_HANDOVER_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Operating mode selected by CLI flags on `zalom3ui-windows.exe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +102,52 @@ pub fn scoped_instance_name(role: &str, root_dir: &Path) -> String {
     hasher.update(root_dir.to_string_lossy().as_bytes());
     let digest = hex::encode(hasher.finalize());
     format!("com.zalom3ui.windows.{role}.{}", &digest[..16])
+}
+
+#[cfg(target_os = "linux")]
+type LockHandle = std::os::unix::net::UnixListener;
+#[cfg(not(target_os = "linux"))]
+type LockHandle = single_instance::SingleInstance;
+
+/// Takes the lock `name` until the handle is dropped. `None`: another process has it.
+#[cfg(target_os = "linux")]
+fn take_lock(name: &str) -> Result<Option<LockHandle>, String> {
+    use std::os::linux::net::SocketAddrExt;
+    // Not `single_instance`: processes started from this one would inherit its socket, and the
+    // daemon a window starts would keep every other window from opening.
+    let address = std::os::unix::net::SocketAddr::from_abstract_name(name).map_err(|e| e.to_string())?;
+    match LockHandle::bind_addr(&address) {
+        Ok(socket) => Ok(Some(socket)),
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => Ok(None),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn take_lock(name: &str) -> Result<Option<LockHandle>, String> {
+    let lock = LockHandle::new(name).map_err(|e| e.to_string())?;
+    Ok(lock.is_single().then_some(lock))
+}
+
+/// Held by the one process that has a data folder's window (`"gui"`), its core (`"daemon"`) or
+/// both (`"single"` and `"daemon"`).
+pub struct InstanceLock {
+    /// None where the system can't say whether another process has it.
+    _handle: Option<LockHandle>,
+}
+
+impl InstanceLock {
+    /// Takes the lock for `role`, unless another process has it.
+    pub fn claim(role: &str, root_dir: &Path) -> Option<Self> {
+        match take_lock(&scoped_instance_name(role, root_dir)) {
+            Ok(None) => None,
+            Ok(handle) => Some(Self { _handle: handle }),
+            Err(err) => {
+                tracing::warn!("Can't tell whether another Zalỏ is running ({err}); continuing.");
+                Some(Self { _handle: None })
+            }
+        }
+    }
 }
 
 /// Probes `<root_dir>/daemon.lock` and verifies that the daemon is alive and speaks the
@@ -230,17 +283,12 @@ pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<(), String> {
 /// Waits until no Zalỏ window, daemon or single-process instance holds its lock for `root_dir`
 /// (the previous version during an update restart). Returns `false` on timeout.
 pub fn wait_for_instances_to_exit(root_dir: &Path, timeout: Duration) -> bool {
-    use single_instance::SingleInstance;
-    let names: Vec<String> = ["gui", "daemon", "single"]
-        .iter()
-        .map(|role| scoped_instance_name(role, root_dir))
-        .collect();
     let deadline = std::time::Instant::now() + timeout;
     loop {
         // Each probe lock is dropped right away, releasing it for the real launch.
-        let all_free = names
+        let all_free = ["gui", "daemon", "single"]
             .iter()
-            .all(|name| SingleInstance::new(name).map(|i| i.is_single()).unwrap_or(true));
+            .all(|role| InstanceLock::claim(role, root_dir).is_some());
         if all_free {
             return true;
         }
@@ -275,27 +323,73 @@ pub fn ensure_daemon_running(root_dir: &Path, wait_timeout: Duration) -> Result<
         .enable_all()
         .build()
         .map_err(|e| format!("Failed to build Tokio runtime for daemon bootstrap: {e}"))?;
+    rt.block_on(find_or_start_daemon(root_dir, wait_timeout, spawn_daemon_process))
+}
 
-    rt.block_on(async {
+/// The daemon of `root_dir`, once it answers. `spawn` starts one where there is none.
+///
+/// One that is running gets longer than `wait_timeout`. The caller would run a core of its own
+/// after an error, and two at a time get in each other's way: both write the same files, and Zalo
+/// signs one of them out.
+pub async fn find_or_start_daemon(
+    root_dir: &Path,
+    wait_timeout: Duration,
+    spawn: impl Fn() -> Result<(), String>,
+) -> Result<DaemonLock, String> {
+    let started = tokio::time::Instant::now();
+    let mut spawned: Option<tokio::time::Instant> = None;
+    loop {
         if let Some(lock) = probe_running_daemon(root_dir).await {
             return Ok(lock);
         }
-        spawn_daemon_process()?;
-        let deadline = tokio::time::Instant::now() + wait_timeout;
-        while tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            if let Some(lock) = probe_running_daemon(root_dir).await {
-                return Ok(lock);
-            }
+        let waited = started.elapsed();
+        if waited >= wait_timeout
+            && (waited >= DAEMON_LOAD_TIMEOUT || InstanceLock::claim("daemon", root_dir).is_some())
+        {
+            return Err(format!("Timed out waiting {waited:?} for background daemon to become ready"));
         }
-        Err(format!(
-            "Timed out waiting {wait_timeout:?} for background daemon to become ready"
-        ))
-    })
+        // One that is just quitting keeps the next from starting, so once may not be enough.
+        if spawned.is_none_or(|at| at.elapsed() >= DAEMON_RESPAWN_AFTER) {
+            spawn()?;
+            spawned = Some(tokio::time::Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Makes this process the one that shows the window, or has the one that does so already bring its
+/// window to the front: then there is nothing left to do here (`None`).
+///
+/// Another window that is still opening can't be shown yet, and one that is closing can't be shown
+/// any more, so this waits for either to get done.
+pub fn claim_window(
+    root_dir: &Path,
+    lock: &DaemonLock,
+    wake_call_id: Option<String>,
+) -> Option<InstanceLock> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(instance) = InstanceLock::claim("gui", root_dir) {
+            return Some(instance);
+        }
+        match request_open_window_on_daemon(lock, wake_call_id.clone()) {
+            Ok(Some(_)) => {
+                tracing::info!("Zalỏ GUI window is already open; activating existing window.");
+                return None;
+            }
+            Ok(None) => {}
+            Err(err) => tracing::debug!("{err}"),
+        }
+        if started.elapsed() >= WINDOW_HANDOVER_TIMEOUT {
+            tracing::warn!("Another Zalỏ window neither opened nor closed.");
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Calls `POST /daemon/open-window` on a running daemon and grants foreground privilege to any
-/// already-attached GUI PID before returning it.
+/// already-attached GUI PID before returning it. `None`: there is no window that can be shown.
 pub fn request_open_window_on_daemon(
     lock: &DaemonLock,
     wake_call_id: Option<String>,
@@ -424,10 +518,6 @@ pub fn run_daemon_main(root_dir: Option<PathBuf>) -> Result<(), String> {
     // Headless daemon starts with no focused window so incoming messages notify immediately.
     presence.set_window_focused(false);
 
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
     let media_cache = Arc::new(MediaCache::new(root_dir.join("media_cache")));
     let (event_tx, _) = broadcast::channel::<BackendEvent>(256);
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<DaemonCommand>();
@@ -446,6 +536,7 @@ pub fn run_daemon_main(root_dir: Option<PathBuf>) -> Result<(), String> {
     let _sched_loop = spawn_scheduler_loop(
         Arc::clone(&core),
         Arc::clone(&scheduler),
+        Arc::clone(&presence),
         event_tx.clone(),
     );
     let relay_autostart = Arc::clone(&relay);
@@ -462,7 +553,6 @@ pub fn run_daemon_main(root_dir: Option<PathBuf>) -> Result<(), String> {
         Arc::clone(&scheduler),
         Arc::clone(&presence),
         Arc::clone(&media_cache),
-        http_client,
         event_tx.clone(),
         cmd_tx.clone(),
     ))?;
@@ -481,7 +571,6 @@ pub fn run_daemon_main(root_dir: Option<PathBuf>) -> Result<(), String> {
     // Background supervisor: handles tray actions, incoming call wakes, unread badge updates,
     // and coordinated graceful shutdown.
     let mut ev_rx = event_tx.subscribe();
-    let presence_sup = Arc::clone(&presence);
     let core_sup = Arc::clone(&core);
     let relay_sup = Arc::clone(&relay);
     let ipc_state_sup = ipc_state.clone();
@@ -547,8 +636,11 @@ pub fn run_daemon_main(root_dir: Option<PathBuf>) -> Result<(), String> {
                                 activate_or_spawn_gui(&ipc_state_sup, None);
                             }
                             TrayCommand::TogglePause => {
-                                toggle_core_pause(&core_sup, &presence_sup).await;
-                                notify_tray_update(&tray_update_tx, main_thread_id, &presence_sup);
+                                // Not awaited: a server that doesn't answer would hold up the tray.
+                                let state = ipc_state_sup.clone();
+                                tokio::spawn(async move {
+                                    toggle_core_pause(&state.core, &state.presence).await;
+                                });
                             }
                             TrayCommand::Quit => {
                                 shutdown_requested = true;
@@ -558,7 +650,7 @@ pub fn run_daemon_main(root_dir: Option<PathBuf>) -> Result<(), String> {
                             activate_or_spawn_gui(&ipc_state_sup, Some(call_id));
                         }
                         Ok(BackendEvent::ZaloRaw(_)) => {
-                            notify_tray_update(&tray_update_tx, main_thread_id, &presence_sup);
+                            notify_tray_update(&tray_update_tx, main_thread_id, &ipc_state_sup);
                         }
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -568,7 +660,7 @@ pub fn run_daemon_main(root_dir: Option<PathBuf>) -> Result<(), String> {
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(DaemonCommand::OpenWindow { wake_call_id }) => {
-                            activate_or_spawn_gui(&ipc_state_sup, wake_call_id);
+                            activate_gui(&ipc_state_sup, wake_call_id);
                         }
                         Some(DaemonCommand::Quit) | None => {
                             shutdown_requested = true;
@@ -576,7 +668,7 @@ pub fn run_daemon_main(root_dir: Option<PathBuf>) -> Result<(), String> {
                     }
                 }
                 _ = badge_tick.tick() => {
-                    notify_tray_update(&tray_update_tx, main_thread_id, &presence_sup);
+                    notify_tray_update(&tray_update_tx, main_thread_id, &ipc_state_sup);
                     let attached = ipc_state_sup.attached_gui_pid().is_some();
                     if gui_was_attached && !attached {
                         trim_daemon_memory();
@@ -620,48 +712,57 @@ enum MainThreadSignal {
     Quit,
 }
 
-fn activate_or_spawn_gui(
-    state: &crate::backend::daemon_ipc::DaemonIpcState,
-    wake_call_id: Option<String>,
-) {
-    if let Some(gui_pid) = state.attached_gui_pid() {
-        allow_set_foreground_window(gui_pid);
-        state.push_to_gui(DaemonPush::ActivateWindow { wake_call_id });
-    } else if let Err(err) = spawn_gui_process(wake_call_id.as_deref()) {
+/// Brings the open window to the front; false if there is none.
+fn activate_gui(state: &DaemonIpcState, wake_call_id: Option<String>) -> bool {
+    let Some(gui_pid) = state.open_gui_pid() else {
+        return false;
+    };
+    allow_set_foreground_window(gui_pid);
+    state.push_to_gui(DaemonPush::ActivateWindow { wake_call_id });
+    true
+}
+
+fn activate_or_spawn_gui(state: &DaemonIpcState, wake_call_id: Option<String>) {
+    if activate_gui(state, wake_call_id.clone()) {
+        return;
+    }
+    if let Err(err) = spawn_gui_process(wake_call_id.as_deref()) {
         tracing::error!("Daemon failed to spawn GUI process: {err}");
     }
 }
 
 async fn toggle_core_pause(core_mgr: &CoreManager, presence: &PresenceState) {
-    let Some(core) = core_mgr.current() else {
-        return;
-    };
     let paused = presence.connection_state().eq_ignore_ascii_case("paused");
     let endpoint = if paused {
         "/api/listener/resume"
     } else {
         "/api/listener/pause"
     };
-    let _ = core
-        .request("POST", endpoint, None, zalo_server::embedded::Body::new())
-        .await;
+    match core_mgr.api("POST", endpoint, None).await {
+        Ok((200..300, _)) => {}
+        Ok((status, _)) => tracing::warn!("{endpoint} was refused: HTTP {status}"),
+        Err(err) => tracing::warn!("{endpoint} failed: {err}"),
+    }
+}
+
+/// What the tray icon says about the session: nothing if all is well.
+fn tray_note(connection_state: &str) -> Option<&str> {
+    match connection_state {
+        "" | "ready" => None,
+        "paused" => Some("Paused"),
+        "logged_out" | "awaiting_qr_scan" => Some("Sign in required"),
+        "starting" | "logging_in" | "disconnected" => Some("Reconnecting…"),
+        other => Some(other),
+    }
 }
 
 fn notify_tray_update(
     tx: &std::sync::mpsc::Sender<MainThreadSignal>,
     main_thread_id: u32,
-    presence: &PresenceState,
+    ipc: &DaemonIpcState,
 ) {
-    let unread = presence.unread_count();
-    let state = presence.connection_state();
-    let note = match state.as_str() {
-        "ready" => None,
-        "paused" => Some("Paused".to_string()),
-        "reconnecting" | "connecting" | "starting" => Some("Reconnecting…".to_string()),
-        "logged_out" | "qr_ready" => Some("Sign in required".to_string()),
-        other if !other.is_empty() => Some(other.to_string()),
-        _ => None,
-    };
+    let unread = ipc.presence.unread_count(&ipc.settings.notification_rules_cached());
+    let note = tray_note(&ipc.presence.connection_state()).map(str::to_string);
     let _ = tx.send(MainThreadSignal::UpdateTray { unread, note });
     post_win32_tray_wake(main_thread_id);
 }
@@ -823,6 +924,8 @@ fn run_platform_tray_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::daemon_client::{tests::spawn_test_ipc, DaemonClient};
+    use crate::backend::stand_in_core::eventually;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(prefix: &str) -> PathBuf {
@@ -849,7 +952,6 @@ mod tests {
         let relay = Arc::new(RelayManager::new(Arc::clone(&core), Arc::clone(&settings)));
         let scheduler = Arc::new(SchedulerStore::open(&dir));
         let presence = Arc::new(PresenceState::new());
-        let http_client = reqwest::Client::new();
         let media_cache = Arc::new(MediaCache::new(dir.join("media_cache")));
         let (event_tx, _) = broadcast::channel(32);
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
@@ -862,7 +964,6 @@ mod tests {
             scheduler,
             presence,
             media_cache,
-            http_client,
             event_tx,
             cmd_tx,
         )
@@ -876,6 +977,58 @@ mod tests {
         handle.shutdown().await;
         assert!(probe_running_daemon(&dir).await.is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_did_not_stay_is_started_again() {
+        let dir = temp_dir("zalo-daemon-again");
+        let starts = tokio::sync::Semaphore::new(0);
+        let find = find_or_start_daemon(&dir, Duration::from_secs(20), || {
+            starts.add_permits(1);
+            Ok(())
+        });
+        // The first one gives way to another that was about to quit.
+        let second = async {
+            let _ = starts.acquire_many(2).await.unwrap();
+            spawn_test_ipc(&dir).await
+        };
+        let (found, (daemon, _commands)) = tokio::join!(find, second);
+        assert_eq!(found.unwrap(), daemon.lock);
+        daemon.state.core.stop().unwrap();
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_second_window_opens_once_the_first_is_closed() {
+        let dir = temp_dir("zalo-claim-window");
+        let (daemon, mut commands) = spawn_test_ipc(&dir).await;
+        let open_window = || {
+            let (dir, lock) = (dir.clone(), daemon.lock.clone());
+            tokio::task::spawn_blocking(move || claim_window(&dir, &lock, None).is_some())
+        };
+        // A window that is closing has left the daemon already.
+        let closing = InstanceLock::claim("gui", &dir).unwrap();
+        let second = open_window();
+        commands.recv().await.expect("the first one would be shown if it could");
+        assert!(!second.is_finished());
+        drop(closing);
+        assert!(second.await.unwrap());
+
+        // One that is open is shown instead.
+        assert!(wait_for_instances_to_exit(&dir, Duration::from_secs(5)));
+        let _open = InstanceLock::claim("gui", &dir).unwrap();
+        let window = DaemonClient::new(dir.clone(), daemon.lock.clone());
+        let connection = window.spawn_ws_loop(broadcast::channel(8).0, Arc::new(PresenceState::new()));
+        eventually("the window is open", || daemon.state.open_gui_pid().is_some()).await;
+        while commands.try_recv().is_ok() {}
+        assert!(!open_window().await.unwrap());
+        assert_eq!(commands.recv().await, Some(DaemonCommand::OpenWindow { wake_call_id: None }));
+
+        connection.abort();
+        daemon.state.core.stop().unwrap();
+        daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -918,11 +1071,27 @@ mod tests {
     fn wait_for_instances_to_exit_tracks_held_locks() {
         let root = std::env::temp_dir().join(format!("zalo-relaunch-{}", std::process::id()));
         assert!(wait_for_instances_to_exit(&root, Duration::from_millis(10)));
-        let held = single_instance::SingleInstance::new(&scoped_instance_name("gui", &root)).unwrap();
-        assert!(held.is_single());
+        let held = InstanceLock::claim("gui", &root).unwrap();
         assert!(!wait_for_instances_to_exit(&root, Duration::from_millis(300)));
         drop(held);
         assert!(wait_for_instances_to_exit(&root, Duration::from_millis(10)));
+    }
+
+    /// The window starts a new daemon when its own went away; that one must not hold on to the
+    /// window's lock once the window is closed.
+    #[cfg(unix)]
+    #[test]
+    fn processes_started_by_an_instance_do_not_keep_its_lock() {
+        let root = std::env::temp_dir().join(format!("zalo-lock-child-{}", std::process::id()));
+        let held = InstanceLock::claim("gui", &root).unwrap();
+        assert!(InstanceLock::claim("gui", &root).is_none());
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        drop(held);
+        // Other tests start processes too, which have a copy for a moment.
+        let free = wait_for_instances_to_exit(&root, Duration::from_secs(5));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(free);
     }
 
     #[test]

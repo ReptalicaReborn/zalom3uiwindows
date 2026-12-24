@@ -13,6 +13,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
+use std::ops::Range;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -107,10 +108,14 @@ impl<M: Send + 'static> Task<M> {
 pub enum Effect {
     /// Focus the text field registered under this key.
     FocusInput(SharedString),
+    /// Type `text` in the message box, over this part of what is there, or else at the caret.
+    TypeInComposer { over: Option<Range<usize>>, text: String },
     /// Scroll the open chat so this display row is visible.
     ScrollChatToRow(usize),
     /// Scroll the open chat to the newest message.
     ScrollChatToBottom,
+    /// Put text on the clipboard. The window does it: on Linux a clipboard lasts as long as its owner.
+    CopyText(String),
     /// Close the window but keep the app running in the tray (eco tray mode).
     HideToTray,
     /// Show (re-open) and focus the window.
@@ -123,7 +128,7 @@ pub enum Effect {
 // Keyboard modifiers
 // ============================================================================
 
-/// The modifier keys held down, tracked from window key events.
+/// The modifier keys held down during a key press.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Modifiers {
     pub shift: bool,
@@ -230,6 +235,11 @@ impl Inputs {
         self.focus_requests.borrow_mut().clear();
     }
 
+    /// The multi-line field registered under this key.
+    pub(crate) fn text_area(&self, key: &str) -> Option<Entity<TextareaState>> {
+        self.multi.borrow().get(key).map(|slot| slot.entity.clone())
+    }
+
     pub(crate) fn request_focus(&self, key: SharedString) {
         let mut reqs = self.focus_requests.borrow_mut();
         reqs.retain(|(k, _)| k != &key);
@@ -241,12 +251,18 @@ impl Inputs {
         let pending: Vec<(SharedString, u8)> = self.focus_requests.borrow_mut().drain(..).collect();
         for (key, remaining) in pending {
             if let Some(e) = self.single.borrow().get(&key).map(|s| s.entity.clone()) {
-                e.update(cx, |s, cx| s.focus(window, cx));
+                e.update(cx, |s, cx| {
+                    s.focus(window, cx);
+                    // What is typed takes the place of what is there, such as a suggested number.
+                    s.select_all(window, cx);
+                });
             } else if let Some(e) = self.multi.borrow().get(&key).map(|s| s.entity.clone()) {
                 e.update(cx, |s, cx| s.focus(window, cx));
             } else if remaining > 1 {
-                // Not drawn yet: retry for a few frames, then drop stale requests.
+                // Not drawn yet: retry for a few frames, then drop stale requests. Without an
+                // animation, there may be no other reason for a next frame.
                 self.focus_requests.borrow_mut().push((key, remaining - 1));
+                window.request_animation_frame();
             }
         }
     }
@@ -284,8 +300,10 @@ where
                 let value = field.read(cx).value().to_string();
                 app.dispatch(on_change(value), cx);
             }
-            InputEvent::PressEnter { .. } => {
+            InputEvent::PressEnter { secondary, shift } => {
                 if let Some(msg) = on_submit {
+                    app.keyboard_modifiers =
+                        Modifiers { shift: *shift, control: *secondary, ..Default::default() };
                     app.dispatch(msg, cx);
                 }
             }
@@ -309,7 +327,13 @@ fn sync_field<M: InputModeKind + 'static>(
     // Never overwrite text mid-composition: the IME (Telex/VNI via UniKey/EVKey, CJK) owns it.
     if differs && !composing {
         let value = value.to_string();
-        entity.update(cx, |s, cx| s.set_value(value, window, cx));
+        let end = value.len();
+        entity.update(cx, |s, cx| {
+            s.set_value(value, window, cx);
+            // A multi-line field puts its caret at the start then, and what is typed next would
+            // land in front of the text (an emoji picked, a mention completed, a draft reopened).
+            s.set_selected_range(end..end, cx);
+        });
     }
     if placeholder_changed {
         let placeholder = placeholder.clone();
@@ -405,11 +429,15 @@ impl ZaloApp {
                 let opts = options.clone();
                 let entity = cx.new(|cx| {
                     let (min, max) = opts.auto_grow.unwrap_or((1, 6));
-                    TextareaState::new(window, cx)
+                    let end = initial.len();
+                    let mut state = TextareaState::new(window, cx)
                         .auto_grow(min, max)
                         .submit_on_enter(opts.submit_on_enter)
                         .placeholder(opts.placeholder.clone())
-                        .default_value(initial)
+                        .default_value(initial);
+                    // As in `sync_field`: a draft is continued at its end.
+                    state.set_selected_range(end..end, cx);
+                    state
                 });
                 let subscription = subscribe_field(&entity, key.clone(), true, cx);
                 self.inputs.multi.borrow_mut().insert(

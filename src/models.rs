@@ -1,7 +1,11 @@
 //! Shared strongly-typed data models mirroring `zalom3ui`'s Rust core & Android `Models.kt`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
+
+use crate::utils::now_ms;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +66,47 @@ impl ThreadRef {
 
     pub fn key(&self) -> String {
         format!("{}:{}", self.kind, self.id)
+    }
+}
+
+/// The chats that the user hid in Zalo, which lists them only for a PIN. Nothing may tell of them
+/// until it was entered, other than of the chats in [`DesktopSettings::hidden_chats`], which are
+/// just put aside.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum ConcealedChats {
+    /// Zalo hasn't answered yet, so any chat may be one of them.
+    #[default]
+    Unknown,
+    Known(ConcealedList),
+    /// There is no way to find out.
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConcealedList {
+    /// The MD5 sum of the PIN, in hex, as Zalo gives it out for its clients to check against.
+    pub pin_md5: String,
+    /// The chats by their [`ThreadRef::key`].
+    pub chats: BTreeSet<String>,
+}
+
+impl ConcealedChats {
+    /// Whether nothing may tell of the chat with this [`ThreadRef::key`].
+    pub fn conceals(&self, key: &str) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::Known(list) => list.chats.contains(key),
+            Self::Unavailable => false,
+        }
+    }
+
+    /// Whether `typed` is the PIN they are hidden behind.
+    pub fn is_pin(&self, typed: &str) -> bool {
+        let typed = typed.trim();
+        matches!(self, Self::Known(list) if !typed.is_empty()
+            && list.pin_md5.eq_ignore_ascii_case(&zalo_proto::md5_hex(typed.as_bytes())))
     }
 }
 
@@ -149,6 +194,46 @@ pub struct PollDetail {
     pub options: Vec<PollOption>,
 }
 
+impl PollDetail {
+    /// An option's part of all votes; none while the poll keeps its results to itself.
+    pub fn share(&self, option: &PollOption) -> f32 {
+        if self.results_hidden || self.total_votes <= 0 {
+            return 0.0;
+        }
+        (option.votes as f32 / self.total_votes as f32).clamp(0.0, 1.0)
+    }
+
+    pub fn votes_label(&self) -> String {
+        match self.total_votes {
+            _ if self.results_hidden => "Vote to see results".to_string(),
+            ..=0 => "No votes yet".to_string(),
+            1 => "1 vote".to_string(),
+            n => format!("{n} votes"),
+        }
+    }
+
+    pub fn set_my_votes(&mut self, votes: Vec<i64>) {
+        for option in &mut self.options {
+            option.voted = votes.contains(&option.id);
+        }
+        self.my_votes = votes;
+    }
+
+    /// Picks `option_id`, or takes it back where several can be picked. Returns all that are now.
+    pub fn choose(&mut self, option_id: i64) -> Vec<i64> {
+        let mut votes = if self.allow_multiple { self.my_votes.clone() } else { Vec::new() };
+        match votes.iter().position(|id| *id == option_id) {
+            Some(at) => {
+                votes.remove(at);
+            }
+            None => votes.push(option_id),
+        }
+        votes.sort_unstable();
+        self.set_my_votes(votes.clone());
+        votes
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -162,6 +247,8 @@ pub struct StickerRef {
     #[serde(default)]
     pub r#type: i32,
 }
+
+const VIDEO_EXTENSIONS: [&str; 6] = ["mp4", "m4v", "mov", "webm", "3gp", "mkv"];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -220,10 +307,27 @@ impl Attachment {
     pub fn display_image_url(&self) -> Option<&str> {
         match self.kind.as_deref() {
             Some("sticker") => self.remote_thumb(),
-            Some("photo") => self.remote_thumb().or_else(|| self.remote_href()),
-            Some("gif" | "video") => self.remote_thumb().or_else(|| self.remote_href()),
+            Some("photo" | "gif" | "video") => self
+                .remote_thumb()
+                .or_else(|| self.remote_href().filter(|_| self.clip_url().is_none())),
             _ => None,
         }
+    }
+
+    /// The file behind a video, or behind a GIF that Zalo delivers as one. It takes a video player:
+    /// it can't be shown as a picture.
+    pub fn clip_url(&self) -> Option<&str> {
+        let href = self.remote_href()?;
+        let is_clip = match self.kind.as_deref() {
+            Some("video") => true,
+            Some("gif") => {
+                let path = href.split(['?', '#']).next().unwrap_or(href);
+                let ext = path.rsplit('/').next().and_then(|file| file.rsplit_once('.'));
+                ext.is_some_and(|(_, ext)| VIDEO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+            }
+            _ => false,
+        };
+        is_clip.then_some(href)
     }
 }
 
@@ -247,6 +351,30 @@ pub struct Mention {
     pub len: usize,
 }
 
+/// The core sends signed positions. One it can't place (negative) must only cost that highlight,
+/// not the message, let alone the whole list it arrives in.
+fn de_mentions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Mention>, D::Error> {
+    #[derive(Deserialize)]
+    struct Wire {
+        #[serde(default)]
+        uid: String,
+        #[serde(default)]
+        pos: i64,
+        #[serde(default)]
+        len: i64,
+    }
+    Ok(Vec::<Wire>::deserialize(d)?
+        .into_iter()
+        .filter_map(|m| {
+            Some(Mention {
+                uid: m.uid,
+                pos: usize::try_from(m.pos).ok()?,
+                len: usize::try_from(m.len).ok().filter(|len| *len > 0)?,
+            })
+        })
+        .collect())
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReactionSummary {
@@ -260,6 +388,16 @@ pub struct ReactionSummary {
     pub people: i32,
     #[serde(default)]
     pub mine_count: i32,
+}
+
+impl ReactionSummary {
+    /// Someone's own text or emoji rather than one of Zalo's reactions. The core repeats a custom
+    /// reaction as both key and emoji, which tells the typed word "kiss" from the 😘 keyed `kiss`.
+    pub fn is_custom(&self) -> bool {
+        !zalo_server::types::REACTIONS
+            .iter()
+            .any(|r| r.key == self.key && r.emoji == self.emoji)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -286,7 +424,7 @@ pub struct ChatMessage {
     pub attachment: Option<Attachment>,
     #[serde(default)]
     pub quote: Option<Quote>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_mentions")]
     pub mentions: Vec<Mention>,
     #[serde(default)]
     pub recalled: bool,
@@ -313,6 +451,30 @@ impl ChatMessage {
 
     pub fn is_plain_text(&self) -> bool {
         !self.recalled && self.attachment.is_none() && (self.msg_type.is_empty() || self.msg_type == "webchat")
+    }
+
+    /// The message as it was before it was recalled, if the core kept it.
+    pub fn kept_original(&self) -> Option<ChatMessage> {
+        if !self.recalled || (self.recalled_text.is_none() && self.recalled_attachment.is_none()) {
+            return None;
+        }
+        Some(ChatMessage {
+            recalled: false,
+            text: self.recalled_text.clone().unwrap_or_default(),
+            attachment: self.recalled_attachment.clone(),
+            ..self.clone()
+        })
+    }
+
+    /// The picture to load for it.
+    pub fn picture_url(&self) -> Option<&str> {
+        self.attachment.as_ref().or(self.recalled_attachment.as_ref())?.display_image_url()
+    }
+
+    /// Whether a double-click may react to it. One still being sent has no id to react to.
+    pub fn takes_reactions(&self) -> bool {
+        let is_call = self.attachment.as_ref().is_some_and(|a| a.kind.as_deref() == Some("call"));
+        !self.recalled && !is_call && !self.id.starts_with("pending-")
     }
 }
 
@@ -421,30 +583,86 @@ pub struct MessageSearchHit {
     pub message: ChatMessage,
 }
 
+impl MessageSearchHit {
+    pub fn thread_key(&self) -> String {
+        format!("{}:{}", self.thread_kind, self.thread_id)
+    }
+}
+
+/// Reply of `GET /api/search`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SearchResults {
+    #[serde(default)]
+    pub results: Vec<MessageSearchHit>,
+}
+
+/// One Zalo chat label. Saving replaces the account's whole label list, so every field the core
+/// sends is kept here: a field dropped on the way back is a field erased on Zalo.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatLabel {
+    #[serde(default)]
     pub id: i64,
+    #[serde(default)]
     pub text: String,
     #[serde(default)]
     pub emoji: String,
     #[serde(default)]
     pub color: String,
     #[serde(default)]
-    pub conversations: Vec<String>,
+    pub text_key: String,
+    #[serde(default)]
+    pub offset: Option<i64>,
+    #[serde(default)]
+    pub create_time: Option<i64>,
+    /// The chats wearing this label.
+    #[serde(default)]
+    pub threads: Vec<ThreadRef>,
 }
 
+impl ChatLabel {
+    pub fn has_thread(&self, kind: &str, id: &str) -> bool {
+        self.threads.iter().any(|t| t.kind == kind && t.id == id)
+    }
+
+    pub fn set_thread(&mut self, thread: &ThreadRef, on: bool) {
+        if !on {
+            self.threads.retain(|t| t != thread);
+        } else if !self.has_thread(&thread.kind, &thread.id) {
+            self.threads.push(thread.clone());
+        }
+    }
+}
+
+/// Reply of `GET`/`PUT /api/labels`, and the body of the `PUT`: the whole list and the version
+/// it was read at.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelList {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+    #[serde(default)]
+    pub labels: Vec<ChatLabel>,
+}
+
+/// An entry of a group's board: a note, a pinned message or a poll.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardNoteItem {
     #[serde(default)]
     pub id: String,
+    /// `"note"`, `"pinned_message"`, `"poll"` or `"other"`.
+    #[serde(default)]
+    pub kind: String,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub creator_id: String,
     #[serde(default)]
-    pub created_at: i64,
+    pub create_time: i64,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -454,6 +672,51 @@ pub struct GroupLinkInfo {
     pub enabled: bool,
     #[serde(default)]
     pub link: Option<String>,
+}
+
+/// Zalo rings for less than a minute; a call that never said it ended is over by then.
+pub const CALL_RINGS_FOR: Duration = Duration::from_secs(60);
+
+/// A call that rings here: what an `incoming` call event is about.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IncomingCall {
+    pub call_id: String,
+    pub caller_id: String,
+    pub video: bool,
+    /// A group call. Those can't be answered here, only in the Zalo app.
+    pub group: bool,
+    pub caller_name: Option<String>,
+    pub display_name: Option<String>,
+    pub group_name: Option<String>,
+}
+
+impl IncomingCall {
+    /// Reads the `call` of a `{"type":"call"}` event, if it says that a call comes in.
+    pub fn from_event(call: &serde_json::Value) -> Option<Self> {
+        if call.get("type")?.as_str()? != "incoming" {
+            return None;
+        }
+        let call = Self::deserialize(call.get("call").unwrap_or(call)).ok()?;
+        (!call.call_id.is_empty()).then_some(call)
+    }
+
+    pub fn caller(&self) -> &str {
+        [&self.caller_name, &self.display_name]
+            .into_iter()
+            .flatten()
+            .map(|name| name.trim())
+            .find(|name| !name.is_empty())
+            .unwrap_or("Someone")
+    }
+
+    /// "Lan is calling in Family", for a call that is only announced.
+    pub fn announcement(&self) -> String {
+        match self.group_name.as_deref().filter(|name| self.group && !name.trim().is_empty()) {
+            Some(group) => format!("{} is calling in {group}", self.caller()),
+            None => format!("{} is calling", self.caller()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -475,24 +738,123 @@ pub struct ActiveCall {
     pub peer_muted: bool,
     #[serde(default)]
     pub peer_camera_on: bool,
+    /// When a call that rings here is over at the latest, in epoch milliseconds.
+    #[serde(skip)]
+    pub rings_until: i64,
+}
+
+impl ActiveCall {
+    /// A call that rings here and hasn't been answered yet.
+    pub fn ringing_here(call: IncomingCall) -> Self {
+        Self {
+            caller_name: call.caller().to_string(),
+            call_id: call.call_id,
+            caller_id: call.caller_id,
+            video: call.video,
+            state: "incoming".to_string(),
+            peer_camera_on: call.video,
+            rings_until: now_ms() + CALL_RINGS_FOR.as_millis() as i64,
+            ..Default::default()
+        }
+    }
+
+    pub fn rings_here(&self) -> bool {
+        self.state == "incoming"
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.state == "connected"
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySyncCounts {
+    #[serde(default)]
+    pub imported: i64,
+    #[serde(default)]
+    pub duplicates: i64,
+    #[serde(default)]
+    pub skipped: i64,
+    #[serde(default)]
+    pub recalled: i64,
+    #[serde(default)]
+    pub conversations: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistorySyncStatus {
+    /// `"idle"`, `"waiting_for_phone"`, `"downloading"`, `"importing"`, `"done"` or `"failed"`.
     #[serde(default)]
     pub state: String,
+    /// Overall progress in percent.
     #[serde(default)]
-    pub message: String,
+    pub progress: u8,
     #[serde(default)]
-    pub imported: i64,
+    pub error: Option<String>,
     #[serde(default)]
-    pub total: i64,
+    pub detail: String,
+    #[serde(default)]
+    pub expected_messages: Option<i64>,
+    #[serde(default)]
+    pub counts: Option<HistorySyncCounts>,
     #[serde(default)]
     pub log: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+impl HistorySyncStatus {
+    /// A transfer is under way, so it can be cancelled but not started.
+    pub fn is_running(&self) -> bool {
+        matches!(self.state.as_str(), "waiting_for_phone" | "downloading" | "importing")
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.state == "failed"
+    }
+
+    /// The headline for the current state.
+    pub fn title(&self) -> &'static str {
+        match self.state.as_str() {
+            "waiting_for_phone" => "Waiting for your phone",
+            "downloading" => "Downloading messages",
+            "importing" => "Importing messages",
+            "done" => "Sync complete",
+            "failed" => "Sync failed",
+            _ => "Ready to sync",
+        }
+    }
+
+    /// Progress in `0.0..=1.0`.
+    pub fn fraction(&self) -> f32 {
+        f32::from(self.progress.min(100)) / 100.0
+    }
+
+    /// What is going on, what came of it, or why it stopped.
+    pub fn summary(&self) -> String {
+        let detail = self.detail.trim();
+        match self.state.as_str() {
+            "failed" => match self.error.as_deref().map(str::trim) {
+                Some(error) if !error.is_empty() => error.to_string(),
+                _ => "Something went wrong.".to_string(),
+            },
+            "waiting_for_phone" => {
+                "On your phone, open Zalo and tap Allow when it asks to transfer messages.".to_string()
+            }
+            "downloading" | "importing" if detail.is_empty() => "Working…".to_string(),
+            "downloading" | "importing" => detail.to_string(),
+            "done" if !detail.is_empty() => detail.to_string(),
+            "done" => match &self.counts {
+                None => "Done.".to_string(),
+                Some(c) if c.imported == 0 => "No new messages were found on your phone.".to_string(),
+                Some(c) => format!("Added {} messages from {} chats.", c.imported, c.conversations),
+            },
+            _ => "Copies the chat history on your phone to this account's chats here.".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CorePrefs {
     #[serde(default)]
@@ -501,6 +863,17 @@ pub struct CorePrefs {
     pub read_receipts: bool,
     #[serde(default = "default_true")]
     pub send_typing: bool,
+}
+
+/// What a fresh core does, shown until the real preferences are loaded.
+impl Default for CorePrefs {
+    fn default() -> Self {
+        Self {
+            keep_recalled: false,
+            read_receipts: true,
+            send_typing: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -613,7 +986,7 @@ impl Default for AppearanceSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerSettings {
     #[serde(default = "default_true")]
@@ -622,6 +995,37 @@ pub struct ServerSettings {
     pub server_url: String,
     #[serde(default)]
     pub token: String,
+}
+
+impl ServerSettings {
+    /// The address of `path_and_query` on the remote server, which may be given without a scheme.
+    pub fn url(&self, path_and_query: &str) -> Result<String, String> {
+        self.address(["http", "https"], path_and_query)
+    }
+
+    /// The same for a WebSocket.
+    pub fn ws_url(&self, path_and_query: &str) -> Result<String, String> {
+        self.address(["ws", "wss"], path_and_query)
+    }
+
+    fn address(&self, [plain, secure]: [&str; 2], path_and_query: &str) -> Result<String, String> {
+        let server = self.server_url.trim().trim_end_matches('/');
+        if server.is_empty() {
+            return Err("Remote server URL is not configured".to_string());
+        }
+        let (scheme, host) = server.split_once("://").unwrap_or(("http", server));
+        let scheme = match scheme.to_ascii_lowercase().as_str() {
+            "http" | "ws" => plain,
+            "https" | "wss" => secure,
+            _ => return Err(format!("Remote server URL has to begin with http:// or https://, not {scheme}://")),
+        };
+        let path = path_and_query.trim_start_matches('/');
+        Ok(format!("{scheme}://{host}/{path}"))
+    }
+
+    pub fn bearer(&self) -> Option<&str> {
+        Some(self.token.trim()).filter(|token| !token.is_empty())
+    }
 }
 
 impl Default for ServerSettings {
@@ -664,6 +1068,26 @@ pub struct ScheduledMessageItem {
     pub thread_name: String,
     pub text: String,
     pub send_at: i64,
+    /// It was refused and won't be tried again.
+    #[serde(default)]
+    pub failed: bool,
+    #[serde(default)]
+    pub last_error: String,
+}
+
+impl ScheduledMessageItem {
+    pub fn thread_key(&self) -> String {
+        format!("{}:{}", self.kind, self.thread_id)
+    }
+
+    /// When it will be sent, or why it wasn't.
+    pub fn status(&self) -> String {
+        if self.failed {
+            format!("not sent: {}", self.last_error)
+        } else {
+            crate::utils::format_when(self.send_at, crate::utils::now_ms())
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -690,6 +1114,9 @@ pub struct DesktopSettings {
     pub drafts: HashMap<String, String>,
     #[serde(default)]
     pub hidden_chats: HashSet<String>,
+    /// The user knows that the chats they hid in Zalo aren't hidden here.
+    #[serde(default)]
+    pub hidden_chats_notice_read: bool,
     #[serde(default)]
     pub hide_official_accounts: bool,
     #[serde(default)]
@@ -765,6 +1192,9 @@ pub struct DesktopSettings {
     pub moved_to_main: HashSet<String>,
     #[serde(default)]
     pub sticker_extras_enabled: bool,
+    /// Newest first.
+    #[serde(default)]
+    pub recent_stickers: Vec<StickerInfo>,
     #[serde(default)]
     pub favorite_stickers: Vec<StickerInfo>,
     #[serde(default)]
@@ -773,8 +1203,13 @@ pub struct DesktopSettings {
     pub scheduled_enabled: bool,
     #[serde(default)]
     pub call_recording_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub call_recording_beep: bool,
+    /// The microphone and speaker for calls and voice messages, by name. `None` is the system's default.
+    #[serde(default)]
+    pub input_device: Option<String>,
+    #[serde(default)]
+    pub output_device: Option<String>,
     #[serde(default)]
     pub wallpaper_path: Option<String>,
     #[serde(default)]
@@ -816,6 +1251,7 @@ impl Default for DesktopSettings {
             chat_accents: HashMap::new(),
             drafts: HashMap::new(),
             hidden_chats: HashSet::new(),
+            hidden_chats_notice_read: false,
             hide_official_accounts: false,
             reduced_motion: false,
             software_rendering: false,
@@ -851,11 +1287,14 @@ impl Default for DesktopSettings {
             message_requests_enabled: false,
             moved_to_main: HashSet::new(),
             sticker_extras_enabled: false,
+            recent_stickers: Vec::new(),
             favorite_stickers: Vec::new(),
             my_sticker_paths: Vec::new(),
             scheduled_enabled: false,
             call_recording_enabled: false,
             call_recording_beep: true,
+            input_device: None,
+            output_device: None,
             wallpaper_path: None,
             per_chat_wallpapers: HashMap::new(),
             data_saver: false,
@@ -891,6 +1330,7 @@ impl DeliveryState {
     }
 }
 
+/// The quick reaction bar: `(key, emoji)` pairs of the core's [`zalo_server::types::REACTIONS`].
 pub const QUICK_REACTIONS: [(&str, &str); 6] = [
     ("heart", "❤️"),
     ("like", "👍"),
@@ -899,6 +1339,20 @@ pub const QUICK_REACTIONS: [(&str, &str); 6] = [
     ("cry", "😭"),
     ("angry", "😡"),
 ];
+
+/// The mute dialog: what each row says, and the `duration` the core takes for it (`None` unmutes).
+pub const MUTE_OPTIONS: [(&str, Option<&str>); 5] = [
+    ("1 hour", Some("1h")),
+    ("4 hours", Some("4h")),
+    ("Until 8:00 AM", Some("8am")),
+    ("Until I turn it back on", Some("forever")),
+    ("Unmute", None),
+];
+
+/// Whether `key` names one of Zalo's own reactions, as opposed to typed text or an emoji.
+pub fn is_standard_reaction(key: &str) -> bool {
+    zalo_server::types::reaction_code(key).is_some()
+}
 
 #[cfg(test)]
 mod app_lock_tests {
@@ -940,5 +1394,222 @@ mod app_lock_tests {
         let parsed: DesktopSettings = serde_json::from_value(json).unwrap();
         assert!(!parsed.start_minimized);
         assert!(parsed.notification_sound);
+    }
+}
+
+/// The models against the core's own types: what it sends must arrive, and what is sent back must
+/// mean the same to it.
+#[cfg(test)]
+mod concealed_chats_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_pin_opens_and_only_what_is_hidden_is_concealed() {
+        let list = ConcealedList {
+            pin_md5: zalo_proto::md5_hex(b"0042").to_uppercase(),
+            chats: ["group:2".to_string()].into(),
+        };
+        let known = ConcealedChats::Known(list);
+        assert!(known.conceals("group:2") && !known.conceals("user:2"));
+        assert!(known.is_pin("0042") && known.is_pin(" 0042 "));
+        for other in ["", " ", "42", "00420"] {
+            assert!(!known.is_pin(other), "{other}");
+        }
+        // Nothing opens chats that came without a PIN.
+        assert!(!ConcealedChats::Known(Default::default()).is_pin(""));
+        assert!(ConcealedChats::Unknown.conceals("user:2") && !ConcealedChats::Unknown.is_pin("0042"));
+        assert!(!ConcealedChats::Unavailable.conceals("group:2"));
+
+        for chats in [known, ConcealedChats::Unknown, ConcealedChats::Unavailable] {
+            let sent = serde_json::to_string(&chats).unwrap();
+            assert_eq!(serde_json::from_str::<ConcealedChats>(&sent).unwrap(), chats, "{sent}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod core_contract_tests {
+    use super::*;
+    use serde_json::json;
+    use zalo_server::session::{labels, MuteOption};
+    use zalo_server::types as core;
+
+    /// `value` as the core serializes it, read into one of our models.
+    fn read<T: serde::de::DeserializeOwned>(value: impl Serialize) -> T {
+        serde_json::from_value(serde_json::to_value(value).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_label_list_survives_being_saved() {
+        let label = labels::to_app_label(&json!({
+            "id": 7, "text": "Work", "textKey": "LABEL_WORK", "color": "#f00", "emoji": "💼", "offset": 2,
+            "createTime": 1_700_000_000_000i64, "conversations": ["u111", "g222"],
+        }));
+        let mut list: LabelList = read(json!({ "version": 3, "lastUpdateTime": 1, "labels": [label] }));
+        assert_eq!(list.version, Some(3));
+        assert!(list.labels[0].has_thread("user", "111") && list.labels[0].has_thread("group", "222"));
+        assert!(!list.labels[0].has_thread("group", "111"), "a user and a group may share an id");
+
+        let (saved, version) = labels::parse_put_body(&serde_json::to_vec(&list).unwrap()).unwrap();
+        assert_eq!((serde_json::to_value(&saved).unwrap(), version), (json!([label]), Some(3)));
+
+        let chat = ThreadRef { kind: "user".into(), id: "333".into() };
+        list.labels[0].set_thread(&chat, true);
+        list.labels[0].set_thread(&chat, true);
+        assert_eq!(list.labels[0].threads.len(), 3);
+        list.labels[0].set_thread(&chat, false);
+        assert!(!list.labels[0].has_thread("user", "333"));
+    }
+
+    #[test]
+    fn every_quick_reaction_is_one_of_zalos() {
+        for (key, emoji) in QUICK_REACTIONS {
+            assert!(
+                core::REACTIONS.iter().any(|r| r.key == key && r.emoji == emoji),
+                "the core doesn't know {key} {emoji}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reaction_chip_knows_typed_text_from_zalos_reactions() {
+        let chip = |key: &str, emoji: &str| ReactionSummary {
+            key: key.to_string(),
+            emoji: emoji.to_string(),
+            ..Default::default()
+        };
+        let standard = core::REACTIONS.iter().find(|r| r.key == "kiss").unwrap();
+        assert!(!chip(standard.key, standard.emoji).is_custom());
+        assert!(chip("kiss", "kiss").is_custom(), "someone typed the word");
+        assert!(chip("🦆", "🦆").is_custom());
+    }
+
+    #[test]
+    fn every_mute_choice_is_accepted() {
+        for (label, duration) in MUTE_OPTIONS {
+            assert!(duration.is_none_or(|d| MuteOption::parse(d).is_some()), "{label}: {duration:?}");
+        }
+    }
+
+    #[test]
+    fn a_board_entry_keeps_its_kind_date_and_pin() {
+        let note: BoardNoteItem = read(core::BoardItem {
+            id: "1".into(),
+            kind: "note".into(),
+            title: "Lunch at noon".into(),
+            creator_id: "9".into(),
+            create_time: 1_700_000_000_000,
+            pinned: true,
+        });
+        assert_eq!((note.kind.as_str(), note.create_time, note.pinned), ("note", 1_700_000_000_000, true));
+    }
+
+    #[test]
+    fn history_sync_states_match_the_core() {
+        let status = |state, detail: &str, error: Option<&str>, counts| -> HistorySyncStatus {
+            read(core::HistorySyncStatus {
+                state,
+                progress: 40,
+                error: error.map(str::to_string),
+                detail: detail.into(),
+                expected_messages: Some(10),
+                counts,
+                log: vec!["one line".into()],
+            })
+        };
+        use core::SyncState::*;
+        for state in [WaitingForPhone, Downloading, Importing] {
+            assert!(status(state, "", None, None).is_running(), "{state:?}");
+        }
+        for state in [Idle, Done, Failed] {
+            assert!(!status(state, "", None, None).is_running(), "{state:?}");
+        }
+        let failed = status(Failed, "", Some("The phone did not confirm"), None);
+        assert!(failed.is_failed());
+        assert_eq!(failed.summary(), "The phone did not confirm");
+        assert_eq!((failed.fraction(), failed.log.len()), (0.4, 1));
+
+        let counts = core::HistorySyncCounts { imported: 12, conversations: 3, ..Default::default() };
+        assert_eq!(status(Done, "", None, Some(counts)).summary(), "Added 12 messages from 3 chats.");
+    }
+
+    #[test]
+    fn a_mention_that_cannot_be_placed_only_loses_its_highlight() {
+        let list: Vec<ChatMessage> = read(json!([
+            { "id": "a", "threadId": "1", "threadKind": "group", "ts": 1, "text": "@Đức hi",
+              "mentions": [{ "uid": "9", "pos": -1, "len": 3 }, { "uid": "8", "pos": 0, "len": 4 }] },
+            { "id": "b", "threadId": "1", "threadKind": "group", "ts": 2, "text": "hi" },
+        ]));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].mentions.iter().map(|m| m.uid.as_str()).collect::<Vec<_>>(), ["8"]);
+    }
+
+    #[test]
+    fn preferences_start_the_way_the_core_does() {
+        // Shown until the real ones are loaded, and once written back over them.
+        assert_eq!(
+            CorePrefs::default(),
+            CorePrefs { keep_recalled: false, read_receipts: true, send_typing: true }
+        );
+        let older: DesktopSettings = serde_json::from_value(json!({})).unwrap();
+        assert!(older.call_recording_beep, "recording must not be silent unless chosen");
+    }
+
+    fn attachment(kind: &str, href: &str) -> Attachment {
+        read(json!({ "kind": kind, "href": href }))
+    }
+
+    #[test]
+    fn a_video_is_played_and_not_shown_as_a_picture() {
+        for (kind, href) in [
+            ("video", "https://v.example/clip"),
+            ("video", "https://v.example/clip.mp4?token=a.jpg"),
+            ("gif", "https://v.example/dance.MP4#t=1"),
+        ] {
+            let clip = attachment(kind, href);
+            assert_eq!((clip.clip_url(), clip.display_image_url()), (Some(href), None), "{href}");
+        }
+        for (kind, href) in [("gif", "https://v.example/dance.gif?as=x.mp4"), ("photo", "https://v.example/a.mp4")] {
+            let picture = attachment(kind, href);
+            assert_eq!((picture.clip_url(), picture.display_image_url()), (None, Some(href)), "{href}");
+        }
+        let still = Attachment { thumb: Some("https://v.example/still.jpg".into()), ..attachment("video", "https://v.example/clip.mp4") };
+        assert_eq!(still.display_image_url(), Some("https://v.example/still.jpg"));
+        assert_eq!(attachment("video", "file:///clip.mp4").clip_url(), None);
+    }
+
+    #[test]
+    fn a_recalled_message_shows_what_the_core_kept_of_it() {
+        let recalled = json!({
+            "id": "m1", "threadId": "1", "threadKind": "user", "fromId": "1", "ts": 1,
+            "text": "Message recalled", "recalled": true,
+        });
+        let nothing_kept: ChatMessage = read(&recalled);
+        assert!(nothing_kept.kept_original().is_none() && nothing_kept.picture_url().is_none());
+
+        let mut photo = recalled;
+        photo["recalledAttachment"] = json!({ "kind": "photo", "href": "https://p.example/a.jpg" });
+        let photo: ChatMessage = read(photo);
+        assert_eq!(photo.picture_url(), Some("https://p.example/a.jpg"));
+        let original = photo.kept_original().unwrap();
+        assert!(!original.recalled && original.attachment.is_some());
+        assert_eq!(original.text, "", "not the note that it was recalled");
+    }
+
+    #[test]
+    fn a_poll_counts_votes_and_can_keep_them_to_itself() {
+        let option = |id: i64, votes: i64| json!({ "id": id, "text": "A", "votes": votes, "voted": id == 1 });
+        let mut poll: PollDetail = read(json!({
+            "pollId": 5, "totalVotes": 4, "allowMultiple": true, "myVotes": [1], "options": [option(1, 3), option(2, 1)],
+        }));
+        assert_eq!((poll.votes_label().as_str(), poll.share(&poll.options[0])), ("4 votes", 0.75));
+        assert_eq!(poll.choose(2), [1, 2]);
+        assert_eq!(poll.choose(1), [2]);
+        assert!(!poll.options[0].voted && poll.options[1].voted);
+        poll.allow_multiple = false;
+        assert_eq!(poll.choose(1), [1]);
+
+        poll.results_hidden = true;
+        assert_eq!((poll.votes_label().as_str(), poll.share(&poll.options[0])), ("Vote to see results", 0.0));
     }
 }

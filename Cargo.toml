@@ -40,12 +40,11 @@ mousiki = "0.2.1"
 openh264 = "0.9"
 symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mp3", "pcm", "wav", "ogg", "vorbis"] }
 
-# Native desktop OS integration (System tray, file dialogs, clipboard text/image, toast notifications, links, single-instance)
+# Native desktop OS integration (System tray, file dialogs, clipboard text/image, toast notifications, links)
 rfd = "0.15"
 arboard = "3.4"
 notify-rust = "4"
 open = "5"
-single-instance = "0.3"
 dirs = "5"
 
 # Serialization, crypto, backup, export, QR, images, logging
@@ -68,8 +67,10 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
 # System tray: tray-icon (Win32 / macOS). Linux uses ksni (pure-Rust StatusNotifierItem over
 # D-Bus) instead, so the Linux build needs no GTK / libappindicator.
+# single-instance: Linux has its own lock, which child processes don't inherit (daemon.rs).
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = "0.19"
+single-instance = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }
@@ -82,11 +83,14 @@ tar = { version = "0.4", default-features = false }
 winreg = "0.52"
 # Windows Hello for the app lock (UserConsentVerifier) + Media Foundation webcam capture for
 # video calls. The same `windows` / `raw-window-handle` versions GPUI already builds.
-windows = { version = "0.62", features = ["Foundation", "Security_Credentials_UI", "Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_WinRT"] }
+windows = { version = "0.62", features = ["Foundation", "Security_Credentials_UI", "Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Time", "Win32_System_WinRT"] }
 windows-future = "0.3"
 
 [target.'cfg(windows)'.build-dependencies]
 tauri-winres = "0.3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 opt-level = 3
