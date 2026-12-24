@@ -9,7 +9,6 @@ use std::time::Duration;
 use serde_json::Value;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
-use zalo_server::embedded::Body;
 
 use crate::backend::core_manager::{sanitize_filename, CoreManager};
 use crate::backend::settings_store::atomic_write_bytes;
@@ -17,8 +16,7 @@ use crate::backend::settings_store::atomic_write_bytes;
 const PAGE_LIMIT: usize = 200;
 const MAX_PAGES: usize = 100;
 
-/// Fetches all available messages for `(kind, id)` via `EmbeddedCore::request`,
-/// deduplicated and sorted chronologically ascending.
+/// Fetches all the messages that the core has of `(kind, id)`, each one once and the oldest first.
 pub async fn fetch_all_thread_messages(
     core_mgr: &CoreManager,
     kind: &str,
@@ -33,35 +31,22 @@ pub async fn fetch_all_thread_messages(
             Some(ts) => format!("/api/threads/{kind}/{id}/messages?limit={PAGE_LIMIT}&before={ts}"),
             None => format!("/api/threads/{kind}/{id}/messages?limit={PAGE_LIMIT}"),
         };
-        let res = core_mgr.request("GET", &path, None, Body::new()).await?;
-        if res.status != 200 {
-            let msg = String::from_utf8_lossy(&res.body);
-            return Err(format!(
-                "Failed to fetch messages for {kind}/{id} (HTTP {}): {msg}",
-                res.status
-            ));
+        let (status, body) = core_mgr.api("GET", &path, None).await?;
+        if status != 200 {
+            let msg = String::from_utf8_lossy(&body);
+            return Err(format!("Failed to fetch messages for {kind}/{id} (HTTP {status}): {msg}"));
         }
 
-        let val: Value = serde_json::from_slice(&res.body)
+        let val: Value = serde_json::from_slice(&body)
             .map_err(|e| format!("Invalid messages JSON from core: {e}"))?;
         let batch = val
             .get("messages")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        if batch.is_empty() {
-            break;
-        }
-
-        let mut added = 0usize;
-        let mut oldest_ts: Option<i64> = None;
+        let more = batch.len() >= PAGE_LIMIT;
+        let oldest = batch.iter().filter_map(|m| m.get("ts").and_then(Value::as_i64)).min();
         for m in batch {
-            if let Some(ts) = m.get("ts").and_then(Value::as_i64) {
-                oldest_ts = Some(match oldest_ts {
-                    Some(cur) => cur.min(ts),
-                    None => ts,
-                });
-            }
             let msg_id = m
                 .get("id")
                 .and_then(Value::as_str)
@@ -69,20 +54,19 @@ pub async fn fetch_all_thread_messages(
                 .unwrap_or_else(|| format!("anon-{}", all.len()));
             if seen.insert(msg_id) {
                 all.push(m);
-                added += 1;
             }
         }
 
-        if added == 0 {
+        let Some(oldest) = oldest.filter(|_| more) else {
+            break;
+        };
+        // More messages may be from the very moment of the oldest one here, and `before` excludes
+        // that. If they fill a whole page, there is no way to get at the rest of them.
+        let next = [oldest + 1, oldest].into_iter().find(|ts| before.is_none_or(|before| *ts < before));
+        if next.is_none() {
             break;
         }
-        match oldest_ts {
-            Some(ts) if before != Some(ts) => before = Some(ts),
-            _ => break,
-        }
-        if added < PAGE_LIMIT {
-            break;
-        }
+        before = next;
     }
 
     all.sort_by_key(|m| m.get("ts").and_then(Value::as_i64).unwrap_or(0));
@@ -113,6 +97,40 @@ pub fn format_utc_timestamp(ts_ms: i64) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
+/// Who wrote a message.
+fn sender_of(msg: &Value) -> &str {
+    if msg.get("isSelf").and_then(Value::as_bool).unwrap_or(false) {
+        return "You";
+    }
+    let field = |name: &str| msg.get(name).and_then(Value::as_str).filter(|s| !s.is_empty());
+    field("fromName").or(field("fromId")).unwrap_or("Unknown")
+}
+
+/// What a message says. `media_files` has the names of the exported files by message.
+fn content_of(msg: &Value, media_files: &HashMap<String, String>) -> String {
+    if msg.get("recalled").and_then(Value::as_bool).unwrap_or(false) {
+        return "[Message recalled]".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let text = msg.get("text").and_then(Value::as_str).unwrap_or("").trim();
+    if !text.is_empty() {
+        parts.push(text.to_string());
+    }
+    if let Some(att) = msg.get("attachment").filter(|att| !att.is_null()) {
+        let field = |name: &str| att.get(name).and_then(Value::as_str).filter(|s| !s.is_empty());
+        let kind = field("kind").unwrap_or("attachment");
+        let file = msg.get("id").and_then(Value::as_str).and_then(|id| media_files.get(id));
+        parts.push(match file.map(String::as_str).or(field("title")) {
+            Some(name) => format!("[{kind}: {name}]"),
+            None => format!("[{kind}]"),
+        });
+    }
+    if parts.is_empty() {
+        parts.push("[Empty message]".to_string());
+    }
+    parts.join(" ")
+}
+
 /// Renders a clean human-readable UTF-8 transcript for a list of messages.
 pub fn format_transcript_txt(
     thread_name: &str,
@@ -129,54 +147,8 @@ pub fn format_transcript_txt(
 
     for msg in messages {
         let ts = msg.get("ts").and_then(Value::as_i64).unwrap_or(0);
-        let time_str = format_utc_timestamp(ts);
-        let is_self = msg.get("isSelf").and_then(Value::as_bool).unwrap_or(false);
-        let sender = if is_self {
-            "You"
-        } else {
-            msg.get("fromName")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .or_else(|| msg.get("fromId").and_then(Value::as_str))
-                .unwrap_or("Unknown")
-        };
-
-        let recalled = msg
-            .get("recalled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let text = msg.get("text").and_then(Value::as_str).unwrap_or("").trim();
-
-        let mut parts: Vec<String> = Vec::new();
-        if recalled {
-            parts.push("[Message recalled]".to_string());
-        } else {
-            if !text.is_empty() {
-                parts.push(text.to_string());
-            }
-            if let Some(att) = msg.get("attachment") {
-                if !att.is_null() {
-                    let att_kind = att.get("kind").and_then(Value::as_str).unwrap_or("attachment");
-                    let title = att
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty());
-                    let msg_id = msg.get("id").and_then(Value::as_str).unwrap_or("");
-                    if let Some(local_path) = media_files.get(msg_id) {
-                        parts.push(format!("[{att_kind}: {local_path}]"));
-                    } else if let Some(t) = title {
-                        parts.push(format!("[{att_kind}: {t}]"));
-                    } else {
-                        parts.push(format!("[{att_kind}]"));
-                    }
-                }
-            }
-        }
-        if parts.is_empty() {
-            parts.push("[Empty message]".to_string());
-        }
-
-        out.push_str(&format!("[{time_str}] {sender}: {}\n", parts.join(" ")));
+        let (time_str, sender) = (format_utc_timestamp(ts), sender_of(msg));
+        out.push_str(&format!("[{time_str}] {sender}: {}\n", content_of(msg, media_files)));
     }
 
     out
@@ -225,6 +197,14 @@ pub fn build_export_zip(
     }
 
     Ok(cursor.into_inner())
+}
+
+/// Where the picture of an attachment can be downloaded, in the best quality there is.
+fn picture_url(att: &Value) -> Option<&str> {
+    ["href", "remoteHref", "thumb"]
+        .into_iter()
+        .filter_map(|field| att.get(field)?.as_str())
+        .find(|url| url.starts_with("https://") || url.starts_with("http://"))
 }
 
 fn extension_for_content_type(ct: &str) -> &'static str {
@@ -278,34 +258,12 @@ pub fn format_transcript_html(
         let ts = msg.get("ts").and_then(Value::as_i64).unwrap_or(0);
         let time_str = format_utc_timestamp(ts);
         let is_self = msg.get("isSelf").and_then(Value::as_bool).unwrap_or(false);
-        let sender = if is_self {
-            "You"
-        } else {
-            msg.get("fromName")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .or_else(|| msg.get("fromId").and_then(Value::as_str))
-                .unwrap_or("Unknown")
-        };
-        let recalled = msg
-            .get("recalled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let body = if recalled {
-            "[Message recalled]".to_string()
-        } else {
-            msg.get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        };
         let cls = if is_self { "msg self" } else { "msg" };
         html.push_str(&format!(
             "<div class=\"{cls}\"><div class=\"hdr\"><strong>{}</strong> · {}</div><div class=\"txt\">{}</div></div>",
-            escape_html(sender),
+            escape_html(sender_of(msg)),
             escape_html(&time_str),
-            escape_html(&body)
+            escape_html(&content_of(msg, &HashMap::new()))
         ));
     }
     html.push_str("</body></html>");
@@ -363,15 +321,9 @@ pub async fn export_chat(
                 if !matches!(att_kind, "photo" | "image" | "gif") {
                     continue;
                 }
-                let url = att
-                    .get("href")
-                    .or_else(|| att.get("remoteHref"))
-                    .or_else(|| att.get("thumb"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !(url.starts_with("https://") || url.starts_with("http://")) {
+                let Some(url) = picture_url(att) else {
                     continue;
-                }
+                };
                 if let Ok(resp) = client.get(url).send().await {
                     if resp.status().is_success() {
                         let ct = resp
@@ -412,6 +364,7 @@ pub async fn export_chat(
 mod tests {
     use super::*;
     use crate::backend::settings_store::SettingsStore;
+    use crate::backend::stand_in_core::StandInCore;
     use serde_json::json;
     use std::fs;
     use std::io::Read;
@@ -480,6 +433,71 @@ mod tests {
             .read_to_end(&mut photo_bytes)
             .unwrap();
         assert_eq!(photo_bytes, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+    }
+
+    #[test]
+    fn the_web_page_tells_of_attachments_too() {
+        let messages = [
+            json!({ "id": "1", "ts": 1, "fromName": "Lan", "text": "", "attachment": { "kind": "file", "title": "a<b.pdf" } }),
+            json!({ "id": "2", "ts": 2, "isSelf": true, "text": "Look", "attachment": { "kind": "photo", "title": null } }),
+            json!({ "id": "3", "ts": 3, "fromId": "7", "text": "gone", "recalled": true }),
+        ];
+        let html = format_transcript_html("Lan", "user", "1", &messages);
+        for text in [">[file: a&lt;b.pdf]<", ">Look [photo]<", ">[Message recalled]<", "<strong>7</strong>"] {
+            assert!(html.contains(text), "{text} in {html}");
+        }
+        assert!(!html.contains("gone"));
+    }
+
+    #[test]
+    fn a_picture_without_a_link_to_the_original_is_saved_from_its_preview() {
+        let preview = json!({ "href": null, "thumb": "https://cdn.example/small.jpg" });
+        assert_eq!(picture_url(&preview), Some("https://cdn.example/small.jpg"));
+        let uploading = json!({ "href": "C:\\photo.jpg", "thumb": "https://cdn.example/small.jpg" });
+        assert_eq!(picture_url(&uploading), Some("https://cdn.example/small.jpg"));
+        let both = json!({ "href": "https://cdn.example/big.jpg", "thumb": "https://cdn.example/small.jpg" });
+        assert_eq!(picture_url(&both), Some("https://cdn.example/big.jpg"));
+        assert_eq!(picture_url(&json!({ "href": "photo.jpg" })), None);
+    }
+
+    #[tokio::test]
+    async fn an_export_has_every_message_once() {
+        let dir = temp_dir("zalo-export-all");
+        let store = zalo_server::store::ChatStore::open(dir.join("zalo"));
+        // Five at a time in the same millisecond, as in an album, and the pages end between them.
+        const COUNT: i64 = 498;
+        for n in 0..COUNT {
+            let message = json!({ "id": format!("m{n:03}"), "threadId": "100", "threadKind": "user",
+                                  "ts": 1_700_000_000_000 + n / 5, "text": "hi" });
+            assert!(store.add_message(serde_json::from_value(message).unwrap()));
+        }
+        store.flush();
+        let core_mgr = CoreManager::new(dir.clone(), Arc::new(SettingsStore::open(&dir)));
+        core_mgr.start().unwrap();
+        let messages = fetch_all_thread_messages(&core_mgr, "user", "100").await.unwrap();
+        let mut ids: Vec<_> = messages.iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
+        ids.sort();
+        assert_eq!(ids, (0..COUNT).map(|n| format!("m{n:03}")).collect::<Vec<_>>());
+        assert!(messages.is_sorted_by_key(|m| m["ts"].as_i64()));
+        core_mgr.stop().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_chat_on_a_remote_server_can_be_exported() {
+        let dir = temp_dir("zalo-export-remote");
+        let server = StandInCore::start().await;
+        let settings = SettingsStore::open(&dir);
+        settings.save(server.settings()).unwrap();
+        let core_mgr = CoreManager::new(dir.clone(), Arc::new(settings));
+        // However many there are of the same moment, it comes to an end.
+        let page: Vec<_> = (0..PAGE_LIMIT).map(|n| json!({ "id": n.to_string(), "ts": 5, "text": "hi" })).collect();
+        server.reply("GET /api/threads/user/1/messages", 200, json!({ "messages": page }));
+        let path = dir.join("chat.json");
+        export_chat(&core_mgr, "user", "1", "Lan", "json", &path).await.unwrap();
+        let exported: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(exported["messages"].as_array().unwrap().len(), PAGE_LIMIT);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

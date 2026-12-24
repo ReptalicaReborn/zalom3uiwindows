@@ -7,12 +7,13 @@
 //! `settings`, `settings:<page>` (appearance, privacy, notifications, chats, extras, connection,
 //! account, developer), `modal:<name>` (contacts, forward, poll, sync, saved, lightbox, mute,
 //! delete, schedule, reminder), `lock`, `lock:pin`, `lock:hello`, `login`, `call:incoming`,
-//! `call:connected`.
+//! `call:connected`, `hidden:search` and `hidden:pin` (two chats are hidden behind the PIN 7193),
+//! `hidden:unknown`, `hidden:unavailable`.
 //! `ZALO_DEMO_SIZE=WxH` sets the window size (e.g. `420x760` for the narrow layout).
 
 use crate::models::{
-    ActiveCall, Attachment, ChatMessage, GroupLinkInfo, GroupMember, Person, Quote,
-    ReactionSummary, SessionStatus, ThreadRef, ThreadSummary, ThemeMode,
+    ActiveCall, Attachment, ChatMessage, ConcealedChats, ConcealedList, GroupLinkInfo, GroupMember,
+    Person, Quote, ReactionSummary, SessionStatus, ThreadRef, ThreadSummary, ThemeMode,
 };
 use crate::ui::{
     ActiveModal, ComposerPanel, ContactsTab, GroupLocks, GroupRole, HelloAvailability, SettingsPage,
@@ -165,6 +166,9 @@ pub fn populate(app: &mut ZaloApp, view: &str) {
     bank_last.otp = Some("482913".to_string());
     let hoa_last = msg(&hoa, "h1", ("hoa", "Hoa Lê"), false, 3000, "Gửi bạn ảnh hôm qua nè");
     let book_last = msg(&book, "k1", ("an", "An Phạm"), false, 9000, "Tháng này mình đọc 'Nhà giả kim' nhé");
+    let (quan, surprise) = (ThreadRef::new("user", "quan"), ThreadRef::new("group", "surprise"));
+    let quan_last = msg(&quan, "q1", ("quan", "Quân Phạm"), false, 20, "Tối nay gọi cho anh nhé");
+    let surprise_last = msg(&surprise, "s1", ("linh", "Linh Trần"), false, 80, "Đừng để Hoa biết nha 🤫");
 
     let mut threads = vec![
         thread("user", "linh", "Linh Trần", linh_msgs.last().cloned().unwrap(), 0),
@@ -175,15 +179,23 @@ pub fn populate(app: &mut ZaloApp, view: &str) {
         thread("group", "family", "Gia đình", family_last, 0),
         thread("user", "hoa", "Hoa Lê", hoa_last, 0),
         thread("group", "book", "CLB Đọc sách", book_last, 0),
+        thread("user", "quan", "Quân Phạm", quan_last, 1),
+        thread("group", "surprise", "Sinh nhật Hoa 🎂", surprise_last, 0),
     ];
     threads[0].pinned = true;
     threads[2].pinned = true;
     threads[5].muted_until = Some(now_ms() + 3_600_000);
     threads[3].is_official_account = true;
-    app.threads = threads;
-    for t in &app.threads {
-        app.no_more_history_threads.insert(t.key());
-    }
+    app.no_more_history_threads.extend(threads.iter().map(ThreadSummary::key));
+    app.concealed = match view {
+        "hidden:unknown" => ConcealedChats::Unknown,
+        "hidden:unavailable" => ConcealedChats::Unavailable,
+        _ => ConcealedChats::Known(ConcealedList {
+            pin_md5: zalo_proto::md5_hex(b"7193"),
+            chats: ["user:quan".to_string(), "group:surprise".to_string()].into(),
+        }),
+    };
+    app.set_threads(threads);
     app.messages_by_thread.insert(linh.key(), linh_msgs);
     app.messages_by_thread.insert(team.key(), team_msgs);
     app.friends = vec![
@@ -260,6 +272,11 @@ pub fn populate(app: &mut ZaloApp, view: &str) {
             app.search_open = true;
             app.search_query = "cà phê".to_string();
         }
+        "hidden:search" => {
+            app.search_open = true;
+            app.search_query = "7193".to_string();
+        }
+        "hidden:pin" => app.active_modal = Some(ActiveModal::HiddenChatPin(ThreadRef::new("user", "quan"))),
         "menu" => app.list_menu_open = true,
         "sheet" => app.thread_menu_open = Some(team.key()),
         "select" => {
@@ -330,6 +347,7 @@ pub fn populate(app: &mut ZaloApp, view: &str) {
                 outgoing: false,
                 peer_muted: false,
                 peer_camera_on: false,
+                rings_until: i64::MAX,
             });
         }
         "update" | "settings:update" => {
@@ -373,9 +391,12 @@ pub fn populate(app: &mut ZaloApp, view: &str) {
                 "forward" => ActiveModal::Forward { msg_ids: vec!["l5".to_string()] },
                 "poll" => ActiveModal::CreatePoll,
                 "sync" => {
-                    app.history_sync.state = "running".to_string();
-                    app.history_sync.imported = 420;
-                    app.history_sync.total = 1000;
+                    app.history_sync = crate::models::HistorySyncStatus {
+                        state: "importing".to_string(),
+                        progress: 42,
+                        detail: "Saved 420 of 1,000 messages".to_string(),
+                        ..Default::default()
+                    };
                     ActiveModal::HistorySync
                 }
                 "saved" => ActiveModal::SavedMessages,

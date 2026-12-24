@@ -140,6 +140,21 @@ fn format_clock_at(ts_ms: i64, offset: UtcOffset) -> String {
     format!("{h:02}:{m:02}")
 }
 
+/// `HH:MM`, with the date unless it's today.
+pub fn format_when(ts_ms: i64, now: i64) -> String {
+    format_when_at(ts_ms, now, &os_utc_offset_secs)
+}
+
+fn format_when_at(ts_ms: i64, now: i64, offset: UtcOffset) -> String {
+    let clock = format_clock_at(ts_ms, offset);
+    let day = local_day(ts_ms, offset);
+    if day == local_day(now, offset) {
+        return clock;
+    }
+    let (_, month, day) = civil_from_days(day);
+    format!("{day:02}/{month:02} {clock}")
+}
+
 /// Compact thread-list timestamp (`HH:MM`, `Yesterday`, or `DD/MM`).
 pub fn format_thread_time(ts_ms: i64, now: i64) -> String {
     format_thread_time_at(ts_ms, now, &os_utc_offset_secs)
@@ -277,86 +292,101 @@ pub fn sha256_hex(input: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// 16-bit wrapping RTP jitter buffer matching `zalom3ui`'s `JitterBuffer` contract (docs/call-audio.md).
+/// Puts the numbered sound packets of a call in order and hands out one per 20 ms, like the
+/// `JitterBuffer` of `zalom3ui` (docs/call-audio.md).
+///
+/// It first collects `target_frames` packets, so that small delays don't cause gaps.
 #[derive(Debug)]
 pub struct JitterBuffer {
     target_frames: usize,
     max_frames: usize,
-    started: bool,
-    next_seq: u16,
-    queue: BTreeMap<i32, Vec<u8>>,
-    base_seq: u16,
+    playing: bool,
+    /// The number of the packet to hand out next, counting on where the 16-bit ones start over.
+    next: i64,
+    packets: BTreeMap<i64, Vec<u8>>,
+    /// How often in a row nothing was left.
+    dry_pops: u32,
 }
 
 impl JitterBuffer {
-    pub fn new(target_frames: usize, max_frames: usize) -> Self {
-        Self {
-            target_frames: target_frames.max(1),
-            max_frames: max_frames.max(target_frames.max(1)),
-            started: false,
-            next_seq: 0,
-            queue: BTreeMap::new(),
-            base_seq: 0,
-        }
-    }
+    /// After a second without anything to play it starts over with whatever comes next. The sender
+    /// may have paused, or everything arrives later than before and would be too late forever.
+    const DRY_RESET: u32 = 50;
 
-    /// Signed 16-bit wrapping delta `a - b` in `-32768..=32767`.
-    fn seq_diff(a: u16, b: u16) -> i32 {
-        (a.wrapping_sub(b) as i16) as i32
+    pub fn new(target_frames: usize, max_frames: usize) -> Self {
+        let target_frames = target_frames.max(1);
+        Self {
+            target_frames,
+            max_frames: max_frames.max(target_frames),
+            playing: false,
+            next: 0,
+            packets: BTreeMap::new(),
+            dry_pops: 0,
+        }
     }
 
     pub fn push(&mut self, seq: u16, packet: Vec<u8>) {
-        if !self.started && self.queue.is_empty() {
-            self.base_seq = seq;
-            self.next_seq = seq;
+        if !self.playing && self.packets.is_empty() {
+            self.next = i64::from(seq);
         }
-        let delta = Self::seq_diff(seq, self.base_seq);
-        let next_delta = Self::seq_diff(self.next_seq, self.base_seq);
-        if self.started && delta < next_delta {
-            // Late packet already played past.
+        let at = self.next + i64::from(seq.wrapping_sub(self.next as u16) as i16);
+        let max_frames = self.max_frames as i64;
+        if self.playing && at < self.next {
+            // Its time has passed.
             return;
         }
-        self.queue.insert(delta, packet);
-        while self.queue.len() > self.max_frames {
-            if let Some((&oldest_key, _)) = self.queue.iter().next() {
-                self.queue.remove(&oldest_key);
-                let new_next = self.base_seq.wrapping_add((oldest_key + 1) as u16);
-                if Self::seq_diff(new_next, self.next_seq) > 0 {
-                    self.next_seq = new_next;
-                }
-            }
+        if self.playing && at - self.next > 3 * max_frames {
+            // The sender started over.
+            self.reset();
         }
-        if !self.started && self.queue.len() >= self.target_frames {
-            if let Some(&first_key) = self.queue.keys().next() {
-                self.next_seq = self.base_seq.wrapping_add(first_key as u16);
+        self.packets.entry(at).or_insert(packet);
+        if !self.playing {
+            self.packets.retain(|other, _| (other - at).abs() <= max_frames);
+            if let Some((&first, _)) = self.packets.first_key_value() {
+                self.next = first;
             }
-            self.started = true;
+            self.playing = self.packets.len() >= self.target_frames;
         }
     }
 
-    /// Pops the next in-order Opus packet, or `None` for packet-loss concealment (PLC) once started.
+    /// Whether [`pop`](Self::pop) hands out packets, and `None` stands for a lost one.
+    pub fn is_playing(&self) -> bool {
+        self.playing
+    }
+
+    /// The next packet in order, or `None` if it didn't arrive or while collecting.
     pub fn pop(&mut self) -> Option<Vec<u8>> {
-        if !self.started {
+        if !self.playing {
             return None;
         }
-        let key = Self::seq_diff(self.next_seq, self.base_seq);
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.queue.remove(&key)
+        if self.packets.len() > self.max_frames {
+            // Too far behind: go on with the newest ones.
+            if let Some(&start) = self.packets.keys().nth(self.packets.len() - self.target_frames) {
+                self.packets = self.packets.split_off(&start);
+                self.next = start;
+            }
+        }
+        let packet = self.packets.remove(&self.next);
+        self.next += 1;
+        self.dry_pops = if self.packets.is_empty() { self.dry_pops + 1 } else { 0 };
+        if self.dry_pops >= Self::DRY_RESET {
+            self.reset();
+        }
+        packet
     }
 
     pub fn reset(&mut self) {
-        self.started = false;
-        self.next_seq = 0;
-        self.base_seq = 0;
-        self.queue.clear();
+        self.playing = false;
+        self.dry_pops = 0;
+        self.packets.clear();
     }
 
     pub fn len(&self) -> usize {
-        self.queue.len()
+        self.packets.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.packets.is_empty()
     }
 }
 
@@ -666,11 +696,23 @@ pub fn extract_http_urls(text: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
+/// The `@name` or `/shortcut` that is being typed at the end of `text`: where it starts, and what
+/// follows the `marker`. In addresses, dates and links the marker doesn't start a word.
+pub fn typed_token(text: &str, marker: char) -> Option<(usize, &str)> {
+    let start = text.rfind(marker)?;
+    let token = &text[start + marker.len_utf8()..];
+    let starts_a_word = text[..start].chars().next_back().is_none_or(char::is_whitespace);
+    (starts_a_word && !token.starts_with(char::is_whitespace) && !token.contains('\n')).then_some((start, token))
+}
+
 /// Computes Zalo wire-format UTF-16 mentions `(uid, pos_utf16, len_utf16)` for every `(uid, name)`
 /// selected from the `@mention` picker that still appears as `@<name>` in `text`.
 pub fn compute_utf16_mentions(text: &str, picked: &[(String, String)]) -> Vec<(String, usize, usize)> {
     let mut out = Vec::new();
     let mut used: Vec<(usize, usize)> = Vec::new();
+    // The longest names first: "@An" is also the start of "@An Nguyễn".
+    let mut picked: Vec<_> = picked.iter().collect();
+    picked.sort_by_key(|(_, name)| std::cmp::Reverse(name.len()));
     for (uid, name) in picked {
         if uid.is_empty() || name.is_empty() {
             continue;
@@ -682,7 +724,7 @@ pub fn compute_utf16_mentions(text: &str, picked: &[(String, String)]) -> Vec<(S
             let byte_end = byte_start + needle.len();
             search_from = byte_end;
             let overlaps = used.iter().any(|&(s, e)| byte_start < e && byte_end > s);
-            if overlaps {
+            if overlaps || text[byte_end..].starts_with(char::is_alphanumeric) {
                 continue;
             }
             used.push((byte_start, byte_end));
@@ -755,6 +797,73 @@ mod tests {
     }
 
     #[test]
+    fn a_call_is_heard_again_after_a_gap() {
+        let mut jb = JitterBuffer::new(3, 25);
+        let sound = |n: u16| n.to_be_bytes().to_vec();
+        let heard = |jb: &mut JitterBuffer, arrived: std::ops::Range<u16>| {
+            arrived
+                .filter_map(|n| {
+                    jb.push(n, sound(n));
+                    jb.pop()
+                })
+                .count()
+        };
+        assert!(heard(&mut jb, 0..100) > 90);
+
+        // The sender stops for two seconds and goes on counting where it was.
+        for _ in 0..100 {
+            jb.pop();
+        }
+        assert!(!jb.is_playing());
+        assert!(heard(&mut jb, 100..200) > 90);
+
+        // From here on everything takes 200 ms longer.
+        for _ in 0..10 {
+            jb.pop();
+        }
+        assert!(heard(&mut jb, 200..400) > 140);
+
+        // A burst doesn't delay the sound for the rest of the call.
+        for n in 400..440 {
+            jb.push(n, sound(n));
+        }
+        assert_eq!(jb.pop(), Some(sound(437)));
+
+        // Another stream.
+        jb.push(9000, sound(9000));
+        assert!(!jb.is_playing() && jb.pop().is_none());
+        jb.push(9002, sound(9002));
+        jb.push(9001, sound(9001));
+        assert_eq!((jb.pop(), jb.pop(), jb.pop()), (Some(sound(9000)), Some(sound(9001)), Some(sound(9002))));
+    }
+
+    #[test]
+    fn a_long_call_has_no_gap_where_the_numbers_start_over() {
+        let mut jb = JitterBuffer::new(3, 25);
+        let mut next = 0;
+        for n in 0..70_000u32 {
+            jb.push(n as u16, n.to_be_bytes().to_vec());
+            if let Some(packet) = jb.pop() {
+                assert_eq!(packet, u32::to_be_bytes(next));
+                next += 1;
+            }
+        }
+        assert_eq!(next, 70_000 - 2);
+    }
+
+    #[test]
+    fn a_mention_is_not_taken_for_a_shorter_name() {
+        let pick = |uid: &str, name: &str| (uid.to_string(), name.to_string());
+        let picked = [pick("1", "An"), pick("2", "An Nguyễn")];
+        assert_eq!(
+            compute_utf16_mentions("@An Nguyễn hỏi @An", &picked),
+            [("2".to_string(), 0, 10), ("1".to_string(), 15, 3)]
+        );
+        // The rest of a mention that was edited is no mention.
+        assert_eq!(compute_utf16_mentions("@Anh ơi", &picked), []);
+    }
+
+    #[test]
     fn bubble_grouping_respects_5min_window_and_sender() {
         let base = 1_700_000_000_000i64;
         let msgs = vec![
@@ -786,6 +895,9 @@ mod tests {
         assert_eq!(format_day_divider_at(ts - 6 * hour, ts, &vn), "Yesterday");
         assert_eq!(format_thread_time_at(ts, ts + 72 * hour, &vn), "15/11");
         assert_eq!(format_day_divider_at(ts, ts + 72 * hour, &vn), "15/11/2023");
+
+        assert_eq!(format_when_at(ts + hour, ts, &vn), "06:13");
+        assert_eq!(format_when_at(ts + 24 * hour, ts, &vn), "16/11 05:13");
     }
 
     #[test]
@@ -990,6 +1102,19 @@ mod tests {
         assert_eq!(urls[1].2, "http://foo.bar/baz");
         assert_eq!(&text[urls[0].0..urls[0].1], "https://example.com/a(b)");
         assert_eq!(&text[urls[1].0..urls[1].1], "http://foo.bar/baz");
+    }
+
+    #[test]
+    fn finds_the_name_or_shortcut_being_typed() {
+        assert_eq!(typed_token("@", '@'), Some((0, "")));
+        assert_eq!(typed_token("Chào @Đức A", '@'), Some((6, "Đức A")), "names have spaces");
+        assert_eq!(typed_token("ok\n/dc", '/'), Some((3, "dc")));
+        for text in ["", "hi", "an@example", "@ An", "@An\nhi"] {
+            assert_eq!(typed_token(text, '@'), None, "{text}");
+        }
+        for text in ["1/2", "https://example.com/a", "/ dc"] {
+            assert_eq!(typed_token(text, '/'), None, "{text}");
+        }
     }
 
     #[test]

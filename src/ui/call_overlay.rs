@@ -26,7 +26,7 @@ use crate::ui::icons::{
 use crate::ui::motion::{self, Enter, Motion};
 use crate::ui::theme::{elevation_shadow, hex, Color, M3Palette};
 use crate::ui::typography as ty;
-use crate::ui::widgets::{avatar, col, filled_icon_button, m3_select, row};
+use crate::ui::widgets::{avatar, col, device_select, filled_icon_button, row};
 use crate::ui::{Message, ZaloApp};
 use crate::utils::{format_duration_secs, now_ms};
 
@@ -96,9 +96,7 @@ pub fn view_call_overlay(
     };
 
     let avatar_url = app
-        .threads
-        .iter()
-        .find(|th| th.id == call.caller_id)
+        .thread("user", &call.caller_id)
         .map(|th| th.avatar.clone())
         .unwrap_or_default();
     let avatar_key = format!("user:{}", call.caller_id);
@@ -368,7 +366,7 @@ pub fn view_call_overlay(
                 "Microphone",
                 "Default mic",
                 &app.input_devices,
-                app.selected_input_device.as_deref(),
+                app.settings.input_device.as_deref(),
                 Message::SelectInputDevice,
                 &p,
                 cx,
@@ -378,7 +376,7 @@ pub fn view_call_overlay(
                 "Speaker",
                 "Default speaker",
                 &app.output_devices,
-                app.selected_output_device.as_deref(),
+                app.settings.output_device.as_deref(),
                 Message::SelectOutputDevice,
                 &p,
                 cx,
@@ -513,30 +511,19 @@ fn badge(icon: Option<(&'static str, Color)>, text: &str, fg: Color, bg: Color) 
 fn device_picker(
     id: &'static str,
     label: &'static str,
-    placeholder: &'static str,
+    default: &'static str,
     devices: &[String],
     selected: Option<&str>,
-    on_select: fn(String) -> Message,
+    choose: fn(Option<String>) -> Message,
     p: &M3Palette,
     cx: &Context<ZaloApp>,
 ) -> Div {
-    let options: Vec<(SharedString, Message)> = devices
-        .iter()
-        .map(|d| (SharedString::from(d.clone()), on_select(d.clone())))
-        .collect();
     col()
         .w(px(200.0))
         .flex_none()
         .gap(px(4.0))
         .child(ty::label_medium(label).text_color(p.on_surface_variant))
-        .child(m3_select(
-            id,
-            placeholder,
-            selected.map(|s| SharedString::from(s.to_string())),
-            options,
-            p,
-            cx,
-        ))
+        .child(device_select(id, default, devices, selected, choose, p, cx))
 }
 
 // ============================================================================

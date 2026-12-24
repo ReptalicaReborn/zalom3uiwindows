@@ -27,7 +27,7 @@ use gpui_kit::{
     Transformation, Window,
 };
 
-use crate::models::{DeliveryState, ThreadSummary};
+use crate::models::{ConcealedChats, DeliveryState, ThreadSummary};
 use crate::ui::icons::{
     delivery_icon_svg, svg_icon, svg_raw, ICON_BACK, ICON_CAMPAIGN,
     ICON_CHAT, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_DELETE, ICON_DRAFTS, ICON_EDIT, ICON_EYE_OFF,
@@ -41,7 +41,7 @@ use crate::ui::typography::{self as ty, BOLD, MEDIUM, SEMIBOLD};
 use crate::ui::widgets::{
     avatar, bare_input, bottom_sheet, button, col, connected_button_group, count_badge, divider,
     dropdown_menu, empty_state, fab, filter_chip, hscroll_area, icon_button, pressable, row,
-    section_header, sheet_action_row, spacer, ButtonKind,
+    loading_indicator, section_header, sheet_action_row, spacer, ButtonKind,
 };
 use crate::ui::{ContactsTab, Message, ThreadFilter, ZaloApp};
 use crate::utils::{fold_for_search, format_thread_time, now_ms};
@@ -62,6 +62,8 @@ pub fn list_pane_width(window_width: f32) -> f32 {
 enum BannerKind {
     Disconnected,
     Paused,
+    /// The chats that the user hid in Zalo are among the others.
+    HiddenChatsShown,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,6 +82,10 @@ enum Item {
     Switch { kind: SwitchKind, label: String, hint: &'static str, expanded: bool },
     Header(&'static str),
     Thread(usize),
+    /// One of `concealed_threads`.
+    Concealed(usize),
+    /// Which chats may be listed isn't known yet.
+    Loading,
     Contact(usize),
     Hit(usize),
     Empty { title: &'static str, subtitle: &'static str, action: Option<(&'static str, Message)> },
@@ -135,12 +141,22 @@ fn build_chat_items(app: &ZaloApp) -> Vec<Item> {
     } else if app.status.is_paused() {
         items.push(Item::Banner(BannerKind::Paused));
     }
+    match app.concealed {
+        ConcealedChats::Unknown => {
+            items.push(Item::Loading);
+            return items;
+        }
+        ConcealedChats::Unavailable if !app.settings.hidden_chats_notice_read => {
+            items.push(Item::Banner(BannerKind::HiddenChatsShown));
+        }
+        _ => {}
+    }
 
     let friend_ids: HashSet<&str> = app.friends.iter().map(|f| f.id.as_str()).collect();
     let active_label = app
         .active_label_id
         .and_then(|id| app.labels.iter().find(|l| l.id == id));
-    let matches_filters = |t: &ThreadSummary, key: &String| -> bool {
+    let matches_filters = |t: &ThreadSummary| -> bool {
         match app.filter {
             ThreadFilter::All => {}
             ThreadFilter::Unread => {
@@ -154,12 +170,7 @@ fn build_chat_items(app: &ZaloApp) -> Vec<Item> {
                 }
             }
         }
-        if let Some(lbl) = active_label {
-            if !lbl.conversations.contains(&t.id) && !lbl.conversations.contains(key) {
-                return false;
-            }
-        }
-        true
+        active_label.is_none_or(|lbl| lbl.has_thread(&t.kind, &t.id))
     };
 
     let mut pinned = Vec::new();
@@ -186,7 +197,7 @@ fn build_chat_items(app: &ZaloApp) -> Vec<Item> {
         if !is_hidden && !is_request && t.unread > 0 {
             unread_chats += 1;
         }
-        if !matches_filters(t, &key) {
+        if !matches_filters(t) {
             continue;
         }
         if is_hidden {
@@ -296,6 +307,12 @@ fn build_chat_items(app: &ZaloApp) -> Vec<Item> {
 
 fn build_search_items(app: &ZaloApp, q_folded: &str) -> Vec<Item> {
     let mut items = Vec::new();
+    if app.hidden_chats_listed() && !app.concealed_threads.is_empty() {
+        items.push(Item::Header("Hidden chats"));
+        items.extend((0..app.concealed_threads.len()).map(Item::Concealed));
+        items.push(Item::Footer);
+        return items;
+    }
     let chat_hits: Vec<usize> = app
         .threads
         .iter()
@@ -540,7 +557,8 @@ pub fn view_thread_list(
     );
     if sheet.should_render() {
         let key = app.thread_menu_open.clone().or_else(|| last_key.read(cx).clone());
-        if let Some(thread) = key.and_then(|k| app.threads.iter().find(|t| t.key() == k)) {
+        let thread = key.as_deref().and_then(|k| k.split_once(':')).and_then(|(kind, id)| app.thread(kind, id));
+        if let Some(thread) = thread {
             pane = pane.child(thread_actions_sheet(app, thread, &p, sheet.progress, cx));
         }
     }
@@ -653,7 +671,12 @@ fn medium_top_bar(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> Di
         .child(icon_button(
             "tl-search",
             ICON_SEARCH,
-            p.on_surface_variant,
+            // Red, as in Zalo, when something new is in a hidden chat: typing the PIN there shows it.
+            if app.concealed_threads.iter().any(|t| t.unread > 0) && app.concealed != ConcealedChats::Unknown {
+                p.error
+            } else {
+                p.on_surface_variant
+            },
             p,
             Message::ToggleGlobalSearch,
             cx,
@@ -733,6 +756,7 @@ fn render_item(
     match item {
         Item::Banner(kind) => match kind {
             BannerKind::Disconnected => status_banner(
+                ICON_WIFI_OFF,
                 "Can't reach Zalo. Reconnecting…",
                 "Reconnect",
                 Message::RetryConnection,
@@ -742,9 +766,24 @@ fn render_item(
                 cx,
             ),
             BannerKind::Paused => status_banner(
+                ICON_WIFI_OFF,
                 "Listener paused. New messages won't arrive.",
                 "Resume",
                 Message::ResumeListener,
+                p.surface_container_high,
+                p.on_surface,
+                p,
+                cx,
+            ),
+            BannerKind::HiddenChatsShown => status_banner(
+                ICON_VISIBILITY,
+                if app.settings.server.on_device {
+                    "Zalo didn't say which chats you hid, so they may show up here."
+                } else {
+                    "With a remote server, chats you hid in Zalo show up here."
+                },
+                "Got it",
+                Message::DismissHiddenChatsNotice,
                 p.surface_container_high,
                 p.on_surface,
                 p,
@@ -761,6 +800,17 @@ fn render_item(
             Some(t) => thread_row(app, env, t, ix, cx),
             None => div().into_any_element(),
         },
+        Item::Concealed(idx) => match app.concealed_threads.get(*idx) {
+            Some(t) => thread_row(app, env, t, ix, cx),
+            None => div().into_any_element(),
+        },
+        Item::Loading => div()
+            .w_full()
+            .py(px(48.0))
+            .flex()
+            .justify_center()
+            .child(loading_indicator("tl-loading", 48.0, p))
+            .into_any_element(),
         Item::Contact(idx) => match app.friends.get(*idx) {
             Some(f) => contact_row(app, env, f.id.clone(), f.name.clone(), f.avatar.clone(), cx),
             None => div().into_any_element(),
@@ -787,7 +837,9 @@ fn render_item(
 }
 
 /// `StatusBanner`: a tinted card with an icon, text and a text button.
+#[allow(clippy::too_many_arguments)]
 fn status_banner(
+    icon: &'static str,
     label: &'static str,
     action: &'static str,
     message: Message,
@@ -809,7 +861,7 @@ fn status_banner(
                 .py(px(8.0))
                 .rounded(px(12.0))
                 .bg(bg)
-                .child(svg_icon(ICON_WIFI_OFF, 20.0, fg))
+                .child(svg_icon(icon, 20.0, fg))
                 .child(
                     div()
                         .flex_1()
@@ -933,16 +985,16 @@ fn switch_row(
 }
 
 fn display_name(app: &ZaloApp, thread: &ThreadSummary) -> String {
-    if app.settings.hide_names {
-        if thread.kind == "group" {
-            "Group chat".to_string()
-        } else {
-            "Contact".to_string()
-        }
-    } else if thread.name.is_empty() {
-        thread.id.clone()
-    } else {
-        thread.name.clone()
+    let name = if thread.name.is_empty() { &thread.id } else { &thread.name };
+    shown_name(app, &thread.kind, name)
+}
+
+/// The name of a chat, unless names are hidden.
+fn shown_name(app: &ZaloApp, kind: &str, name: &str) -> String {
+    match kind {
+        _ if !app.settings.hide_names => name.to_string(),
+        "group" => "Group chat".to_string(),
+        _ => "Contact".to_string(),
     }
 }
 
@@ -1023,7 +1075,7 @@ fn thread_row(
             .text_color(p.on_surface_variant)
             .into_any_element()
     } else if let Some((who, _)) = typing {
-        let label = if is_group && !who.is_empty() {
+        let label = if is_group && !who.is_empty() && !app.settings.hide_names {
             format!("{who} is typing…")
         } else {
             "typing…".to_string()
@@ -1081,7 +1133,7 @@ fn thread_row(
             body
         } else if msg.is_self {
             format!("You: {body}")
-        } else if !msg.from_name.is_empty() {
+        } else if !msg.from_name.is_empty() && !app.settings.hide_names {
             format!("{}: {body}", msg.from_name)
         } else {
             body
@@ -1236,7 +1288,7 @@ fn contact_row(
             p,
         ))
         .child(
-            ty::body_large(name)
+            ty::body_large(shown_name(app, "user", &name))
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
@@ -1262,6 +1314,7 @@ fn hit_row(
     } else {
         hit.thread_id.clone()
     };
+    let title = shown_name(app, &hit.thread_kind, &title);
     let avatar_img = thread.and_then(|t| app.image(&t.avatar));
     let snippet: AnyElement = if app.settings.hide_previews {
         ty::body_medium("Message hidden")
@@ -1460,7 +1513,7 @@ fn thread_actions_sheet(
             "Unmute",
             false,
             p,
-            Message::MuteThread { tref: tref.clone(), duration: "off".to_string() },
+            Message::MuteThread { tref: tref.clone(), duration: None },
             cx,
         )
     } else {

@@ -7,18 +7,23 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::watch;
 use zalo_server::embedded::{Body, EmbeddedConfig, EmbeddedCore, EmbeddedResponse};
 
 use crate::backend::settings_store::SettingsStore;
+use crate::models::ServerSettings;
 
 const MAX_LOG_LINES: usize = 500;
+
+/// How long a request may take that sends a whole file or works through all that is stored.
+pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// DTO returned by `core_request` and `core_request_file` IPC commands.
 #[derive(Debug, Clone, Serialize)]
@@ -46,6 +51,9 @@ pub struct CoreManager {
     temp_dir: PathBuf,
     settings: Arc<SettingsStore>,
     core: RwLock<Option<Arc<EmbeddedCore>>>,
+    /// Held while the core starts or stops, so that two of them never share the data folder.
+    lifecycle: Mutex<()>,
+    remote_http: OnceLock<reqwest::Client>,
     logs: Mutex<VecDeque<String>>,
     generation: AtomicU64,
     gen_tx: watch::Sender<u64>,
@@ -64,6 +72,8 @@ impl CoreManager {
             temp_dir,
             settings,
             core: RwLock::new(None),
+            lifecycle: Mutex::new(()),
+            remote_http: OnceLock::new(),
             logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             generation: AtomicU64::new(0),
             gen_tx,
@@ -117,11 +127,25 @@ impl CoreManager {
         self.core.read().ok().and_then(|g| g.clone())
     }
 
-    /// Starts the in-process `EmbeddedCore` if not already running.
+    fn lock_lifecycle(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lifecycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Starts the in-process `EmbeddedCore` if not already running, and returns whether it runs.
+    /// It doesn't while the settings name a remote server: Zalo allows an account one web login, so
+    /// the two would keep signing each other out.
     /// Must be called inside a Tokio runtime.
     pub fn start(&self) -> Result<bool, String> {
+        let _lifecycle = self.lock_lifecycle();
+        self.start_locked()
+    }
+
+    fn start_locked(&self) -> Result<bool, String> {
         if self.current().is_some() {
             return Ok(true);
+        }
+        if !self.settings.desktop_settings().server.on_device {
+            return Ok(false);
         }
         fs::create_dir_all(&self.data_dir)
             .map_err(|e| format!("Failed to create data_dir {}: {e}", self.data_dir.display()))?;
@@ -141,9 +165,6 @@ impl CoreManager {
                 .core
                 .write()
                 .map_err(|_| "Core lock poisoned".to_string())?;
-            if let Some(existing) = guard.take() {
-                existing.shutdown();
-            }
             *guard = Some(core);
         }
 
@@ -155,6 +176,11 @@ impl CoreManager {
 
     /// Stops and flushes the running `EmbeddedCore`, if any.
     pub fn stop(&self) -> Result<(), String> {
+        let _lifecycle = self.lock_lifecycle();
+        self.stop_locked()
+    }
+
+    fn stop_locked(&self) -> Result<(), String> {
         let prev = {
             let mut guard = self
                 .core
@@ -175,8 +201,90 @@ impl CoreManager {
     /// Cleanly stops and starts the `EmbeddedCore`.
     pub fn restart(&self) -> Result<bool, String> {
         self.log_line("Restarting EmbeddedCore...");
-        self.stop()?;
-        self.start()
+        self.with_core_stopped(|| Ok(()))?;
+        Ok(self.current().is_some())
+    }
+
+    /// Has the core run or not, whichever the settings ask for, and returns whether it runs.
+    pub fn follow_settings(&self) -> Result<bool, String> {
+        let _lifecycle = self.lock_lifecycle();
+        if !self.settings.desktop_settings().server.on_device {
+            self.stop_locked()?;
+        }
+        self.start_locked()
+    }
+
+    /// Runs `work` while no core has the data folder in use. Whatever comes of it, a core runs
+    /// again afterwards if the settings ask for one.
+    pub fn with_core_stopped<T>(&self, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let _lifecycle = self.lock_lifecycle();
+        self.stop_locked()?;
+        let done = work();
+        let started = self.start_locked();
+        let done = done?;
+        started?;
+        Ok(done)
+    }
+
+    /// Sends an API request to the core the settings name, the one in this process or a remote
+    /// server's, and returns the status and body of the answer.
+    pub async fn api(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<Value>,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let settings = self.settings.desktop_settings();
+        self.api_on(&settings.server, method, path_and_query, body).await
+    }
+
+    pub async fn api_on(
+        &self,
+        server: &ServerSettings,
+        method: &str,
+        path_and_query: &str,
+        body: Option<Value>,
+    ) -> Result<(u16, Vec<u8>), String> {
+        if server.on_device {
+            let (content_type, body) = match body {
+                Some(json) => (Some("application/json"), Body::from(json.to_string().into_bytes())),
+                None => (None, Body::new()),
+            };
+            let res = self.request(method, path_and_query, content_type, body).await?;
+            return Ok((res.status, res.body.to_vec()));
+        }
+        let url = server.url(path_and_query)?;
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|e| format!("Invalid HTTP method '{method}': {e}"))?;
+        let mut req = self.remote_http().request(method, &url);
+        if let Some(token) = server.bearer() {
+            req = req.bearer_auth(token);
+        }
+        if let Some(json) = body {
+            req = req.json(&json);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Request to {url} failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Failed to read response from {url}: {e}"))?;
+        Ok((status, bytes.to_vec()))
+    }
+
+    /// The HTTP client for a remote server. An answer may take a while: a call is placed or
+    /// answered within one request.
+    pub fn remote_http(&self) -> &reqwest::Client {
+        self.remote_http.get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(60))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
     }
 
     /// Dispatches an API request directly through `EmbeddedCore::request`.
@@ -342,6 +450,7 @@ pub fn sanitize_filename(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::stand_in_core::StandInCore;
 
     #[test]
     fn parses_portal_and_gnome_accent_colors() {
@@ -410,6 +519,73 @@ mod tests {
         mgr.stop().unwrap();
         assert!(mgr.current().is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_one_core_runs_and_none_next_to_a_remote_server() {
+        let dir = temp_dir("zalo-core-one");
+        let settings = Arc::new(SettingsStore::open(&dir));
+        let mgr = Arc::new(CoreManager::new(dir.clone(), Arc::clone(&settings)));
+        let starts: Vec<_> = (0..4)
+            .map(|_| {
+                let mgr = Arc::clone(&mgr);
+                tokio::task::spawn_blocking(move || mgr.start())
+            })
+            .collect();
+        for start in starts {
+            assert!(start.await.unwrap().unwrap());
+        }
+        assert_eq!(mgr.get_startup_log().matches("Starting EmbeddedCore").count(), 1);
+
+        mgr.stop().unwrap();
+        settings.save(serde_json::json!({ "server": { "onDevice": false } })).unwrap();
+        assert_eq!(mgr.start(), Ok(false));
+        assert!(mgr.current().is_none());
+        assert_eq!(mgr.restart(), Ok(false));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_core_runs_again_whatever_was_done_while_it_was_stopped() {
+        let dir = temp_dir("zalo-core-stopped");
+        let mgr = CoreManager::new(dir.clone(), Arc::new(SettingsStore::open(&dir)));
+        assert!(mgr.start().unwrap());
+        let stopped = || mgr.current().is_none();
+        assert_eq!(mgr.with_core_stopped(|| Ok(stopped())), Ok(true));
+        assert!(!stopped());
+        assert_eq!(mgr.with_core_stopped(|| Err::<(), _>("disk full".to_string())), Err("disk full".to_string()));
+        assert!(!stopped());
+
+        // The settings may be others by then.
+        let remote = serde_json::json!({ "server": { "onDevice": false } });
+        mgr.with_core_stopped(|| mgr.settings().save(remote)).unwrap();
+        assert!(stopped());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn requests_go_to_the_core_the_settings_name() {
+        let dir = temp_dir("zalo-core-api");
+        let server = StandInCore::start().await;
+        server.reply("PUT /api/prefs", 200, serde_json::json!({ "sendTyping": true }));
+        let mgr = CoreManager::new(dir.clone(), Arc::new(SettingsStore::open(&dir)));
+        assert_eq!(mgr.follow_settings(), Ok(true));
+        assert_eq!(mgr.api("GET", "/api/status", None).await.unwrap().0, 200);
+
+        mgr.settings().save(server.settings()).unwrap();
+        assert_eq!(mgr.follow_settings(), Ok(false));
+        assert!(mgr.current().is_none());
+        let body = serde_json::json!({ "sendTyping": true });
+        let (status, answer) = mgr.api("PUT", "/api/prefs?x=1", Some(body.clone())).await.unwrap();
+        assert_eq!((status, answer), (200, body.to_string().into_bytes()));
+        let asked = &server.calls("PUT /api/prefs")[0];
+        assert_eq!((asked.query.as_str(), &asked.body), ("x=1", &body));
+
+        mgr.settings().save(serde_json::json!({ "server": { "onDevice": true } })).unwrap();
+        assert_eq!(mgr.follow_settings(), Ok(true));
+        mgr.stop().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

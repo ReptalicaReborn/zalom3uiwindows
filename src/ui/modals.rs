@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, img, px, Animation, AnimationExt as _, AnyElement, Context, Div, ElementId, ImageSource,
     InteractiveElement as _, IntoElement, StatefulInteractiveElement as _, ObjectFit, ParentElement as _, SharedString,
@@ -26,7 +27,7 @@ use crate::ui::widgets::{
     scroll_area, ButtonKind,
 };
 use crate::ui::{ActiveModal, ContactsTab, HelloPurpose, InputOptions, Message, ZaloApp};
-use crate::utils::format_clock;
+use crate::utils::{format_when, now_ms};
 
 fn sid(s: impl Into<String>) -> SharedString {
     SharedString::from(s.into())
@@ -153,6 +154,8 @@ fn check_box(checked: bool, p: &M3Palette) -> Div {
 // App lock
 // ============================================================================
 
+pub const APP_LOCK_PIN_INPUT_ID: &str = "app-lock-pin";
+
 /// The app lock screen: PIN entry, Windows Hello, or both.
 pub fn view_app_lock(
     app: &ZaloApp,
@@ -221,7 +224,7 @@ pub fn view_app_lock(
     }
 
     let input = app.text_input(
-        "app-lock-pin",
+        APP_LOCK_PIN_INPUT_ID,
         &app.pin_input,
         InputOptions::placeholder("PIN").masked(),
         Message::PinInputChanged,
@@ -286,6 +289,20 @@ pub fn view_app_lock(
     lock_backdrop(card, p)
 }
 
+/// Covers a new window until the daemon has said whether the app is locked.
+pub fn view_lock_unsettled(p: &M3Palette) -> AnyElement {
+    div()
+        .id("lock-unsettled")
+        .occlude()
+        .size_full()
+        .bg(p.background)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(widgets::loading_indicator("lock-unsettled-indicator", 64.0, p))
+        .into_any_element()
+}
+
 /// The lock card, centred on the window's background.
 fn lock_backdrop(card: Div, p: &M3Palette) -> AnyElement {
     div()
@@ -303,6 +320,20 @@ fn lock_backdrop(card: Div, p: &M3Palette) -> AnyElement {
 // ============================================================================
 // Dialog layer
 // ============================================================================
+
+/// The text field that a dialog is typed into first.
+pub fn first_field(modal: &ActiveModal) -> Option<&'static str> {
+    match modal {
+        ActiveModal::Contacts { tab: ContactsTab::FindPhone } => Some("contacts-phone"),
+        ActiveModal::Contacts { tab: ContactsTab::NewGroup } => Some("contacts-group-name"),
+        ActiveModal::Contacts { tab: ContactsTab::JoinLink } => Some("contacts-join-link"),
+        ActiveModal::CreatePoll => Some("poll-question"),
+        ActiveModal::HiddenChatPin(_) => Some("hidden-chat-pin"),
+        ActiveModal::ScheduleSend => Some("schedule-delay"),
+        ActiveModal::SetReminder { .. } => Some("reminder-delay"),
+        _ => None,
+    }
+}
 
 /// The dialog layer for `modal`. `progress` runs 0→1 while it enters and 1→0 while it exits
 /// (after `app.active_modal` was cleared, `modal` is the last one shown).
@@ -334,6 +365,7 @@ pub fn view_modal(
             400.0,
         ),
         ActiveModal::DeleteThread(tref) => (delete(app, tref, p, cx), 400.0),
+        ActiveModal::HiddenChatPin(_) => (hidden_chat_pin(app, p, window, cx), 360.0),
         ActiveModal::ScheduleSend => (schedule(app, p, window, cx), 420.0),
         ActiveModal::SetReminder {
             thread_key,
@@ -740,6 +772,34 @@ fn forward(app: &ZaloApp, count: usize, p: &M3Palette, cx: &Context<ZaloApp>) ->
 }
 
 // ============================================================================
+// Hidden chats
+// ============================================================================
+
+/// Asks for the PIN that the hidden chats have in Zalo, before one of them opens.
+fn hidden_chat_pin(app: &ZaloApp, p: &M3Palette, window: &mut Window, cx: &mut Context<ZaloApp>) -> AnyElement {
+    let input = app.text_input(
+        "hidden-chat-pin",
+        &app.hidden_pin_input,
+        InputOptions::placeholder("PIN").masked(),
+        Message::HiddenPinInputChanged,
+        Some(Message::SubmitHiddenChatPin),
+        window,
+        cx,
+    );
+    let error = app.hidden_pin_error.as_deref();
+    dialog_body()
+        .child(headline("Hidden chat", p))
+        .child(muted("You hid this chat in Zalo. Enter the PIN of your hidden chats to open it.", p))
+        .child(widgets::text_field(&input, None, p))
+        .children(error.map(|err| ty::body_small(err.to_string()).text_color(p.error)))
+        .child(actions(vec![
+            button("hidden-pin-cancel", "Cancel", ButtonKind::Text, p, Message::CloseModal, cx).into_any_element(),
+            button("hidden-pin-ok", "Open", ButtonKind::Filled, p, Message::SubmitHiddenChatPin, cx).into_any_element(),
+        ]))
+        .into_any_element()
+}
+
+// ============================================================================
 // Create poll
 // ============================================================================
 
@@ -942,25 +1002,7 @@ fn add_group_members(
 
 fn history_sync(app: &ZaloApp, p: &M3Palette, cx: &Context<ZaloApp>) -> AnyElement {
     let hs = &app.history_sync;
-    let running = matches!(
-        hs.state.as_str(),
-        "requesting" | "waiting" | "downloading" | "importing" | "running"
-    );
-    let progress = if hs.total > 0 {
-        (hs.imported as f32 / hs.total as f32).clamp(0.0, 1.0)
-    } else if running {
-        0.35
-    } else if hs.state == "done" {
-        1.0
-    } else {
-        0.0
-    };
-    let message = if hs.message.is_empty() {
-        "Request full chat history from your Zalo mobile app.".to_string()
-    } else {
-        hs.message.clone()
-    };
-
+    let running = hs.is_running();
     let pc = *p;
     let icon: AnyElement = if running && !app.motion().reduced {
         div()
@@ -974,8 +1016,9 @@ fn history_sync(app: &ZaloApp, p: &M3Palette, cx: &Context<ZaloApp>) -> AnyEleme
         svg_icon(ICON_SYNC, 22.0, p.primary).into_any_element()
     };
 
+    // Newest first: what is happening now is in view without scrolling.
     let mut log = scroll_area("sync-log").h(px(180.0)).gap(px(3.0));
-    for line in &hs.log {
+    for line in hs.log.iter().rev() {
         log = log.child(ty::body_small(line.clone()).text_color(p.on_surface_variant).flex_none());
     }
 
@@ -998,18 +1041,13 @@ fn history_sync(app: &ZaloApp, p: &M3Palette, cx: &Context<ZaloApp>) -> AnyEleme
                 .w_full()
                 .gap(px(10.0))
                 .child(icon)
-                .child(ty::body_medium(message).text_color(p.on_surface).flex_1().min_w(px(0.0))),
+                .child(ty::body_medium(hs.title()).text_color(p.on_surface).flex_1().min_w(px(0.0)))
+                .when(running, |el| {
+                    el.child(ty::body_medium(format!("{}%", hs.progress.min(100))).text_color(p.on_surface_variant))
+                }),
         )
-        .child(widgets::wavy_progress("sync-wave", progress, p))
-        .child(muted(
-            format!(
-                "State: {} \u{B7} Imported: {} / {}",
-                if hs.state.is_empty() { "idle" } else { &hs.state },
-                hs.imported,
-                hs.total
-            ),
-            p,
-        ))
+        .child(widgets::wavy_progress("sync-wave", hs.fraction(), p))
+        .child(ty::body_small(hs.summary()).text_color(if hs.is_failed() { p.error } else { p.on_surface_variant }))
         .child(div().w_full().p(px(10.0)).rounded(px(14.0)).bg(p.surface_container).child(log))
         .child(actions(vec![action.into_any_element()]))
         .into_any_element()
@@ -1021,7 +1059,9 @@ fn history_sync(app: &ZaloApp, p: &M3Palette, cx: &Context<ZaloApp>) -> AnyEleme
 
 fn saved_messages(app: &ZaloApp, p: &M3Palette, cx: &Context<ZaloApp>) -> AnyElement {
     let mut list = scroll_area("saved-list").h(px(360.0)).gap(px(8.0));
-    for sm in &app.settings.saved_messages {
+    let mut none = true;
+    for sm in app.settings.saved_messages.iter().filter(|sm| !app.out_of_sight(&sm.thread_key)) {
+        none = false;
         list = list.child(
             col()
                 .w_full()
@@ -1041,7 +1081,7 @@ fn saved_messages(app: &ZaloApp, p: &M3Palette, cx: &Context<ZaloApp>) -> AnyEle
                                 .min_w(px(0.0))
                                 .truncate(),
                         )
-                        .child(ty::label_small(format_clock(sm.ts)).text_color(p.on_surface_variant))
+                        .child(ty::label_small(format_when(sm.ts, now_ms())).text_color(p.on_surface_variant))
                         .child(small_button(
                             sid(format!("saved-rm-{}", sm.id)),
                             "Remove",
@@ -1055,7 +1095,7 @@ fn saved_messages(app: &ZaloApp, p: &M3Palette, cx: &Context<ZaloApp>) -> AnyEle
                 .child(ty::body_medium(sm.text.clone()).text_color(p.on_surface)),
         );
     }
-    if app.settings.saved_messages.is_empty() {
+    if none {
         list = list.child(empty_note("No bookmarked messages yet. Click any message and tap Save.", p));
     }
     dialog_body()
@@ -1430,18 +1470,11 @@ fn lightbox_outline_palette(p: &M3Palette) -> M3Palette {
 // ============================================================================
 
 fn mute(app: &ZaloApp, tref: &crate::models::ThreadRef, p: &M3Palette, cx: &Context<ZaloApp>) -> AnyElement {
-    let options: [(&str, &str); 5] = [
-        ("1 hour", "1h"),
-        ("4 hours", "4h"),
-        ("Until 8:00 AM", "until8am"),
-        ("Until I turn it back on", "forever"),
-        ("Unmute", "off"),
-    ];
     let mut c = col().w_full().p(px(24.0)).gap(px(4.0)).child(headline("Mute notifications", p));
     c = c.child(div().h(px(8.0)));
-    for (label, code) in options {
+    for (label, duration) in crate::models::MUTE_OPTIONS {
         c = c.child(
-            pressable(sid(format!("mute-{code}")), p.on_surface)
+            pressable(sid(format!("mute-{}", duration.unwrap_or("off"))), p.on_surface)
                 .radius(16.0)
                 .motion(app.motion())
                 .w_full()
@@ -1452,7 +1485,7 @@ fn mute(app: &ZaloApp, tref: &crate::models::ThreadRef, p: &M3Palette, cx: &Cont
                 .on_click_msg(
                     Message::MuteThread {
                         tref: tref.clone(),
-                        duration: code.to_string(),
+                        duration,
                     },
                     cx,
                 )
@@ -1483,7 +1516,7 @@ fn pending_row(
     id: String,
     title: String,
     text: String,
-    when_ms: i64,
+    failed: bool,
     remove: Message,
     p: &M3Palette,
     cx: &Context<ZaloApp>,
@@ -1495,8 +1528,8 @@ fn pending_row(
                 .flex_1()
                 .min_w(px(0.0))
                 .child(
-                    ty::label_medium(format!("{title} \u{B7} {}", format_clock(when_ms)))
-                        .text_color(p.primary)
+                    ty::label_medium(title)
+                        .text_color(if failed { p.error } else { p.primary })
                         .truncate(),
                 )
                 .child(ty::body_medium(text).text_color(p.on_surface).truncate()),
@@ -1521,18 +1554,19 @@ fn schedule(app: &ZaloApp, p: &M3Palette, window: &mut Window, cx: &mut Context<
     let cx: &Context<ZaloApp> = cx;
     let mut c = dialog_body()
         .child(headline("Schedule message", p))
-        .child(ty::body_medium(format!("Message: {}", app.composer_text)).text_color(p.on_surface))
+        .child(ty::body_medium(format!("Message: {}", app.composer_text)).text_color(p.on_surface).line_clamp(4))
         .child(muted("Send after (minutes from now):", p))
         .child(input);
-    if !app.scheduled_items.is_empty() {
+    let scheduled = app.scheduled_in_sight();
+    if !scheduled.is_empty() {
         let mut list = scroll_area("scheduled-list").max_h(px(180.0)).gap(px(8.0));
-        for it in &app.scheduled_items {
+        for it in scheduled {
             list = list.child(motion::enter(
                 div().w_full().child(pending_row(
                     it.id.clone(),
-                    it.thread_name.clone(),
+                    format!("{} \u{B7} {}", it.thread_name, it.status()),
                     it.text.clone(),
-                    it.send_at,
+                    it.failed,
                     Message::RemoveScheduledMessage(it.id.clone()),
                     p,
                     cx,
@@ -1579,18 +1613,19 @@ fn reminder(
     let cx: &Context<ZaloApp> = cx;
     let mut c = dialog_body()
         .child(headline("Set reminder", p))
-        .child(ty::body_medium(format!("{thread_name}: {body}")).text_color(p.on_surface))
+        .child(ty::body_medium(format!("{thread_name}: {body}")).text_color(p.on_surface).line_clamp(4))
         .child(muted("Remind me in (minutes):", p))
         .child(input);
-    if !app.reminder_items.is_empty() {
+    let reminders = app.reminders_in_sight();
+    if !reminders.is_empty() {
         let mut list = scroll_area("reminder-list").max_h(px(180.0)).gap(px(8.0));
-        for it in &app.reminder_items {
+        for it in reminders {
             list = list.child(motion::enter(
                 div().w_full().child(pending_row(
                     it.id.clone(),
-                    it.thread_name.clone(),
+                    format!("{} \u{B7} {}", it.thread_name, format_when(it.remind_at, now_ms())),
                     it.text.clone(),
-                    it.remind_at,
+                    false,
                     Message::RemoveReminder(it.id.clone()),
                     p,
                     cx,

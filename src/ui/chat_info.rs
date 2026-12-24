@@ -16,7 +16,8 @@ use gpui_kit::{
     Styled as _, Window,
 };
 
-use crate::models::{ChatAccent, ThreadSummary};
+use crate::models::{Attachment, ChatAccent, ThreadSummary};
+use crate::ui::chat::{clip_badges, open_media};
 use crate::ui::icons::{
     svg_icon, svg_icon_rotated, ICON_BACK, ICON_BLOCK, ICON_CHECK, ICON_COPY, ICON_DELETE,
     ICON_DRAFTS, ICON_EDIT, ICON_EXPAND_MORE, ICON_EXPORT, ICON_LABEL, ICON_LINK, ICON_LOGOUT,
@@ -39,6 +40,9 @@ const RISE_MS: f32 = 280.0;
 /// Members / notes shown before the "Show all" expander.
 const MEMBERS_PREVIEW: usize = 6;
 const NOTES_PREVIEW: usize = 3;
+/// Also of the rows in a card: `overflow_hidden` clips to a rectangle, so the highlight of the first
+/// and last one would stick out at the card's corners.
+const CARD_RADIUS: f32 = 24.0;
 const MEMBER_ROW_H: f32 = 52.0;
 const NOTE_ROW_H: f32 = 44.0;
 
@@ -170,7 +174,7 @@ pub fn view_chat_info(
             if muted {
                 Message::MuteThread {
                     tref: tref.clone(),
-                    duration: "off".to_string(),
+                    duration: None,
                 }
             } else {
                 Message::OpenMuteModal(tref.clone())
@@ -212,26 +216,16 @@ pub fn view_chat_info(
     sections.push(quick.into_any_element());
 
     // ---- Shared media.
-    let media: Vec<(String, String)> = app
+    let media: Vec<&Attachment> = app
         .messages_by_thread
         .get(&key)
-        .map(|msgs| {
-            msgs.iter()
-                .rev()
-                .filter_map(|m| {
-                    let att = m.attachment.as_ref()?;
-                    if matches!(att.kind.as_deref(), Some("photo" | "gif" | "video")) {
-                        let thumb = att.display_image_url()?.to_string();
-                        let full = att.remote_href().unwrap_or(&thumb).to_string();
-                        Some((thumb, full))
-                    } else {
-                        None
-                    }
-                })
-                .take(20)
-                .collect()
-        })
-        .unwrap_or_default();
+        .into_iter()
+        .flat_map(|msgs| msgs.iter().rev())
+        .filter(|m| !m.recalled)
+        .filter_map(|m| m.attachment.as_ref())
+        .filter(|att| matches!(att.kind.as_deref(), Some("photo" | "gif" | "video")) && att.display_image_url().is_some())
+        .take(20)
+        .collect();
     let mut media_card = div().flex().flex_col().child(card_title(
         "Shared media",
         (!media.is_empty()).then(|| media.len().to_string()),
@@ -246,7 +240,7 @@ pub fn view_chat_info(
         );
     } else {
         let mut strip = hscroll_area(rid("media-strip")).gap(px(8.0)).px(px(16.0)).pb(px(16.0));
-        for (idx, (thumb, full)) in media.into_iter().enumerate() {
+        for (idx, att) in media.into_iter().enumerate() {
             let tile = pressable(rid(&format!("media-{idx}")), p.on_surface)
                 .surface(p.surface_container_highest)
                 .radius(14.0)
@@ -255,21 +249,16 @@ pub fn view_chat_info(
                 .size(px(88.0))
                 .flex_none()
                 .overflow_hidden()
+                .relative()
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_click_msg(
-                    Message::OpenLightbox {
-                        url: full,
-                        title: thread.name.clone(),
-                    },
-                    cx,
-                );
-            let tile = match app.image(&thumb) {
+                .on_click_msg(open_media(att), cx);
+            let tile = match app.image(att.display_image_url().unwrap_or_default()) {
                 Some(image) => tile.child(rounded_image(image, 88.0, 88.0, Radius::all(14.0))),
                 None => tile.child(svg_icon(ICON_PHOTO, 24.0, p.on_surface_variant)),
             };
-            strip = strip.child(tile);
+            strip = strip.child(tile.children(clip_badges(att, 32.0)));
         }
         media_card = media_card.child(strip);
     }
@@ -331,7 +320,7 @@ pub fn view_chat_info(
         if can_manage_link {
             link_card = link_card.child(
                 pressable(rid("invite-link"), p.on_surface)
-                    .radius(0.0)
+                    .radius(CARD_RADIUS)
                     .motion(motion)
                     .w_full()
                     .px(px(18.0))
@@ -515,15 +504,16 @@ pub fn view_chat_info(
 
         // ---- Groups in common (from `GET /api/threads/user/{id}/info` -> `commonGroups`).
         if let Some(info) = info {
-            if !info.common_groups.is_empty() {
+            let common_groups: Vec<&ThreadSummary> =
+                info.common_groups.iter().filter(|g| !app.out_of_sight(&g.key())).collect();
+            if !common_groups.is_empty() {
                 let mut cg_card = div().flex().flex_col().child(card_title(
                     "Groups in common",
-                    Some(info.common_groups.len().to_string()),
+                    Some(common_groups.len().to_string()),
                     &p,
                 ));
-                let cg_rows: Vec<AnyElement> = info
-                    .common_groups
-                    .iter()
+                let cg_rows: Vec<AnyElement> = common_groups
+                    .into_iter()
                     .enumerate()
                     .map(|(idx, g)| {
                         let g_name = if g.name.is_empty() {
@@ -532,7 +522,7 @@ pub fn view_chat_info(
                             g.name.clone()
                         };
                         pressable(rid(&format!("common-group-{idx}")), p.on_surface)
-                            .radius(0.0)
+                            .radius(CARD_RADIUS)
                             .motion(motion)
                             .w_full()
                             .h(px(MEMBER_ROW_H))
@@ -541,7 +531,7 @@ pub fn view_chat_info(
                             .flex_row()
                             .items_center()
                             .gap(px(12.0))
-                            .on_click_msg(Message::SelectThread(g.thread_ref()), cx)
+                            .on_click_msg(Message::OpenChat(g.clone()), cx)
                             .child(avatar(
                                 &g_name,
                                 app.image(&g.avatar),
@@ -666,7 +656,7 @@ pub fn view_chat_info(
     if app.settings.labels_enabled && !app.labels.is_empty() {
         let mut chips = hscroll_area(rid("label-chips")).gap(px(6.0)).pl(px(52.0)).pr(px(16.0)).pb(px(14.0));
         for lbl in &app.labels {
-            let assigned = lbl.conversations.contains(&thread.id) || lbl.conversations.contains(&key);
+            let assigned = lbl.has_thread(&thread.kind, &thread.id);
             chips = chips.child(pill_chip(
                 rid(&format!("label-{}", lbl.id)),
                 format!("{} {}", lbl.emoji, lbl.text).trim().to_string(),
@@ -674,7 +664,7 @@ pub fn view_chat_info(
                 &p,
                 Message::ToggleThreadLabel {
                     label_id: lbl.id,
-                    thread_id: thread.id.clone(),
+                    thread: tref.clone(),
                 },
                 cx,
             ));
@@ -987,7 +977,7 @@ fn info_card(content: Div, p: &M3Palette) -> Div {
         div()
             .w_full()
             .overflow_hidden()
-            .rounded(px(24.0))
+            .rounded(px(CARD_RADIUS))
             .bg(p.surface_container_low)
             .child(content.w_full()),
     )
@@ -1036,7 +1026,7 @@ fn info_row(
     let tint = if destructive { p.error } else { p.on_surface };
     match (id, on_press) {
         (Some(id), Some(msg)) => pressable(id, tint)
-            .radius(0.0)
+            .radius(CARD_RADIUS)
             .motion(motion)
             .on_click_msg(msg, cx)
             .w_full()
@@ -1308,7 +1298,7 @@ fn member_row(
         name_col = name_col.child(ty::label_small("Deputy").text_color(p.primary));
     }
     let mut r = pressable(id.clone(), p.on_surface)
-        .radius(0.0)
+        .radius(CARD_RADIUS)
         .motion(motion)
         .w_full()
         .h(px(MEMBER_ROW_H))
@@ -1404,7 +1394,7 @@ fn expandable(
     let toggle = state.clone();
     out = out.child(
         pressable(SharedString::from(format!("{id}-toggle")), p.primary)
-            .radius(0.0)
+            .radius(CARD_RADIUS)
             .motion(motion)
             .w_full()
             .h(px(48.0))
