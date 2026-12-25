@@ -231,6 +231,8 @@ impl DaemonClient {
             "endpoint": endpoint,
             "contentType": content_type,
             "filePath": file_path.to_string_lossy(),
+            // The way to it if its name isn't Unicode.
+            "rawPath": file_path.to_str().is_none().then_some(file_path.as_os_str()),
         });
         self.transfer("/daemon/upload-local-file", body).await
     }

@@ -9,6 +9,7 @@
 //!   and DNS-rebinding attacks against localhost).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -1137,14 +1138,15 @@ async fn handle_export_chat(
 struct UploadLocalFileBody {
     endpoint: String,
     content_type: String,
-    file_path: String,
+    file_path: PathBuf,
+    raw_path: Option<OsString>,
 }
 
 async fn handle_upload_local_file(
     State(state): State<DaemonIpcState>,
     Json(body): Json<UploadLocalFileBody>,
 ) -> Response {
-    let file_path = PathBuf::from(&body.file_path);
+    let file_path = body.raw_path.map_or(body.file_path, PathBuf::from);
     let effective_endpoint =
         maybe_append_image_dimensions(&body.endpoint, &body.content_type, &file_path).await;
     let settings = state.load_desktop_settings();

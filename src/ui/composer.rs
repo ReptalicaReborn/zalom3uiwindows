@@ -771,7 +771,7 @@ fn drawer_panel(
                     "Files",
                     p.primary_container,
                     p.on_primary_container,
-                    Message::PickAttachmentFile,
+                    Message::PickAttachmentFiles,
                     p,
                     motion,
                     cx,

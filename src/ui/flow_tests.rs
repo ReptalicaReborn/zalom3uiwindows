@@ -937,16 +937,92 @@ async fn a_file_goes_to_the_chat_it_was_picked_for_and_nowhere_from_a_locked_app
     std::fs::write(&file, b"%PDF").unwrap();
     rig.core.reply("POST /api/threads/user/111/attachments", 201, json!({}));
     rig.send(Message::SelectThread(user("222"))).await;
-    rig.send(Message::UploadFile { tref: user("111"), path: file.clone() }).await;
+    rig.send(Message::UploadFiles { tref: user("111"), paths: vec![file.clone()] }).await;
     assert_eq!(rig.core.calls("POST /api/threads/user/111/attachments")[0].query, "name=report.pdf");
+    assert_eq!(rig.toast(), "Sent report.pdf");
     assert!(file.exists());
 
     rig.app.app_locked = true;
-    rig.send(Message::FileDropped(file.clone())).await;
+    rig.send(Message::FilesDropped(vec![file.clone()])).await;
     assert!(rig.core.calls("POST /api/threads/user/222/attachments").is_empty());
     rig.app.app_locked = false;
-    rig.send(Message::FileDropped(file)).await;
+    rig.send(Message::FilesDropped(vec![file])).await;
     assert_eq!(rig.core.calls("POST /api/threads/user/222/attachments").len(), 1);
+}
+
+#[tokio::test]
+async fn several_files_are_sent_one_after_another() {
+    let mut rig = Rig::new().await;
+    let chat = user("111");
+    let route = "POST /api/threads/user/111/attachments";
+    rig.core.reply(route, 201, json!({}));
+    let dir = rig.dir.clone();
+    let file = |name: &str, size: u64| {
+        let path = dir.join(name);
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        path
+    };
+    let sent = |rig: &Rig| rig.core.calls(route).into_iter().map(|c| c.query).collect::<Vec<_>>();
+
+    let holding = rig.core.hold(route);
+    let paths = vec![file("b.pdf", 5), file("a.txt", 5), file("notes", 5)];
+    rig.start(Message::UploadFiles { tref: chat.clone(), paths });
+    eventually("the first one was sent", || !sent(&rig).is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(sent(&rig), ["name=b.pdf"], "the next one overtook it");
+    drop(holding);
+    rig.go_on(|_| true).await;
+    // Zalo refuses names without an extension.
+    assert_eq!(sent(&rig), ["name=b.pdf", "name=a.txt", "name=notes.bin"]);
+    assert_eq!(rig.toast(), "Sent 3 files");
+
+    // One that can't be sent doesn't keep the others back.
+    let film = file("film.mkv", 100 * 1024 * 1024 + 1);
+    let paths = vec![dir.clone(), file("c.txt", 5), film.clone()];
+    rig.send(Message::UploadFiles { tref: chat.clone(), paths }).await;
+    assert_eq!(sent(&rig)[3..], ["name=c.txt"]);
+    let folder = dir.file_name().unwrap().to_str().unwrap();
+    assert_eq!(rig.toast(), format!("Sent 1 of 3 files. Couldn't send {folder}: folders can't be sent."));
+    rig.send(Message::UploadFiles { tref: chat, paths: vec![film] }).await;
+    assert_eq!(rig.toast(), "Couldn't send film.mkv: files can be at most 100 MB.");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_file_can_be_sent_whatever_it_is_called() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut rig = Rig::new().await;
+    let _daemon = rig.attach_to_daemon().await;
+    let route = "POST /api/threads/user/111/attachments";
+    rig.core.reply(route, 201, json!({}));
+    let path = rig.dir.join(std::ffi::OsStr::from_bytes(b"b\xe1o c\xe1o.doc"));
+    std::fs::write(&path, b"hi").unwrap();
+    rig.send(Message::UploadFiles { tref: user("111"), paths: vec![path] }).await;
+    assert_eq!(rig.toast(), "Sent b\u{fffd}o c\u{fffd}o.doc");
+    assert_eq!(rig.core.calls(route).len(), 1);
+}
+
+#[tokio::test]
+async fn the_progress_shown_is_that_of_an_upload_that_is_still_running() {
+    let mut rig = Rig::new().await;
+    let progress = |id: &str, done: bool| {
+        json!({
+            "type": "upload_progress", "threadKind": "user", "threadId": "111",
+            "uploadId": id, "sent": 1, "total": 2, "done": done,
+        })
+    };
+    let shown = |rig: &Rig| rig.app.upload_progress_by_thread.get("user:111").map(|up| up.upload_id.clone());
+    rig.event(progress("a", false)).await;
+    rig.event(progress("b", false)).await;
+    rig.event(progress("a", true)).await;
+    assert_eq!(shown(&rig).as_deref(), Some("b"));
+    rig.event(progress("b", true)).await;
+    assert_eq!(shown(&rig), None);
+
+    // The end of it may be among the events that got lost.
+    rig.event(progress("c", false)).await;
+    rig.send(Message::Backend(BackendEvent::Resync)).await;
+    assert_eq!(shown(&rig), None);
 }
 
 #[tokio::test]
@@ -1415,7 +1491,7 @@ async fn what_is_sent_comes_into_view() {
         [
             Message::SendSticker { tref: user(chat), sticker: sticker.clone() },
             Message::SendContactCard { tref: user(chat), user_id: "5".to_string() },
-            Message::UploadFile { tref: user(chat), path: file.clone() },
+            Message::UploadFiles { tref: user(chat), paths: vec![file.clone()] },
             Message::PollCreated { tref: user(chat), res: Ok(()) },
         ]
     };

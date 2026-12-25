@@ -5,6 +5,7 @@
 //! is framework-independent apart from the few window [`Effect`]s.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1796,14 +1797,13 @@ impl ZaloApp {
                 if !kind.is_empty() && !tid.is_empty() {
                     let key = format!("{kind}:{tid}");
                     let done = val.get("done").and_then(Value::as_bool).unwrap_or(false);
+                    let upload_id = val.get("uploadId").and_then(Value::as_str).unwrap_or("").to_string();
                     if done {
-                        self.upload_progress_by_thread.remove(&key);
+                        // Another one to the same chat may still be on its way.
+                        if self.upload_progress_by_thread.get(&key).is_some_and(|up| up.upload_id == upload_id) {
+                            self.upload_progress_by_thread.remove(&key);
+                        }
                     } else {
-                        let upload_id = val
-                            .get("uploadId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
                         let sent = val.get("sent").and_then(Value::as_u64).unwrap_or(0);
                         let total = val.get("total").and_then(Value::as_u64).unwrap_or(0);
                         self.upload_progress_by_thread.insert(
@@ -1812,7 +1812,6 @@ impl ZaloApp {
                                 upload_id,
                                 sent,
                                 total,
-                                updated_at: now_ms(),
                             },
                         );
                     }
@@ -2008,30 +2007,34 @@ impl ZaloApp {
         self.thread_items_changed();
     }
 
-    /// Sends the file at `path` to `tref` as an attachment. A `temporary` file is ours to delete
-    /// afterwards.
-    fn send_file_task(
-        &mut self,
-        tref: &ThreadRef,
-        name: String,
-        path: PathBuf,
-        done: String,
-        temporary: bool,
-    ) -> Task<Message> {
-        let query: String = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("name", &name)
-            .finish();
-        let endpoint = format!("/api/threads/{}/{}/attachments?{query}", tref.kind, tref.id);
-        self.show_sent(tref);
+    /// Sends the files at `paths` to `chat`, one after another so that they arrive in this order.
+    fn send_files_task(&mut self, chat: ThreadRef, paths: Vec<PathBuf>) -> Task<Message> {
+        let what = match paths.as_slice() {
+            [] => return Task::none(),
+            [path] => file_name(path),
+            paths => format!("{} files", paths.len()),
+        };
+        self.show_sent(&chat);
+        self.show_toast(format!("Uploading {what}…"));
         let b = self.backend.clone();
         let s = self.settings.server.clone();
         Task::perform(
             async move {
-                let res = b.upload_file(&s, &endpoint, guess_content_type(&name), &path).await;
-                if temporary {
-                    let _ = tokio::fs::remove_file(&path).await;
+                let _work = b.work.begin();
+                let mut failed = Vec::new();
+                for path in &paths {
+                    let name = file_name(path);
+                    if let Err(err) = send_file(&b, &s, &chat, &name, path).await {
+                        failed.push(format!("Couldn't send {name}: {err}"));
+                    }
                 }
-                res.map(|_| done)
+                match failed.as_slice() {
+                    [] => Ok(format!("Sent {what}")),
+                    [only] if paths.len() == 1 => Err(only.clone()),
+                    [first, ..] => {
+                        Err(format!("Sent {} of {what}. {first}", paths.len() - failed.len()))
+                    }
+                }
             },
             Message::ActionResult,
         )
@@ -2282,7 +2285,7 @@ impl ZaloApp {
                 self.flush_drafts_if_dirty();
                 Task::none()
             }
-            Message::FileDropped(path) => {
+            Message::FilesDropped(paths) => {
                 self.last_activity_ms = now_ms();
                 // A drop reaches the window whatever it shows. Behind the app lock, the settings or
                 // a dialog there is no chat to be seen that it could be meant for.
@@ -2290,7 +2293,7 @@ impl ZaloApp {
                     return Task::none();
                 }
                 match self.active_thread.clone() {
-                    Some(tref) => Task::done(Message::UploadFile { tref, path }),
+                    Some(tref) => Task::done(Message::UploadFiles { tref, paths }),
                     None => {
                         self.show_toast("Open a conversation first to drop files.");
                         Task::none()
@@ -3552,7 +3555,7 @@ impl ZaloApp {
                 Task::none()
             }
             Message::InsertEmoji(text) => Task::effect(Effect::TypeInComposer { over: None, text }),
-            Message::PickAttachmentFile => {
+            Message::PickAttachmentFiles => {
                 self.composer_panel = ComposerPanel::None;
                 // The dialog leaves the window usable, so the open chat can change before it closes.
                 let Some(tref) = self.active_thread.clone() else {
@@ -3560,28 +3563,16 @@ impl ZaloApp {
                 };
                 Task::perform(
                     async {
-                        rfd::AsyncFileDialog::new()
-                            .set_title("Choose photo, video, or file to send")
-                            .pick_file()
-                            .await
-                            .map(|h| h.path().to_path_buf())
+                        let picked = rfd::AsyncFileDialog::new()
+                            .set_title("Choose photos, videos, or files to send")
+                            .pick_files()
+                            .await;
+                        picked.unwrap_or_default().iter().map(|h| h.path().to_path_buf()).collect()
                     },
-                    |picked| match picked {
-                        Some(path) => Message::UploadFile { tref, path },
-                        None => Message::Noop,
-                    },
+                    |paths| Message::UploadFiles { tref, paths },
                 )
             }
-            Message::UploadFile { tref, path } => {
-                let filename = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("attachment.bin")
-                    .to_string();
-                self.show_toast(format!("Uploading {filename}…"));
-                let sent = format!("Sent {filename}");
-                self.send_file_task(&tref, filename, path, sent, false)
-            }
+            Message::UploadFiles { tref, paths } => self.send_files_task(tref, paths),
             Message::PasteClipboardImage => {
                 let Some(tref) = self.active_thread.clone() else {
                     return Task::none();
@@ -3634,8 +3625,19 @@ impl ZaloApp {
             }
             Message::ClipboardImageReady { tref, res } => match res {
                 Ok(Some((fname, path))) => {
+                    self.show_sent(&tref);
                     self.show_toast("Sending pasted image…");
-                    self.send_file_task(&tref, fname, path, "Sent pasted image".to_string(), true)
+                    let b = self.backend.clone();
+                    let s = self.settings.server.clone();
+                    Task::perform(
+                        async move {
+                            let sent = send_file(&b, &s, &tref, &fname, &path).await;
+                            let _ = tokio::fs::remove_file(&path).await;
+                            sent.map(|()| "Sent pasted image".to_string())
+                                .map_err(|err| format!("Couldn't send the pasted image: {err}"))
+                        },
+                        Message::ActionResult,
+                    )
                 }
                 Ok(None) => Task::none(),
                 Err(err) => {
@@ -3819,9 +3821,19 @@ impl ZaloApp {
             }
             Message::SendMySticker { tref, path } => {
                 self.composer_panel = ComposerPanel::None;
-                let path = PathBuf::from(path);
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("sticker.png").to_string();
-                self.send_file_task(&tref, name, path, String::new(), false)
+                self.show_sent(&tref);
+                let b = self.backend.clone();
+                let s = self.settings.server.clone();
+                Task::perform(
+                    async move {
+                        let path = Path::new(&path);
+                        send_file(&b, &s, &tref, &file_name(path), path).await
+                    },
+                    |sent| match sent {
+                        Ok(()) => Message::Noop,
+                        Err(err) => Message::ActionResult(Err(format!("Couldn't send the sticker: {err}"))),
+                    },
+                )
             }
 
             // ---- Message Actions ----
@@ -6416,7 +6428,8 @@ impl ZaloApp {
                 self.fetch_status_task()
             }
             Message::ResyncAfterLag => {
-                // Any event may be among the missed ones: a new status, a call that ended.
+                // Any event may be among the missed ones: a new status, a call or an upload that ended.
+                self.upload_progress_by_thread.clear();
                 let call = self.backend.presence.call_event();
                 let mut tasks = vec![self.fetch_status_task(), self.handle_zalo_raw(&call)];
                 if let Some(active) = self.active_thread.clone() {
@@ -6540,6 +6553,38 @@ fn unanswered_reason(act: &str) -> Option<&'static str> {
         "failed" => Some("The call failed."),
         _ => None,
     }
+}
+
+/// The core takes files up to this size.
+const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Sends the file at `path` to `chat` as an attachment called `name`.
+async fn send_file(
+    backend: &DesktopBackend,
+    server: &ServerSettings,
+    chat: &ThreadRef,
+    name: &str,
+    path: &Path,
+) -> Result<(), String> {
+    let file = tokio::fs::metadata(path).await.map_err(|err| err.to_string())?;
+    if file.is_dir() {
+        return Err("folders can't be sent.".to_string());
+    }
+    if file.len() > MAX_FILE_BYTES {
+        return Err("files can be at most 100 MB.".to_string());
+    }
+    // Zalo only takes names with an extension.
+    let name = match name.rsplit_once('.') {
+        Some((_, extension)) if !extension.is_empty() => name.to_string(),
+        _ => format!("{}.bin", name.trim_end_matches('.')),
+    };
+    let query = url::form_urlencoded::Serializer::new(String::new()).append_pair("name", &name).finish();
+    let endpoint = format!("/api/threads/{}/{}/attachments?{query}", chat.kind, chat.id);
+    backend.upload_file(server, &endpoint, guess_content_type(&name), path).await.map(|_| ())
 }
 
 fn guess_content_type(filename: &str) -> &'static str {

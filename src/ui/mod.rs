@@ -134,7 +134,6 @@ pub struct UploadProgressState {
     pub upload_id: String,
     pub sent: u64,
     pub total: u64,
-    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -292,8 +291,7 @@ pub enum Message {
     WindowCloseRequested,
     /// The window gained (`true`) or lost keyboard focus.
     WindowFocusChanged(bool),
-    /// Files dropped onto the window.
-    FileDropped(PathBuf),
+    FilesDropped(Vec<PathBuf>),
     /// A key pressed anywhere in the window (shortcuts, Escape). `key` is GPUI's key name
     /// (`"k"`, `"escape"`, `"enter"`…).
     KeyPressed { key: String, modifiers: Modifiers },
@@ -408,8 +406,8 @@ pub enum Message {
     ToggleComposerPanel(ComposerPanel),
     SetComposerPanel(ComposerPanel),
     InsertEmoji(String),
-    PickAttachmentFile,
-    UploadFile { tref: ThreadRef, path: PathBuf },
+    PickAttachmentFiles,
+    UploadFiles { tref: ThreadRef, paths: Vec<PathBuf> },
     PasteClipboardImage,
     /// Starts recording a voice message for the open chat, or finishes and sends the running one.
     ToggleVoiceRecording,
@@ -1950,9 +1948,7 @@ impl Render for ZaloApp {
                 app.last_activity_ms = now_ms();
             }))
             .on_drop(cx.listener(|app, paths: &ExternalPaths, _, cx| {
-                for path in paths.paths() {
-                    app.dispatch(Message::FileDropped(path.clone()), cx);
-                }
+                app.dispatch(Message::FilesDropped(paths.paths().to_vec()), cx);
             }))
             .child(content)
     }
