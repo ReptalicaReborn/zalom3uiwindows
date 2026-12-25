@@ -1840,6 +1840,40 @@ async fn the_app_opens_with_the_pin_that_was_set() {
 }
 
 #[tokio::test]
+async fn keys_do_nothing_behind_the_lock_screen() {
+    let mut rig = Rig::new().await;
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.app.active_modal = Some(ActiveModal::Lightbox { url: "a".to_string(), title: String::new() });
+    rig.app.app_locked = true;
+    rig.send(Message::KeyPressed { key: "+".to_string(), modifiers: Modifiers::default() }).await;
+    rig.send(escape()).await;
+    assert_eq!(rig.app.lightbox_zoom, 1.0);
+    assert!(rig.app.active_modal.is_some());
+}
+
+#[tokio::test]
+async fn the_app_does_not_lock_during_a_call() {
+    let mut rig = Rig::new().await;
+    rig.app.settings.app_lock_enabled = true;
+    rig.app.settings.app_lock_pin_hash = crate::utils::sha256_hex("2468");
+    rig.app.settings.app_lock_timeout_secs = 60;
+    rig.call_lan(true).await;
+    rig.event(call_event("connected", "out", json!({ "outgoing": true }))).await;
+    assert_eq!(rig.call(), Some(("out", "connected")));
+
+    rig.app.last_activity_ms = now_ms() - 61_000;
+    rig.send(Message::Tick).await;
+    assert!(!rig.app.app_locked);
+    // The time runs from its end.
+    rig.event(call_event("ended", "out", json!({}))).await;
+    rig.send(Message::Tick).await;
+    assert!(!rig.app.app_locked);
+    rig.app.last_activity_ms = now_ms() - 61_000;
+    rig.send(Message::Tick).await;
+    assert!(rig.app.app_locked);
+}
+
+#[tokio::test]
 async fn another_server_is_used_once_its_address_is_complete() {
     let mut rig = Rig::new().await;
     rig.chats(json!([{ "id": "111", "kind": "user", "name": "Lan" }])).await;

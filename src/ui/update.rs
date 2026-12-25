@@ -766,6 +766,10 @@ impl ZaloApp {
         if self.toast.as_ref().is_some_and(|(_, exp)| now >= *exp) {
             self.toast = None;
         }
+        // Nobody has to touch anything to talk.
+        if self.active_call.as_ref().is_some_and(ActiveCall::is_connected) {
+            self.last_activity_ms = now;
+        }
         if self.app_lock_armed() && !self.app_locked {
             let idle_secs = ((now - self.last_activity_ms).max(0) / 1000) as u64;
             if idle_secs >= self.settings.app_lock_timeout_secs {
@@ -2302,6 +2306,10 @@ impl ZaloApp {
             }
             Message::KeyPressed { key, modifiers } => {
                 self.last_activity_ms = now_ms();
+                // What is behind the lock screen stays as it is.
+                if self.app_locked {
+                    return Task::none();
+                }
                 if matches!(self.active_modal, Some(ActiveModal::Lightbox { .. }))
                     && !modifiers.control()
                     && !modifiers.alt()

@@ -35,11 +35,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    div, px, size, AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context,
-    Entity, EntityInputHandler as _, ExternalPaths, FocusHandle, Global, InteractiveElement as _, IntoElement,
-    KeyDownEvent, Keystroke, ListAlignment, ListState, MouseMoveEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, Window, WindowAppearance,
-    WindowBounds, WindowOptions,
+    canvas, div, px, size, AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent, ClipboardItem,
+    Context, DispatchPhase, Entity, EntityInputHandler as _, ExternalPaths, FocusHandle, Global,
+    InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, ListAlignment, ListState, MouseDownEvent,
+    MouseEvent, MouseMoveEvent, ParentElement as _, Render, ScrollEvent, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TitlebarOptions, WeakEntity, Window, WindowAppearance, WindowBounds, WindowOptions,
 };
 
 use crate::backend::relay::RelayStatusDto;
@@ -1943,15 +1943,32 @@ impl Render for ZaloApp {
             .capture_key_down(cx.listener(|app, ev: &KeyDownEvent, _, cx| {
                 app.dispatch(key_pressed(&ev.keystroke), cx);
             }))
-            // Activity for the app-lock timer. No redraw: moving the mouse costs nothing.
-            .on_mouse_move(cx.listener(|app, _: &MouseMoveEvent, _, _| {
-                app.last_activity_ms = now_ms();
-            }))
             .on_drop(cx.listener(|app, paths: &ExternalPaths, _, cx| {
                 app.dispatch(Message::FilesDropped(paths.paths().to_vec()), cx);
             }))
+            .child(note_mouse_use(cx.weak_entity()))
             .child(content)
     }
+}
+
+/// Notes every use of the mouse for the app-lock timer. It listens to the window, because what lies
+/// on top (a dialog, a picture) keeps mouse events from the elements below. Nothing is redrawn for
+/// it: moving the mouse costs nothing.
+fn note_mouse_use(app: WeakEntity<ZaloApp>) -> impl IntoElement {
+    fn note<E: MouseEvent>(app: &WeakEntity<ZaloApp>, window: &mut Window) {
+        let app = app.clone();
+        window.on_mouse_event(move |_: &E, phase, _, cx| {
+            if phase == DispatchPhase::Capture {
+                let _ = app.update(cx, |app, _| app.last_activity_ms = now_ms());
+            }
+        });
+    }
+    let listen = move |_, (), window: &mut Window, _: &mut App| {
+        note::<MouseMoveEvent>(&app, window);
+        note::<MouseDownEvent>(&app, window);
+        note::<ScrollEvent>(&app, window);
+    };
+    canvas(|_, _, _| (), listen).absolute()
 }
 
 /// Everything under the app lock: the screen (login / chat workspace / settings) plus overlay
