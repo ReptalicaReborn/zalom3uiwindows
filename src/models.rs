@@ -1422,6 +1422,9 @@ pub struct DesktopSettings {
     pub quiet_end_min: u32,
     #[serde(default)]
     pub vip_chats: HashSet<String>,
+    /// Ids of the people blocked from here. The core can't tell who is.
+    #[serde(default)]
+    pub blocked_users: HashSet<String>,
     #[serde(default)]
     pub message_requests_enabled: bool,
     /// Chats that are no message requests: the user wrote in them, or moved them to the main list.
@@ -1523,6 +1526,7 @@ impl Default for DesktopSettings {
             quiet_start_min: 22 * 60,
             quiet_end_min: 7 * 60,
             vip_chats: HashSet::new(),
+            blocked_users: HashSet::new(),
             message_requests_enabled: false,
             moved_to_main: HashSet::new(),
             sticker_extras_enabled: false,

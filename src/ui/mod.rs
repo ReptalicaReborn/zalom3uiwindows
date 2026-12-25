@@ -106,8 +106,7 @@ pub enum ActiveModal {
     SavedMessages,
     Lightbox { url: String, title: String },
     MuteThread(ThreadRef),
-    DeleteThread(ThreadRef),
-    RemoveMember { group_id: String, user_id: String, name: String },
+    Question(Question),
     /// Asks for the PIN of the hidden chats, to open this one.
     HiddenChatPin(ThreadRef),
     ScheduleSend,
@@ -120,6 +119,33 @@ pub enum ActiveModal {
         group_id: String,
         group_name: String,
     },
+}
+
+/// Asked before something that can't be taken back.
+#[derive(Debug, Clone)]
+pub struct Question {
+    pub title: String,
+    pub text: &'static str,
+    /// The button that has it done.
+    pub yes: &'static str,
+    pub then: Box<Message>,
+}
+
+impl Question {
+    pub fn delete_chat(tref: ThreadRef) -> Self {
+        Self {
+            title: "Delete conversation?".to_string(),
+            text: "The chat history is deleted for you. Others in the chat still see it.",
+            yes: "Delete",
+            then: Box::new(Message::DeleteThread(tref)),
+        }
+    }
+}
+
+impl PartialEq for Question {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.title, self.yes) == (&other.title, other.yes)
+    }
 }
 
 /// What is in front of the chats, and has the keyboard instead of them.
@@ -299,6 +325,9 @@ pub enum Message {
 
     // Auth / session
     StatusLoaded(Result<SessionStatus, String>),
+    /// What became of a change to the session that the user asked for.
+    SessionChanged(Result<SessionStatus, String>),
+    LoggedOut(Result<SessionStatus, String>),
     StartQrLogin,
     RetryConnection,
     /// Re-reads the session status quietly while it is settling.
@@ -362,8 +391,7 @@ pub enum Message {
     MuteThread { tref: ThreadRef, duration: Option<&'static str> },
     ToggleHideThread(String),
     MoveRequestToMain(String),
-    OpenDeleteModal(ThreadRef),
-    ConfirmDeleteThread(ThreadRef),
+    DeleteThread(ThreadRef),
     ToggleVipChat(String),
 
     // Messages & composer
@@ -512,7 +540,9 @@ pub enum Message {
     SetMessageTimer { tref: ThreadRef, timer: Option<u64> },
     AliasInputChanged(String),
     SaveFriendAlias(String),
+    ResetFriendAlias(String),
     BlockUser { user_id: String, block: bool },
+    UserBlocked { user_id: String, block: bool, res: Result<&'static str, String> },
     RemoveFriend(String),
     GroupRenameInputChanged(String),
     RenameGroup(String),
@@ -530,8 +560,7 @@ pub enum Message {
     },
     ToggleAddGroupMember(String),
     ConfirmAddGroupMembers,
-    OpenRemoveMember { group_id: String, user_id: String, name: String },
-    ConfirmRemoveMember,
+    RemoveGroupMember { group_id: String, user_id: String },
     LeaveGroup { group_id: String, silent: bool },
     ExportChat {
         tref: ThreadRef,
@@ -541,12 +570,20 @@ pub enum Message {
 
     // Contacts, Friend Requests, Forward, Lightbox, History Sync, Schedule, Reminder
     CloseModal,
+    /// Asks before something that can't be taken back.
+    Ask(Question),
+    /// The answer to the question on screen.
+    SayYes,
     OpenContacts(ContactsTab),
     FriendsLoaded(Result<Vec<Person>, String>),
+    /// The requests to be friends, or `None` for those that couldn't be loaded.
     FriendRequestsLoaded {
-        received: Vec<FriendRequest>,
-        sent: Vec<FriendRequest>,
+        received: Option<Vec<FriendRequest>>,
+        sent: Option<Vec<FriendRequest>>,
     },
+    /// A friend was added, removed or renamed, or a request answered or taken back.
+    FriendsChanged { user_id: String, res: Result<&'static str, String> },
+    FriendRequestSent { user_id: String, res: Result<&'static str, String> },
     OpenUserThread { user_id: String, name: String },
     /// Opens a chat that may not be in the list yet.
     OpenChat(ThreadSummary),
@@ -740,7 +777,8 @@ pub enum Message {
 
     // 2-process daemon synchronization
     DaemonBootstrapLoaded(Result<crate::backend::daemon_ipc::DaemonBootstrapDto, String>),
-    ThreadDeleted { tref: ThreadRef, res: Result<(), String> },
+    /// A chat was deleted or a group left, which `res` says in words, or why it wasn't.
+    ThreadGone { tref: ThreadRef, res: Result<&'static str, String> },
     /// The scheduled list after adding `text` to it, or why it couldn't be added.
     MessageScheduled {
         tref: ThreadRef,
@@ -916,9 +954,11 @@ pub struct ZaloApp {
 
     pub chat_info_open: bool,
     pub thread_info: HashMap<String, ThreadInfoState>,
-    pub group_rename_input: String,
+    /// What was typed over the open group's name, if anything.
+    pub group_rename_input: Option<String>,
     pub group_note_input: String,
-    pub alias_input: String,
+    /// What was typed over the name of who the open chat is with, if anything.
+    pub alias_input: Option<String>,
 
     pub active_modal: Option<ActiveModal>,
     pub friends: Vec<Person>,
@@ -1226,9 +1266,9 @@ impl ZaloApp {
             sticker_results: Vec::new(),
             chat_info_open: false,
             thread_info: HashMap::new(),
-            group_rename_input: String::new(),
+            group_rename_input: None,
             group_note_input: String::new(),
-            alias_input: String::new(),
+            alias_input: None,
             active_modal: None,
             friends: Vec::new(),
             friend_requests: Vec::new(),
@@ -1709,6 +1749,13 @@ fn apply_motion_preference(reduced: bool, cx: &mut App) {
 }
 
 /// Tells the root of the window from what else a key press goes through.
+impl Message {
+    /// Asks `title` before doing `then`, which the button `yes` stands for.
+    pub fn ask(title: impl Into<String>, text: &'static str, yes: &'static str, then: Message) -> Self {
+        Self::Ask(Question { title: title.into(), text, yes, then: Box::new(then) })
+    }
+}
+
 const KEY_CONTEXT: &str = "Zalo";
 
 fn key_pressed(keystroke: &Keystroke) -> Message {

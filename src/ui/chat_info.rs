@@ -27,12 +27,13 @@ use crate::ui::icons::{
 use crate::ui::motion::{self, Motion};
 use crate::ui::pictures::Picture;
 use crate::ui::theme::{accent_swatch_color, hex, lerp_color, Color, M3Palette, Radius};
+use crate::ui::thread_list::display_name;
 use crate::ui::typography::{self as ty, BOLD, MEDIUM, SEMIBOLD};
 use crate::ui::widgets::{
     avatar, col, hscroll_area, icon_button, m3_switch, pill_chip, pressable, row, rounded_image,
-    scroll_area,
+    scroll_area, Pressable,
 };
-use crate::ui::{InputOptions, Message, ThreadInfoState, ZaloApp};
+use crate::ui::{InputOptions, Message, Question, ThreadInfoState, ZaloApp};
 
 /// Sections that animate in on open (later ones are below the fold anyway).
 const STAGGER_SECTIONS: usize = 6;
@@ -78,13 +79,9 @@ pub fn view_chat_info(
     let mut sections: Vec<AnyElement> = Vec::new();
 
     // ---- Hero: 92px avatar, `headlineSmall` Bold name, presence / members.
-    let display_name = if app.settings.hide_names {
-        if is_group { "Group chat" } else { "Contact" }.to_string()
-    } else if thread.name.is_empty() {
-        thread.id.clone()
-    } else {
-        thread.name.clone()
-    };
+    let display_name = display_name(app, thread);
+    // The field to change it starts with the name, unless names are hidden.
+    let name_in_field = if app.settings.hide_names { "" } else { thread.name.as_str() };
     let subtitle = if is_group {
         let count = info.and_then(ThreadInfoState::member_count);
         Some(count.map_or("Group conversation".to_string(), |count| format!("{count} members")))
@@ -450,12 +447,18 @@ pub fn view_chat_info(
         }
     } else {
         // ---- Contact settings: nickname and disappearing messages.
+        let save = Message::SaveFriendAlias(thread.id.clone());
+        let (button, change) = match app.alias_input.as_deref().map(str::trim) {
+            Some("") => ("Reset", Some(Message::ResetFriendAlias(thread.id.clone()))),
+            Some(typed) if typed != name_in_field.trim() => ("Save", Some(save.clone())),
+            _ => ("Save", None),
+        };
         let alias_input = app.text_input(
             "alias",
-            &app.alias_input,
-            InputOptions::placeholder("Edit nickname"),
+            app.alias_input.as_deref().unwrap_or(name_in_field),
+            InputOptions::placeholder("Nickname"),
             Message::AliasInputChanged,
-            Some(Message::SaveFriendAlias(thread.id.clone())),
+            change.clone(),
             window,
             cx,
         );
@@ -474,14 +477,10 @@ pub fn view_chat_info(
                     .text_color(p.on_surface)
                     .child(crate::ui::widgets::bare_input(&alias_input)),
             )
-            .child(text_button(
-                rid("alias-save"),
-                "Save",
-                &p,
-                motion,
-                Message::SaveFriendAlias(thread.id.clone()),
-                cx,
-            ));
+            .child(
+                text_button(rid("alias-save"), button, &p, motion, change.clone().unwrap_or(save), cx)
+                    .disabled(change.is_none()),
+            );
         sections.push(
             info_card(
                 div()
@@ -737,7 +736,7 @@ pub fn view_chat_info(
                 app,
                 "group-rename",
                 "New group name",
-                &app.group_rename_input,
+                app.group_rename_input.as_deref().unwrap_or(name_in_field),
                 Message::GroupRenameInputChanged,
                 Message::RenameGroup(thread.id.clone()),
                 "Rename",
@@ -800,37 +799,29 @@ pub fn view_chat_info(
                 .child(info_row(None, ICON_EDIT, "Rename group", None, false, None, &p, motion, cx))
                 .child(rename_input);
         }
-        group_card = group_card
-            .child(divider(&p))
-            .child(info_row(
-                Some(rid("leave")),
-                ICON_LOGOUT,
-                "Leave group",
-                None,
-                true,
-                Some(Message::LeaveGroup {
-                    group_id: thread.id.clone(),
-                    silent: false,
-                }),
-                &p,
-                motion,
-                cx,
-            ))
-            .child(divider(&p))
-            .child(info_row(
-                Some(rid("leave-silent")),
-                ICON_LOGOUT,
+        for (id, label, silent, text) in [
+            ("leave", "Leave group", false, "You won't get its messages any more, and the chat is removed here."),
+            (
+                "leave-silent",
                 "Leave silently",
+                true,
+                "You won't get its messages any more, and the chat is removed here. Only the group's owner \
+                 and deputies are told.",
+            ),
+        ] {
+            let leave = Message::LeaveGroup { group_id: thread.id.clone(), silent };
+            group_card = group_card.child(divider(&p)).child(info_row(
+                Some(rid(id)),
+                ICON_LOGOUT,
+                label,
                 None,
                 true,
-                Some(Message::LeaveGroup {
-                    group_id: thread.id.clone(),
-                    silent: true,
-                }),
+                Some(Message::ask(format!("Leave {display_name}?"), text, "Leave", leave)),
                 &p,
                 motion,
                 cx,
             ));
+        }
         sections.push(info_card(group_card, &p).into_any_element());
     }
 
@@ -878,21 +869,22 @@ pub fn view_chat_info(
     // ---- Danger zone.
     let mut danger = div().flex().flex_col();
     if !is_group {
+        let blocked = app.settings.blocked_users.contains(&thread.id);
+        let block = Message::BlockUser { user_id: thread.id.clone(), block: !blocked };
+        let (label, block) = if blocked {
+            ("Unblock user", block)
+        } else {
+            let text = "They won't be able to message or call you on Zalo until you unblock them.";
+            ("Block user", Message::ask(format!("Block {display_name}?"), text, "Block", block))
+        };
+        let unfriend = Message::ask(
+            format!("Unfriend {display_name}?"),
+            "You will be removed from each other's Zalo friends list.",
+            "Unfriend",
+            Message::RemoveFriend(thread.id.clone()),
+        );
         danger = danger
-            .child(info_row(
-                Some(rid("block")),
-                ICON_BLOCK,
-                "Block user",
-                None,
-                true,
-                Some(Message::BlockUser {
-                    user_id: thread.id.clone(),
-                    block: true,
-                }),
-                &p,
-                motion,
-                cx,
-            ))
+            .child(info_row(Some(rid("block")), ICON_BLOCK, label, None, !blocked, Some(block), &p, motion, cx))
             .child(divider(&p))
             .child(info_row(
                 Some(rid("unfriend")),
@@ -900,7 +892,7 @@ pub fn view_chat_info(
                 "Unfriend",
                 None,
                 true,
-                Some(Message::RemoveFriend(thread.id.clone())),
+                Some(unfriend),
                 &p,
                 motion,
                 cx,
@@ -913,7 +905,7 @@ pub fn view_chat_info(
         "Delete conversation",
         None,
         true,
-        Some(Message::OpenDeleteModal(tref.clone())),
+        Some(Message::Ask(Question::delete_chat(tref.clone()))),
         &p,
         motion,
         cx,
@@ -1080,7 +1072,7 @@ fn text_button(
     motion: Motion,
     msg: Message,
     cx: &Context<ZaloApp>,
-) -> AnyElement {
+) -> Pressable {
     pressable(id, p.primary)
         .radius(20.0)
         .motion(motion)
@@ -1091,7 +1083,6 @@ fn text_button(
         .items_center()
         .on_click_msg(msg, cx)
         .child(ty::label_large(label.to_string()).text_color(p.primary).whitespace_nowrap())
-        .into_any_element()
 }
 
 /// A text field with an action, indented under an `InfoActionRow`.
@@ -1341,11 +1332,12 @@ fn member_row(
                 ICON_PERSON_REMOVE,
                 p.error,
                 p,
-                Message::OpenRemoveMember {
-                    name: name.to_string(),
-                    group_id: group_id.to_string(),
-                    user_id: user_id.to_string(),
-                },
+                Message::ask(
+                    format!("Remove {name}?"),
+                    "They won't be in this group any more.",
+                    "Remove",
+                    Message::RemoveGroupMember { group_id: group_id.to_string(), user_id: user_id.to_string() },
+                ),
                 cx,
             )
             .motion(motion),

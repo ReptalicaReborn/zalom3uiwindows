@@ -584,6 +584,20 @@ impl ZaloApp {
         )
     }
 
+    /// Has the core do `what` with the session.
+    fn change_session(
+        &self,
+        what: &'static str,
+        done: fn(Result<SessionStatus, String>) -> Message,
+    ) -> Task<Message> {
+        let b = self.backend.clone();
+        let s = self.settings.server.clone();
+        Task::perform(
+            async move { b.request_json::<SessionStatus>(&s, "POST", &format!("/api/{what}"), None).await },
+            done,
+        )
+    }
+
     pub(crate) fn fetch_threads_task(&self) -> Task<Message> {
         self.load_threads(Message::ThreadsLoaded)
     }
@@ -880,14 +894,9 @@ impl ZaloApp {
         let s = self.settings.server.clone();
         Task::perform(
             async move {
-                let received = b
-                    .request_json::<Vec<FriendRequest>>(&s, "GET", "/api/friend-requests", None)
-                    .await
-                    .unwrap_or_default();
-                let sent = b
-                    .request_json::<Vec<FriendRequest>>(&s, "GET", "/api/friend-requests/sent", None)
-                    .await
-                    .unwrap_or_default();
+                let requests = |path| b.request_json::<Vec<FriendRequest>>(&s, "GET", path, None);
+                let received = requests("/api/friend-requests").await.ok();
+                let sent = requests("/api/friend-requests/sent").await.ok();
                 (received, sent)
             },
             |(received, sent)| Message::FriendRequestsLoaded { received, sent },
@@ -1132,9 +1141,9 @@ impl ZaloApp {
         self.chat_scrolled_up = false;
         self.chat_unread_below = 0;
         self.chat_info_open = false;
-        self.group_rename_input.clear();
+        self.group_rename_input = None;
         self.group_note_input.clear();
-        self.alias_input.clear();
+        self.alias_input = None;
 
         self.active_modal = None;
         self.last_modal = None;
@@ -2106,7 +2115,8 @@ impl ZaloApp {
         let key = tref.key();
         if self.active_thread.as_ref() != Some(&tref) {
             // Typed for the chat that was open; saved here, they would go to this one.
-            self.alias_input.clear();
+            self.alias_input = None;
+            self.group_rename_input = None;
             self.group_note_input.clear();
             self.reply_to = None;
             self.composer_panel = ComposerPanel::None;
@@ -2126,8 +2136,6 @@ impl ZaloApp {
         self.in_chat_search_query.clear();
         self.in_chat_search_cursor = 0;
         self.composer_text = self.settings.drafts.get(&key).cloned().unwrap_or_default();
-        self.group_rename_input =
-            self.thread(&tref.kind, &tref.id).map(|t| t.name.clone()).unwrap_or_default();
 
         self.chats_not_loaded.remove(&key);
         let mut tasks = vec![
@@ -2162,6 +2170,20 @@ impl ZaloApp {
         if self.active_thread.as_ref() == Some(chat) {
             self.scroll_to_newest();
         }
+    }
+
+    /// Has the core drop a chat, or tell Zalo something about a friend. `then` gets `done` if it did.
+    fn have_core(
+        &self,
+        method: &'static str,
+        path: String,
+        body: Option<Value>,
+        done: &'static str,
+        then: impl FnOnce(Result<&'static str, String>) -> Message + Send + 'static,
+    ) -> Task<Message> {
+        let b = self.backend.clone();
+        let s = self.settings.server.clone();
+        Task::perform(async move { b.request_empty(&s, method, &path, body).await.map(|()| done) }, then)
     }
 
     fn close_chat(&mut self) {
@@ -2507,17 +2529,14 @@ impl ZaloApp {
                     Task::none()
                 }
             },
-            Message::StartQrLogin => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_json::<SessionStatus>(&s, "POST", "/api/login", None)
-                            .await
-                    },
-                    Message::StatusLoaded,
-                )
+            Message::SessionChanged(res) => {
+                if let (Err(err), true) = (&res, self.status.is_logged_in()) {
+                    // Only the login screen shows it by itself.
+                    self.tell_failure(err.clone(), None);
+                }
+                self.update_inner(Message::StatusLoaded(res))
             }
+            Message::StartQrLogin => self.change_session("login", Message::SessionChanged),
             Message::PollStatus => {
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
@@ -2532,34 +2551,22 @@ impl ZaloApp {
                     },
                 )
             }
-            Message::RetryConnection => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_json::<SessionStatus>(&s, "POST", "/api/retry", None)
-                            .await
-                    },
-                    Message::StatusLoaded,
-                )
-            }
+            Message::RetryConnection => self.change_session("retry", Message::SessionChanged),
             Message::ToggleLoginHelp => {
                 self.login_help_expanded = !self.login_help_expanded;
                 Task::none()
             }
-            Message::Logout => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                self.clear_account_data();
-                self.settings_open = false;
-                Task::perform(
-                    async move {
-                        b.request_json::<SessionStatus>(&s, "POST", "/api/logout", None)
-                            .await
-                    },
-                    Message::StatusLoaded,
-                )
-            }
+            Message::Logout => self.change_session("logout", Message::LoggedOut),
+            Message::LoggedOut(res) => match res {
+                Ok(status) => {
+                    self.settings_open = false;
+                    self.apply_status(status, true)
+                }
+                Err(err) => {
+                    self.tell_failure(format!("Couldn't log out: {err}"), None);
+                    Task::none()
+                }
+            },
             Message::RestartCore => {
                 let b = self.backend.clone();
                 Task::perform(
@@ -2567,28 +2574,8 @@ impl ZaloApp {
                     Message::CoreRestarted,
                 )
             }
-            Message::PauseListener => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_json::<SessionStatus>(&s, "POST", "/api/listener/pause", None)
-                            .await
-                    },
-                    Message::StatusLoaded,
-                )
-            }
-            Message::ResumeListener => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_json::<SessionStatus>(&s, "POST", "/api/listener/resume", None)
-                            .await
-                    },
-                    Message::StatusLoaded,
-                )
-            }
+            Message::PauseListener => self.change_session("listener/pause", Message::SessionChanged),
+            Message::ResumeListener => self.change_session("listener/resume", Message::SessionChanged),
 
             // ---- App Lock ----
             Message::PinInputChanged(v) => {
@@ -3016,32 +3003,15 @@ impl ZaloApp {
                 self.show_toast("Moved conversation to main list.");
                 Task::none()
             }
-            Message::OpenDeleteModal(tref) => {
-                self.thread_menu_open = None;
-                self.active_modal = Some(ActiveModal::DeleteThread(tref));
-                Task::none()
+            Message::DeleteThread(tref) => {
+                let path = format!("/api/threads/{}/{}", tref.kind, tref.id);
+                self.have_core("DELETE", path, None, "Conversation deleted.", |res| Message::ThreadGone { tref, res })
             }
-            Message::ConfirmDeleteThread(tref) => {
-                self.active_modal = None;
-                let closed = if self.active_thread.as_ref() == Some(&tref) {
-                    self.update_inner(Message::CloseActiveThread)
-                } else {
-                    Task::none()
-                };
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                let delete = Task::perform(
-                    async move {
-                        let path = format!("/api/threads/{}/{}", tref.kind, tref.id);
-                        let res = b.request_empty(&s, "DELETE", &path, None).await;
-                        (tref, res)
-                    },
-                    |(tref, res)| Message::ThreadDeleted { tref, res },
-                );
-                Task::batch([closed, delete])
-            }
-            Message::ThreadDeleted { tref, res } => {
+            Message::ThreadGone { tref, res } => {
                 if res.is_ok() {
+                    if self.active_thread.as_ref() == Some(&tref) {
+                        self.close_chat();
+                    }
                     let key = tref.key();
                     // A draft would keep the chat in the list.
                     self.drop_draft(&key);
@@ -3050,7 +3020,7 @@ impl ZaloApp {
                     self.no_more_history_threads.remove(&key);
                     self.messages_changed();
                 }
-                self.update_inner(Message::ActionResult(res.map(|_| "Conversation deleted.".to_string())))
+                self.update_inner(Message::ActionResult(res.map(str::to_string)))
             }
             Message::ToggleVipChat(key) => {
                 if !self.settings.vip_chats.remove(&key) {
@@ -4419,67 +4389,61 @@ impl ZaloApp {
                 Task::none()
             }
             Message::AliasInputChanged(v) => {
-                self.alias_input = v;
+                self.alias_input = Some(v);
                 Task::none()
             }
             Message::SaveFriendAlias(user_id) => {
-                let alias = self.alias_input.trim().to_string();
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        if alias.is_empty() {
-                            b.request_empty(&s, "DELETE", &format!("/api/friends/{user_id}/alias"), None)
-                                .await
-                                .map(|_| "Alias removed.".to_string())
-                        } else {
-                            b.request_empty(
-                                &s,
-                                "PUT",
-                                &format!("/api/friends/{user_id}/alias"),
-                                Some(json!({ "alias": alias })),
-                            )
-                            .await
-                            .map(|_| "Alias saved.".to_string())
-                        }
-                    },
-                    Message::ActionResult,
-                )
+                let Some(alias) = self.alias_input.as_deref().map(str::trim).filter(|a| !a.is_empty()) else {
+                    return Task::none();
+                };
+                let path = format!("/api/friends/{user_id}/alias");
+                let body = Some(json!({ "alias": alias }));
+                self.have_core("PUT", path, body, "Nickname saved.", |res| Message::FriendsChanged { user_id, res })
+            }
+            Message::ResetFriendAlias(user_id) => {
+                let path = format!("/api/friends/{user_id}/alias");
+                self.have_core("DELETE", path, None, "Nickname reset.", |res| Message::FriendsChanged { user_id, res })
             }
             Message::BlockUser { user_id, block } => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                let method = if block { "POST" } else { "DELETE" };
-                Task::perform(
-                    async move {
-                        b.request_empty(&s, method, &format!("/api/users/{user_id}/block"), None)
-                            .await
-                            .map(|_| if block { "User blocked." } else { "User unblocked." }.to_string())
-                    },
-                    Message::ActionResult,
-                )
+                let path = format!("/api/users/{user_id}/block");
+                let (method, done) = if block { ("POST", "User blocked.") } else { ("DELETE", "User unblocked.") };
+                self.have_core(method, path, None, done, move |res| Message::UserBlocked { user_id, block, res })
+            }
+            Message::UserBlocked { user_id, block, res } => {
+                if res.is_ok() {
+                    if block {
+                        self.settings.blocked_users.insert(user_id);
+                    } else {
+                        self.settings.blocked_users.remove(&user_id);
+                    }
+                    self.save_settings();
+                }
+                self.update_inner(Message::ActionResult(res.map(str::to_string)))
             }
             Message::RemoveFriend(user_id) => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_empty(&s, "DELETE", &format!("/api/friends/{user_id}"), None)
-                            .await
-                            .map(|_| "Friend removed.".to_string())
-                    },
-                    Message::ActionResult,
-                )
+                let path = format!("/api/friends/{user_id}");
+                self.have_core("DELETE", path, None, "Friend removed.", |res| Message::FriendsChanged { user_id, res })
+            }
+            Message::FriendsChanged { user_id, res } => {
+                if res.is_ok() {
+                    self.friend_requests.retain(|request| request.id != user_id);
+                    self.sent_requests.retain(|request| request.id != user_id);
+                    if self.active_thread.as_ref().is_some_and(|open| open.kind == "user" && open.id == user_id) {
+                        self.alias_input = None;
+                    }
+                }
+                let told = self.update_inner(Message::ActionResult(res.map(str::to_string)));
+                Task::batch([told, self.fetch_friends_task()])
             }
             Message::GroupRenameInputChanged(v) => {
-                self.group_rename_input = v;
+                self.group_rename_input = Some(v);
                 Task::none()
             }
             Message::RenameGroup(group_id) => {
-                let name = self.group_rename_input.trim().to_string();
-                if name.is_empty() {
+                let typed = self.group_rename_input.as_deref().map(str::trim).filter(|name| !name.is_empty());
+                let Some(name) = typed.map(str::to_string) else {
                     return Task::none();
-                }
+                };
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 Task::perform(
@@ -4598,15 +4562,7 @@ impl ZaloApp {
                     Message::ActionResult,
                 )
             }
-            Message::OpenRemoveMember { group_id, user_id, name } => {
-                self.active_modal = Some(ActiveModal::RemoveMember { group_id, user_id, name });
-                Task::none()
-            }
-            Message::ConfirmRemoveMember => {
-                let Some(ActiveModal::RemoveMember { group_id, user_id, .. }) = self.active_modal.clone() else {
-                    return Task::none();
-                };
-                self.active_modal = None;
+            Message::RemoveGroupMember { group_id, user_id } => {
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 Task::perform(
@@ -4624,23 +4580,10 @@ impl ZaloApp {
                 )
             }
             Message::LeaveGroup { group_id, silent } => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                let closed = self.update_inner(Message::CloseActiveThread);
-                let leave = Task::perform(
-                    async move {
-                        b.request_empty(
-                            &s,
-                            "POST",
-                            &format!("/api/groups/{group_id}/leave"),
-                            Some(json!({ "silent": silent })),
-                        )
-                        .await
-                        .map(|_| "Left group.".to_string())
-                    },
-                    Message::ActionResult,
-                );
-                Task::batch([closed, leave])
+                let path = format!("/api/groups/{group_id}/leave");
+                let body = Some(json!({ "silent": silent }));
+                let tref = ThreadRef::new("group", group_id);
+                self.have_core("POST", path, body, "Left group.", |res| Message::ThreadGone { tref, res })
             }
             Message::ExportChat {
                 tref,
@@ -4678,6 +4621,19 @@ impl ZaloApp {
                 self.active_modal = None;
                 Task::none()
             }
+            Message::Ask(question) => {
+                self.thread_menu_open = None;
+                self.expanded_msg_id = None;
+                self.active_modal = Some(ActiveModal::Question(question));
+                Task::none()
+            }
+            Message::SayYes => {
+                let Some(ActiveModal::Question(question)) = self.active_modal.clone() else {
+                    return Task::none();
+                };
+                self.active_modal = None;
+                self.update_inner(*question.then)
+            }
             Message::OpenContacts(tab) => {
                 self.list_menu_open = false;
                 if tab != ContactsTab::JoinLink {
@@ -4697,8 +4653,12 @@ impl ZaloApp {
                 Task::none()
             }
             Message::FriendRequestsLoaded { received, sent } => {
-                self.friend_requests = received;
-                self.sent_requests = sent;
+                if let Some(received) = received {
+                    self.friend_requests = received;
+                }
+                if let Some(sent) = sent {
+                    self.sent_requests = sent;
+                }
                 Task::none()
             }
             Message::OpenUserThread { user_id, name } => self.open_chat(ThreadSummary {
@@ -4708,41 +4668,20 @@ impl ZaloApp {
                 ..Default::default()
             }),
             Message::OpenChat(chat) => self.open_chat(chat),
-            Message::AcceptFriendRequest(uid) => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_empty(&s, "POST", &format!("/api/friend-requests/{uid}/accept"), None)
-                            .await
-                            .map(|_| "Friend request accepted.".to_string())
-                    },
-                    Message::ActionResult,
-                )
+            Message::AcceptFriendRequest(user_id) => {
+                let path = format!("/api/friend-requests/{user_id}/accept");
+                let done = "Friend request accepted.";
+                self.have_core("POST", path, None, done, |res| Message::FriendsChanged { user_id, res })
             }
-            Message::RejectFriendRequest(uid) => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_empty(&s, "POST", &format!("/api/friend-requests/{uid}/reject"), None)
-                            .await
-                            .map(|_| "Friend request rejected.".to_string())
-                    },
-                    Message::ActionResult,
-                )
+            Message::RejectFriendRequest(user_id) => {
+                let path = format!("/api/friend-requests/{user_id}/reject");
+                let done = "Friend request rejected.";
+                self.have_core("POST", path, None, done, |res| Message::FriendsChanged { user_id, res })
             }
-            Message::CancelSentFriendRequest(uid) => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_empty(&s, "DELETE", &format!("/api/friend-requests/{uid}"), None)
-                            .await
-                            .map(|_| "Friend request canceled.".to_string())
-                    },
-                    Message::ActionResult,
-                )
+            Message::CancelSentFriendRequest(user_id) => {
+                let path = format!("/api/friend-requests/{user_id}");
+                let done = "Friend request canceled.";
+                self.have_core("DELETE", path, None, done, |res| Message::FriendsChanged { user_id, res })
             }
             Message::PhoneQueryChanged(v) => {
                 self.phone_query = v;
@@ -4776,22 +4715,17 @@ impl ZaloApp {
                 }
                 Task::none()
             }
-            Message::SendFriendRequest(uid) => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_empty(
-                            &s,
-                            "POST",
-                            "/api/friend-requests",
-                            Some(json!({ "userId": uid, "message": "Hi!" })),
-                        )
-                        .await
-                        .map(|_| "Friend request sent.".to_string())
-                    },
-                    Message::ActionResult,
-                )
+            Message::SendFriendRequest(user_id) => {
+                let body = Some(json!({ "userId": user_id, "message": "Hi!" }));
+                let (path, done) = ("/api/friend-requests".to_string(), "Friend request sent.");
+                self.have_core("POST", path, body, done, |res| Message::FriendRequestSent { user_id, res })
+            }
+            Message::FriendRequestSent { user_id, res } => {
+                if let (Ok(_), Some(found)) = (&res, &mut self.found_user) {
+                    found.requested |= found.id == user_id;
+                }
+                let told = self.update_inner(Message::ActionResult(res.map(str::to_string)));
+                Task::batch([told, self.fetch_friend_requests_task()])
             }
             Message::NewGroupNameChanged(v) => {
                 self.new_group_name = v;

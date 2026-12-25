@@ -1517,6 +1517,12 @@ fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) ->
 
     let name = app.status.own_name.clone().unwrap_or_else(|| "Not signed in".to_string());
     let id = app.status.own_id.clone().unwrap_or_else(|| "—".to_string());
+    let log_out = Message::ask(
+        "Log out?",
+        "You'll need to scan a QR code with the Zalo app to log in again.",
+        "Log out",
+        Message::Logout,
+    );
     let items = vec![
         Item::Body(
             body(14.0)
@@ -1543,7 +1549,7 @@ fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) ->
             "Log out",
             "Clear session credentials and return to QR login",
             p.error,
-            small_button("settings-logout", None, "Log out", ButtonKind::Danger, p, app, Message::Logout, cx),
+            small_button("settings-logout", None, "Log out", ButtonKind::Danger, p, app, log_out, cx),
             p,
         ),
     ];

@@ -44,7 +44,7 @@ use crate::ui::theme::{
     elevation_shadow, grouped_bubble_radius, hex, sender_name_color, with_alpha, Color, M3Palette,
     Radius,
 };
-use crate::ui::thread_list::list_pane_width;
+use crate::ui::thread_list::{display_name, list_pane_width};
 use crate::ui::typography::{self as ty, BOLD, MEDIUM, SEMIBOLD};
 use crate::ui::widgets::{
     avatar, bare_input, button, col, filled_icon_button, hscroll_area, icon_button, pressable,
@@ -412,20 +412,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
-    }
-}
-
-fn chat_display_name(app: &ZaloApp, thread: &ThreadSummary) -> String {
-    if app.settings.hide_names {
-        if thread.kind == "group" {
-            "Group chat".to_string()
-        } else {
-            "Contact".to_string()
-        }
-    } else if thread.name.is_empty() {
-        thread.id.clone()
-    } else {
-        thread.name.clone()
     }
 }
 
@@ -980,7 +966,7 @@ fn chat_top_bar(
 
     let subtitle: Option<(String, Color)> = match typing {
         Some(who) => Some((
-            if is_group && !who.is_empty() {
+            if is_group && !who.is_empty() && !app.settings.hide_names {
                 format!("{who} is typing…")
             } else {
                 "typing…".to_string()
@@ -991,7 +977,7 @@ fn chat_top_bar(
     };
 
     let mut title_col = col().flex_1().min_w(px(0.0)).child(
-        ty::title_medium(chat_display_name(app, thread))
+        ty::title_medium(display_name(app, thread))
             .text_color(p.on_surface)
             .truncate(),
     );
@@ -2932,10 +2918,12 @@ fn focused_message_overlay(
             ICON_UNDO,
             "Recall",
             true,
-            Message::RecallMessage {
-                tref: thread.thread_ref(),
-                msg_id: msg.id.clone(),
-            },
+            Message::ask(
+                "Recall this message?",
+                "It is removed for everyone in the chat.",
+                "Recall",
+                Message::RecallMessage { tref: thread.thread_ref(), msg_id: msg.id.clone() },
+            ),
             p,
             motion,
             cx,
@@ -2946,10 +2934,12 @@ fn focused_message_overlay(
         ICON_DELETE,
         "Delete for me",
         true,
-        Message::DeleteMessage {
-            tref: thread.thread_ref(),
-            msg_id: msg.id.clone(),
-        },
+        Message::ask(
+            "Delete this message?",
+            "It is removed only for you.",
+            "Delete",
+            Message::DeleteMessage { tref: thread.thread_ref(), msg_id: msg.id.clone() },
+        ),
         p,
         motion,
         cx,
@@ -3818,6 +3808,12 @@ fn view_poll_card(
     }
 
     if poll.can_close && !poll.closed {
+        let close = Message::ask(
+            "Close this poll?",
+            "Nobody can vote after it is closed. Results stay visible.",
+            "Close poll",
+            Message::LockPoll(poll.poll_id),
+        );
         c = c.child(stop_bubble_click(
             pressable(
                 SharedString::from(format!("poll-close-{}", poll.poll_id)),
@@ -3827,7 +3823,7 @@ fn view_poll_card(
             .motion(motion)
             .px(px(12.0))
             .py(px(8.0))
-            .on_click_msg(Message::LockPoll(poll.poll_id), cx)
+            .on_click_msg(close, cx)
             .child(ty::label_large("Close poll").text_color(fg)),
         ));
     }

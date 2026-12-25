@@ -776,10 +776,10 @@ async fn a_deleted_chat_does_not_stay_for_its_draft() {
     rig.send(Message::SelectThread(user("111"))).await;
     rig.send(Message::ComposerTextChanged("Never mind".to_string())).await;
     rig.core.fail("DELETE /api/threads/user/111", "Zalo is unreachable");
-    rig.send(Message::ConfirmDeleteThread(user("111"))).await;
+    rig.send(Message::DeleteThread(user("111"))).await;
     assert_eq!(rig.app.settings.drafts["user:111"], "Never mind");
     rig.core.reply("DELETE /api/threads/user/111", 204, json!(null));
-    rig.send(Message::ConfirmDeleteThread(user("111"))).await;
+    rig.send(Message::DeleteThread(user("111"))).await;
     assert!(rig.app.settings.drafts.is_empty());
 }
 
@@ -1073,7 +1073,7 @@ async fn a_deleted_chat_stays_empty_when_they_write_again() {
     let chat = user("111");
     rig.core.reply("GET /api/threads/user/111/messages", 200, messages(&chat, 1..4));
     rig.send(Message::SelectThread(chat.clone())).await;
-    rig.send(Message::ConfirmDeleteThread(chat.clone())).await;
+    rig.send(Message::DeleteThread(chat.clone())).await;
     assert_eq!(rig.app.active_thread, None);
     eventually("notifications are on again", || {
         rig.core.sent("PUT /api/presence").last() == Some(&json!({ "kind": null, "id": null }))
@@ -1088,12 +1088,165 @@ async fn a_deleted_chat_stays_empty_when_they_write_again() {
 async fn a_nickname_typed_for_one_chat_is_not_offered_in_another() {
     let mut rig = Rig::new().await;
     rig.send(Message::SelectThread(user("111"))).await;
-    rig.app.alias_input = "Boss".to_string();
+    rig.send(Message::AliasInputChanged("Boss".to_string())).await;
     rig.app.group_note_input = "Lunch".to_string();
     rig.send(Message::SelectThread(user("111"))).await;
-    assert_eq!(rig.app.alias_input, "Boss");
+    assert_eq!(rig.app.alias_input.as_deref(), Some("Boss"));
     rig.send(Message::SelectThread(user("222"))).await;
-    assert_eq!((rig.app.alias_input.as_str(), rig.app.group_note_input.as_str()), ("", ""));
+    assert_eq!((rig.app.alias_input.as_deref(), rig.app.group_note_input.as_str()), (None, ""));
+}
+
+#[tokio::test]
+async fn a_nickname_goes_only_when_that_is_asked_for() {
+    let mut rig = Rig::new().await;
+    let alias = "/api/friends/111/alias";
+    rig.send(Message::SelectThread(user("111"))).await;
+    for nothing in ["", "  "] {
+        rig.send(Message::AliasInputChanged(nothing.to_string())).await;
+        rig.send(Message::SaveFriendAlias("111".to_string())).await;
+    }
+    rig.send(Message::AliasInputChanged(" Boss ".to_string())).await;
+    rig.core.fail(&format!("PUT {alias}"), "Zalo is unreachable");
+    rig.send(Message::SaveFriendAlias("111".to_string())).await;
+    assert_eq!(rig.app.alias_input.as_deref(), Some(" Boss "), "it's still there to be saved");
+
+    rig.core.reply(&format!("PUT {alias}"), 204, json!(null));
+    rig.send(Message::SaveFriendAlias("111".to_string())).await;
+    assert_eq!(rig.core.sent(&format!("PUT {alias}")), [json!({ "alias": "Boss" }), json!({ "alias": "Boss" })]);
+    assert_eq!(rig.app.alias_input, None, "the field follows the name again");
+    assert!(rig.core.calls(&format!("DELETE {alias}")).is_empty());
+    rig.send(Message::ResetFriendAlias("111".to_string())).await;
+    assert_eq!(rig.core.calls(&format!("DELETE {alias}")).len(), 1);
+}
+
+#[tokio::test]
+async fn what_cannot_be_undone_is_done_after_a_yes() {
+    let mut rig = Rig::new().await;
+    let (chat, route) = (user("111"), "DELETE /api/threads/user/111");
+    let question = || Message::Ask(Question::delete_chat(chat.clone()));
+    rig.send(question()).await;
+    assert!(matches!(rig.app.active_modal, Some(ActiveModal::Question(_))));
+    rig.send(Message::CloseModal).await;
+    rig.send(Message::SayYes).await;
+    assert!(rig.core.calls(route).is_empty(), "the question was gone");
+
+    rig.send(question()).await;
+    rig.send(Message::SayYes).await;
+    rig.send(Message::SayYes).await;
+    assert_eq!((rig.app.active_modal.clone(), rig.core.calls(route).len()), (None, 1));
+}
+
+#[tokio::test]
+async fn a_group_that_could_not_be_left_stays_open() {
+    let mut rig = Rig::new().await;
+    let (team, route) = (group("222"), "POST /api/groups/222/leave");
+    rig.send(Message::SelectThread(team.clone())).await;
+    rig.core.fail(route, "Zalo is unreachable");
+    let leave = Message::LeaveGroup { group_id: "222".to_string(), silent: true };
+    rig.send(leave.clone()).await;
+    assert_eq!(rig.app.active_thread, Some(team));
+    assert!(rig.toast().contains("Zalo is unreachable"), "{}", rig.toast());
+
+    rig.core.reply(route, 204, json!(null));
+    rig.send(leave.clone()).await;
+    assert_eq!((rig.app.active_thread.as_ref(), rig.toast()), (None, "Left group."));
+
+    // Left from the background, it doesn't close another chat.
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.send(leave).await;
+    assert_eq!(rig.app.active_thread, Some(user("111")));
+}
+
+#[tokio::test]
+async fn whoever_was_blocked_can_be_unblocked() {
+    let mut rig = Rig::new().await;
+    let block = |block| Message::BlockUser { user_id: "111".to_string(), block };
+    rig.core.fail("POST /api/users/111/block", "Zalo is unreachable");
+    rig.send(block(true)).await;
+    assert!(rig.app.settings.blocked_users.is_empty());
+    rig.core.reply("POST /api/users/111/block", 204, json!(null));
+    rig.send(block(true)).await;
+    assert!(rig.app.settings.blocked_users.contains("111"));
+
+    // The window may have been closed in between.
+    let saved = rig.app.backend.settings.desktop_settings();
+    assert!(saved.blocked_users.contains("111"));
+    rig.send(block(false)).await;
+    assert_eq!(rig.core.calls("DELETE /api/users/111/block").len(), 1);
+    assert!(rig.app.settings.blocked_users.is_empty());
+}
+
+#[tokio::test]
+async fn an_answered_friend_request_is_gone_at_once() {
+    let mut rig = Rig::new().await;
+    let requests = |ids: &[&str]| {
+        json!(ids.iter().map(|id| json!({ "id": id, "name": id, "avatar": "" })).collect::<Vec<_>>())
+    };
+    rig.core.reply("GET /api/friend-requests", 200, requests(&["1", "2", "3"]));
+    rig.core.reply("GET /api/friend-requests/sent", 200, requests(&["4", "5"]));
+    rig.send(Message::OpenContacts(ContactsTab::Received)).await;
+    let shown = |rig: &Rig| {
+        let ids = |list: &[FriendRequest]| list.iter().map(|r| r.id.clone()).collect::<Vec<_>>().join(" ");
+        (ids(&rig.app.friend_requests), ids(&rig.app.sent_requests))
+    };
+    assert_eq!(shown(&rig), ("1 2 3".to_string(), "4 5".to_string()));
+
+    rig.core.reply("GET /api/friends", 200, json!([{ "id": "1", "name": "An", "avatar": "" }]));
+    rig.send(Message::AcceptFriendRequest("1".to_string())).await;
+    assert_eq!(rig.app.friends.len(), 1, "a friend now");
+    rig.send(Message::RejectFriendRequest("2".to_string())).await;
+    rig.send(Message::CancelSentFriendRequest("4".to_string())).await;
+    rig.core.fail("POST /api/friend-requests/3/reject", "Zalo is unreachable");
+    rig.send(Message::RejectFriendRequest("3".to_string())).await;
+    assert_eq!(shown(&rig), ("3".to_string(), "5".to_string()));
+
+    // What is known stays when it can't be loaded again.
+    rig.core.fail("GET /api/friend-requests", "Zalo is unreachable");
+    rig.core.reply("GET /api/friend-requests/sent", 200, requests(&["6"]));
+    rig.send(Message::OpenContacts(ContactsTab::Received)).await;
+    assert_eq!(shown(&rig), ("3".to_string(), "6".to_string()));
+
+    rig.core.reply("GET /api/friends", 200, json!([]));
+    rig.send(Message::RemoveFriend("1".to_string())).await;
+    assert!(rig.app.friends.is_empty());
+}
+
+#[tokio::test]
+async fn somebody_found_by_phone_is_asked_once() {
+    let mut rig = Rig::new().await;
+    let found = json!({ "id": "9", "name": "Chi", "avatar": "", "isFriend": false, "requested": false });
+    rig.core.reply("GET /api/users/find", 200, found);
+    rig.send(Message::PhoneQueryChanged("0901234567".to_string())).await;
+    rig.send(Message::FindUserByPhone).await;
+    rig.core.fail("POST /api/friend-requests", "Zalo is unreachable");
+    rig.send(Message::SendFriendRequest("9".to_string())).await;
+    assert!(!rig.app.found_user.as_ref().unwrap().requested);
+    rig.core.reply("POST /api/friend-requests", 204, json!(null));
+    rig.send(Message::SendFriendRequest("9".to_string())).await;
+    assert!(rig.app.found_user.as_ref().unwrap().requested);
+}
+
+#[tokio::test]
+async fn a_logout_that_did_not_work_leaves_everything_as_it_was() {
+    let mut rig = Rig::new().await;
+    rig.chats(json!([{ "id": "111", "kind": "user", "name": "Đức" }])).await;
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.app.settings_open = true;
+    rig.core.fail("POST /api/logout", "The server can't be reached");
+    rig.send(Message::Logout).await;
+    assert_eq!((rig.app.threads.len(), rig.app.settings_open), (1, true));
+    assert!(rig.toast().starts_with("Couldn't log out: "), "{}", rig.toast());
+
+    // The same goes for the rest of what can be done with the session.
+    rig.core.fail("POST /api/listener/pause", "The server is busy");
+    rig.send(Message::PauseListener).await;
+    assert_eq!(rig.app.status.state, "ready");
+    assert!(rig.toast().contains("The server is busy"), "{}", rig.toast());
+
+    rig.core.reply("POST /api/logout", 200, json!({ "state": "logged_out" }));
+    rig.send(Message::Logout).await;
+    assert_eq!((rig.app.threads.len(), rig.app.settings_open), (0, false));
+    assert!(!rig.app.status.is_logged_in());
 }
 
 /// A poll that takes several votes and new options, as the core sends it.

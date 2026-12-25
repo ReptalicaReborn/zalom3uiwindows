@@ -43,7 +43,7 @@ use crate::ui::widgets::{
     dropdown_menu, empty_state, fab, filter_chip, hscroll_area, icon_button, pressable, row,
     loading_indicator, section_header, sheet_action_row, spacer, ButtonKind,
 };
-use crate::ui::{ContactsTab, Message, ThreadFilter, ZaloApp};
+use crate::ui::{ContactsTab, Message, Question, ThreadFilter, ZaloApp};
 use crate::utils::{fold_for_search, format_thread_time, now_ms};
 
 /// Widget id of the search field, focused when search opens.
@@ -989,7 +989,7 @@ fn switch_row(
         .into_any_element()
 }
 
-fn display_name(app: &ZaloApp, thread: &ThreadSummary) -> String {
+pub(super) fn display_name(app: &ZaloApp, thread: &ThreadSummary) -> String {
     let name = if thread.name.is_empty() { &thread.id } else { &thread.name };
     shown_name(app, &thread.kind, name)
 }
@@ -1581,7 +1581,7 @@ fn thread_actions_sheet(
         "Delete",
         true,
         p,
-        Message::OpenDeleteModal(tref),
+        Message::Ask(Question::delete_chat(tref)),
         cx,
     ));
 
