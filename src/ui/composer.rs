@@ -17,10 +17,13 @@ use gpui_kit::{
     Styled, Window,
 };
 
-use crate::models::{ChatMessage, GroupMember, QuickReplyTemplate, StickerInfo, ThreadSummary};
+use crate::models::{
+    message_timer_label, ChatMessage, GroupMember, QuickReplyTemplate, StickerInfo, ThreadSummary,
+};
 use crate::ui::icons::{
     svg_icon, svg_icon_rotated, ICON_ADD, ICON_CLOSE, ICON_DELETE, ICON_EMOJI, ICON_MIC, ICON_PERSON,
     ICON_PHOTO, ICON_POLL, ICON_RECORD, ICON_SCHEDULE, ICON_SEARCH, ICON_SEND, ICON_STAR, ICON_STICKER,
+    ICON_TIMER,
 };
 use crate::ui::motion::{self, Motion};
 use crate::ui::pictures::{Picture, MAX_SIDE};
@@ -391,7 +394,8 @@ pub fn view_composer(
         let matches = suggest_members(members, name);
         if !matches.is_empty() {
             // Enter doesn't turn someone who was picked into another one with a longer name.
-            let picked = find_mentions(&text, &app.composer_mentions).iter().any(|(_, place)| place.start == at);
+            let picked = app.settings.draft_mentions.get(&key).map(Vec::as_slice).unwrap_or_default();
+            let picked = find_mentions(&text, picked).iter().any(|(_, place)| place.start == at);
             let pick = |m: &GroupMember| Message::InsertMention {
                 uid: m.id.clone(),
                 name: m.name.clone(),
@@ -707,6 +711,29 @@ pub fn view_composer(
             .on_click_msg(Message::CancelVoiceRecording, cx)
             .child(svg_icon(ICON_DELETE, 24.0, p.error))
     };
+
+    // Nothing else tells that what is sent from here won't stay.
+    if let Some(timer) = app.message_timer(&thread.thread_ref()).filter(|_| !recording) {
+        let set = if app.chat_info_open { Message::Noop } else { Message::ToggleChatInfo };
+        let chip = pressable("composer-timer", p.on_primary_container)
+            .surface(p.primary_container)
+            .radius(14.0)
+            .motion(motion)
+            .px(px(10.0))
+            .py(px(4.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .on_click_msg(set, cx)
+            .child(svg_icon(ICON_TIMER, 14.0, p.on_primary_container))
+            .child(
+                ty::label_small(format!("Messages disappear after {}", message_timer_label(timer)))
+                    .text_color(p.on_primary_container),
+            );
+        // In line with the field.
+        stack = stack.child(row().w_full().pl(px(64.0)).pt(px(4.0)).child(chip));
+    }
 
     let leading = if recording { discard() } else { plus };
     let composer_row = row()

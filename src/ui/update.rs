@@ -18,7 +18,7 @@ use crate::backend::tray::{spawn_exit_watchdog, TrayCommand};
 use crate::backend::BackendEvent;
 use crate::models::{
     ActiveCall, BoardNoteItem, ChatLabel, ChatMessage, CorePrefs, FoundUser, FriendRequest,
-    GroupLinkInfo, GroupMember, HistorySyncStatus, IncomingCall, LabelList, Person, PollDetail,
+    GroupLinkInfo, GroupMember, HistorySyncStatus, IncomingCall, LabelList, Mention, Person, PollDetail,
     QuickReplyTemplate, SavedMessage, SearchResults, ServerSettings, SessionStatus, StickerInfo,
     ThreadMessagesResponse, ThreadRef, ThreadSummary,
 };
@@ -373,6 +373,7 @@ impl ZaloApp {
         }
         if self.drafts_dirty {
             next.drafts = std::mem::take(&mut self.settings.drafts);
+            next.draft_mentions = std::mem::take(&mut self.settings.draft_mentions);
         }
         self.settings = next;
         self.thread_items_changed();
@@ -1115,7 +1116,6 @@ impl ZaloApp {
         self.list_menu_open = false;
 
         self.composer_text.clear();
-        self.composer_mentions.clear();
         self.composer_panel = ComposerPanel::None;
         self.reply_to = None;
         self.expanded_msg_id = None;
@@ -1435,13 +1435,16 @@ impl ZaloApp {
             self.chat_unread_below += 1;
         }
         self.messages_changed();
-        let list = self.messages_by_thread.entry(key).or_default();
+        let list = self.messages_by_thread.entry(key.clone()).or_default();
         // If this is a real echo of our own message, replace any matching optimistic `pending-*`
         // placeholder so there is never a duplicate bubble. It has only just arrived, so its time
         // says nothing: this PC's clock, which dated the placeholder, may be off.
         if msg.is_self && !msg.id.starts_with("pending-") {
-            reconcile_pending_placeholder(list, &msg, false);
+            if let Some(pending) = reconcile_pending_placeholder(list, &msg, false) {
+                self.sent_message_has_id(&pending, &msg.id);
+            }
         }
+        let list = self.messages_by_thread.entry(key).or_default();
         if let Some(existing) = list.iter_mut().find(|m| m.id == msg.id) {
             let ts_changed = existing.ts != msg.ts;
             *existing = msg;
@@ -1907,15 +1910,69 @@ impl ZaloApp {
         task
     }
 
+    /// The mentions picked in `text` with their places in it. Only groups have mentions.
+    fn mentions_in(chat: &ThreadRef, text: &str, picked: &[(String, String)]) -> Vec<Mention> {
+        if chat.kind != "group" {
+            return Vec::new();
+        }
+        let found = crate::utils::compute_utf16_mentions(text, picked);
+        found.into_iter().map(|(uid, pos, len)| Mention { uid, pos, len }).collect()
+    }
+
+    /// A text message to `chat` as the core takes it.
+    fn text_message(&self, chat: &ThreadRef, text: &str, mentions: &[Mention], reply: Option<&ChatMessage>) -> Value {
+        let mut message = json!({ "text": text });
+        if let Some(reply) = reply {
+            message["quoteId"] = json!(reply.id);
+        }
+        if !mentions.is_empty() {
+            message["mentions"] = json!(mentions);
+        }
+        if let Some(ttl) = self.message_timer(chat) {
+            message["ttl"] = json!(ttl);
+        }
+        message
+    }
+
+    /// How long messages sent to `chat` are to stay there, in ms, if they are to disappear.
+    pub(super) fn message_timer(&self, chat: &ThreadRef) -> Option<u64> {
+        self.settings.message_timers.get(&chat.key()).copied()
+    }
+
+    /// A message that was being sent has its id now: what was to be done with it can be.
+    fn sent_message_has_id(&mut self, pending: &str, id: &str) {
+        if let Some(reply) = self.reply_to.as_mut().filter(|reply| reply.id == pending) {
+            reply.id = id.to_string();
+        }
+        if self.expanded_msg_id.as_deref() == Some(pending) {
+            self.expanded_msg_id = Some(id.to_string());
+        }
+        if self.selected_msg_ids.remove(pending) {
+            self.selected_msg_ids.insert(id.to_string());
+        }
+        if let Some(ActiveModal::Forward { msg_ids }) = &mut self.active_modal {
+            for forwarded in msg_ids.iter_mut().filter(|forwarded| *forwarded == pending) {
+                *forwarded = id.to_string();
+            }
+        }
+    }
+
     /// Empties the composer of a message that is on its way out, and the chat's draft with it.
     /// Returns the picked mentions and the message replied to.
     fn take_composed(&mut self, tref: &ThreadRef) -> (Vec<(String, String)>, Option<ChatMessage>) {
         self.composer_text.clear();
-        self.settings.drafts.remove(&tref.key());
+        let mentions = self.drop_draft(&tref.key());
+        (mentions, self.reply_to.take())
+    }
+
+    /// Forgets a chat's draft. Returns the mentions picked in it.
+    fn drop_draft(&mut self, chat: &str) -> Vec<(String, String)> {
+        self.settings.drafts.remove(chat);
+        let mentions = self.settings.draft_mentions.remove(chat).unwrap_or_default();
         self.drafts_dirty = false;
         self.save_settings();
         self.thread_items_changed();
-        (std::mem::take(&mut self.composer_mentions), self.reply_to.take())
+        mentions
     }
 
     /// Returns text that couldn't be sent to where it was written: the composer, after anything
@@ -1938,10 +1995,12 @@ impl ZaloApp {
         let text = if nothing_since { text } else { format!("{since}\n{text}") };
         if open {
             self.composer_text = text.clone();
-            self.composer_mentions.extend(mentions);
             if nothing_since && self.reply_to.is_none() {
                 self.reply_to = reply;
             }
+        }
+        if !mentions.is_empty() {
+            self.settings.draft_mentions.entry(key.clone()).or_default().extend(mentions);
         }
         self.settings.drafts.insert(key, text);
         self.drafts_dirty = false;
@@ -2042,7 +2101,6 @@ impl ZaloApp {
             // Typed for the chat that was open; saved here, they would go to this one.
             self.alias_input.clear();
             self.group_note_input.clear();
-            self.composer_mentions.clear();
             self.reply_to = None;
             self.composer_panel = ComposerPanel::None;
         }
@@ -2973,8 +3031,10 @@ impl ZaloApp {
             }
             Message::ThreadDeleted { tref, res } => {
                 if res.is_ok() {
-                    // Otherwise the next message from them would bring the deleted ones back.
                     let key = tref.key();
+                    // A draft would keep the chat in the list.
+                    self.drop_draft(&key);
+                    // Otherwise the next message from them would bring the deleted ones back.
                     self.messages_by_thread.remove(&key);
                     self.no_more_history_threads.remove(&key);
                     self.messages_changed();
@@ -3025,6 +3085,7 @@ impl ZaloApp {
                         }
                         incoming.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
                         let incoming_len = incoming.len();
+                        let mut sent: Vec<(String, String)> = Vec::new();
                         for m in &incoming {
                             if !self.settings.data_saver {
                                 if let Some(u) = m.picture_url() {
@@ -3101,7 +3162,8 @@ impl ZaloApp {
                             } else {
                                 for m in &incoming {
                                     if m.is_self && !m.id.starts_with("pending-") {
-                                        reconcile_pending_placeholder(existing, m, true);
+                                        let pending = reconcile_pending_placeholder(existing, m, true);
+                                        sent.extend(pending.map(|pending| (pending, m.id.clone())));
                                     }
                                 }
                                 let mut by_id: HashMap<String, usize> = existing
@@ -3121,6 +3183,9 @@ impl ZaloApp {
                                 existing
                                     .sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
                             }
+                        }
+                        for (pending, id) in sent {
+                            self.sent_message_has_id(&pending, &id);
                         }
                         if self.in_chat_search_open
                             && self.active_thread.as_ref().is_some_and(|t| t.key() == key)
@@ -3223,8 +3288,6 @@ impl ZaloApp {
                 let known = self.thread_info.entry(key).or_default();
                 if let Some(info) = res.info {
                     *known = ThreadInfoState {
-                        // The disappearing-message timer is set here, not by the core: keep it.
-                        ttl_ms: known.ttl_ms,
                         group_link: known.group_link.take(),
                         board_notes: std::mem::take(&mut known.board_notes),
                         ..info
@@ -3256,7 +3319,7 @@ impl ZaloApp {
                     }
                     if now_empty {
                         self.settings.drafts.remove(&key);
-                        self.composer_mentions.clear();
+                        self.settings.draft_mentions.remove(&key);
                     } else {
                         self.settings.drafts.insert(key, v);
                     }
@@ -3306,17 +3369,15 @@ impl ZaloApp {
                     return Task::none();
                 }
                 let (picked_mentions, orig_reply) = self.take_composed(&tref);
-                let quote_id = orig_reply.as_ref().map(|m| m.id.clone());
-                let ttl_ms = self
-                    .thread_info
-                    .get(&tref.key())
-                    .map(|i| i.ttl_ms)
-                    .unwrap_or(0);
-
-                let mentions = if tref.kind == "group" {
-                    crate::utils::compute_utf16_mentions(&text, &picked_mentions)
+                let mentions = Self::mentions_in(&tref, &text, &picked_mentions);
+                let msg_payload = self.text_message(&tref, &text, &mentions, orig_reply.as_ref());
+                let ttl = self.message_timer(&tref);
+                // Standalone URL (no reply quote, no mentions) → try `/link` for a rich link
+                // preview, and fall back to plain `/messages` if link preview lookup fails.
+                let standalone_link = if orig_reply.is_none() && mentions.is_empty() {
+                    crate::utils::extract_standalone_http_url(&text)
                 } else {
-                    Vec::new()
+                    None
                 };
 
                 // Insert an optimistic outgoing bubble immediately so sent messages appear even
@@ -3342,14 +3403,7 @@ impl ZaloApp {
                         from_name: r.from_name.clone(),
                         text: r.in_words(),
                     }),
-                    mentions: mentions
-                        .iter()
-                        .map(|(uid, pos, len)| crate::models::Mention {
-                            uid: uid.clone(),
-                            pos: *pos,
-                            len: *len,
-                        })
-                        .collect(),
+                    mentions,
                     ..Default::default()
                 };
                 if let Some(th) = self.thread_mut(&tref.kind, &tref.id) {
@@ -3362,28 +3416,6 @@ impl ZaloApp {
                     .push(optimistic);
                 self.show_sent(&tref);
 
-                // Standalone URL (no reply quote, no mentions) → try `/link` for a rich link
-                // preview, and fall back to plain `/messages` if link preview lookup fails.
-                let standalone_link = if quote_id.is_none() && mentions.is_empty() {
-                    crate::utils::extract_standalone_http_url(&text)
-                } else {
-                    None
-                };
-
-                let mut msg_payload = json!({ "text": text });
-                if let Some(qid) = quote_id {
-                    msg_payload["quoteId"] = json!(qid);
-                }
-                if !mentions.is_empty() {
-                    msg_payload["mentions"] = json!(mentions
-                        .into_iter()
-                        .map(|(uid, pos, len)| json!({ "uid": uid, "pos": pos, "len": len }))
-                        .collect::<Vec<_>>());
-                }
-                if ttl_ms > 0 {
-                    msg_payload["ttl"] = json!(ttl_ms);
-                }
-
                 let msg_endpoint = format!("/api/threads/{}/{}/messages", tref.kind, tref.id);
                 let link_endpoint = format!("/api/threads/{}/{}/link", tref.kind, tref.id);
                 let orig_text = text;
@@ -3394,8 +3426,8 @@ impl ZaloApp {
                     async move {
                         if let Some(link) = standalone_link {
                             let mut link_payload = json!({ "link": link });
-                            if ttl_ms > 0 {
-                                link_payload["ttl"] = json!(ttl_ms);
+                            if let Some(ttl) = ttl {
+                                link_payload["ttl"] = json!(ttl);
                             }
                             if b.request_empty(&s, "POST", &link_endpoint, Some(link_payload))
                                 .await
@@ -3441,6 +3473,9 @@ impl ZaloApp {
                 let key = tref.key();
                 match res {
                     Ok(real_id) => {
+                        if let Some(id) = &real_id {
+                            self.sent_message_has_id(&temp_id, id);
+                        }
                         if let Some(list) = self.messages_by_thread.get_mut(&key) {
                             if let Some(rid) = real_id {
                                 let echo_already_present = list.iter().any(|m| m.id == rid);
@@ -3468,6 +3503,8 @@ impl ZaloApp {
                         if let Some(th) = self.thread_mut(&tref.kind, &tref.id) {
                             th.last_message = last;
                         }
+                        // There is nothing to reply to after all.
+                        self.reply_to.take_if(|reply| reply.id == temp_id);
                         self.give_back_unsent(&tref, orig_text, orig_mentions, orig_reply);
                         self.tell_failure(format!("Failed to send: {err}"), Some(&tref));
                         self.fetch_threads_task()
@@ -3485,8 +3522,9 @@ impl ZaloApp {
             }
             Message::InsertMention { uid, name, over } => {
                 let text = format!("@{name} ");
-                if !uid.is_empty() {
-                    self.composer_mentions.push((uid, name));
+                if let Some(chat) = self.active_thread.as_ref().filter(|_| !uid.is_empty()) {
+                    self.settings.draft_mentions.entry(chat.key()).or_default().push((uid, name));
+                    self.drafts_dirty = true;
                 }
                 Task::effect(Effect::TypeInComposer { over: Some(over), text })
             }
@@ -3640,6 +3678,10 @@ impl ZaloApp {
             Message::SendContactCard { tref, user_id } => {
                 self.composer_panel = ComposerPanel::None;
                 self.show_sent(&tref);
+                let mut card = json!({ "userId": user_id });
+                if let Some(ttl) = self.message_timer(&tref) {
+                    card["ttl"] = json!(ttl);
+                }
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 Task::perform(
@@ -3648,7 +3690,7 @@ impl ZaloApp {
                             &s,
                             "POST",
                             &format!("/api/threads/{}/{}/card", tref.kind, tref.id),
-                            Some(json!({ "userId": user_id })),
+                            Some(card),
                         )
                         .await
                         .map(|_| "Contact card sent.".to_string())
@@ -4344,12 +4386,15 @@ impl ZaloApp {
                 self.thread_items_changed();
                 self.save_thread_label_task(label_id, thread, on)
             }
-            Message::SetThreadTtl { tref, ttl_ms } => {
-                self.thread_info.entry(tref.key()).or_default().ttl_ms = ttl_ms;
-                self.show_toast(if ttl_ms == 0 {
-                    "Disappearing messages turned off."
-                } else {
-                    "Disappearing message TTL set for new messages."
+            Message::SetMessageTimer { tref, timer } => {
+                match timer {
+                    Some(ms) => self.settings.message_timers.insert(tref.key(), ms),
+                    None => self.settings.message_timers.remove(&tref.key()),
+                };
+                self.save_settings();
+                self.show_toast(match timer {
+                    Some(ms) => format!("New messages you send here disappear after {}.", crate::models::message_timer_label(ms)),
+                    None => "Disappearing messages turned off.".to_string(),
                 });
                 Task::none()
             }
@@ -5155,24 +5200,23 @@ impl ZaloApp {
                     .thread(&tref.kind, &tref.id)
                     .map(|t| t.name.clone())
                     .unwrap_or_else(|| tref.id.clone());
-                self.take_composed(&tref);
+                let (mentions, reply) = self.take_composed(&tref);
                 self.active_modal = None;
-                let item = json!({
-                    "kind": tref.kind,
-                    "threadId": tref.id,
-                    "threadName": thread_name,
-                    "text": text,
-                    "sendAt": now_ms() + mins * 60_000,
-                });
+                let places = Self::mentions_in(&tref, &text, &mentions);
+                let mut item = self.text_message(&tref, &text, &places, reply.as_ref());
+                item["kind"] = json!(tref.kind);
+                item["threadId"] = json!(tref.id);
+                item["threadName"] = json!(thread_name);
+                item["sendAt"] = json!(now_ms() + mins * 60_000);
                 let b = self.backend.clone();
                 Task::perform(
                     async move { b.scheduled_add_async(item).await },
-                    move |res| Message::MessageScheduled { tref, text, mins, res },
+                    move |res| Message::MessageScheduled { tref, text, mentions, reply, mins, res },
                 )
             }
-            Message::MessageScheduled { tref, text, mins, res } => {
+            Message::MessageScheduled { tref, text, mentions, reply, mins, res } => {
                 if let Err(err) = res {
-                    self.give_back_unsent(&tref, text, Vec::new(), None);
+                    self.give_back_unsent(&tref, text, mentions, reply);
                     self.tell_failure(format!("Couldn't schedule the message: {err}"), Some(&tref));
                     return Task::none();
                 }
@@ -6554,17 +6598,21 @@ fn batch_outcome(done: &str, verb: &str, total: usize, errors: &[String]) -> Res
 /// Removes an optimistic `pending-*` placeholder when the matching echoed message from Zalo
 /// arrives (same trimmed text), preventing duplicate outgoing bubbles. `check_time`: also only if
 /// it was sent within 30s of it, for a message that may just as well be an old one with that text.
-fn reconcile_pending_placeholder(list: &mut Vec<ChatMessage>, incoming: &ChatMessage, check_time: bool) {
+/// Returns the id of the placeholder.
+fn reconcile_pending_placeholder(
+    list: &mut Vec<ChatMessage>,
+    incoming: &ChatMessage,
+    check_time: bool,
+) -> Option<String> {
     let target_text = incoming.text.trim();
     let href = incoming.attachment.as_ref().and_then(|a| a.href.as_deref());
-    if let Some(pos) = list.iter().position(|m| {
+    let pos = list.iter().position(|m| {
         m.is_self
             && m.id.starts_with("pending-")
             && (!check_time || (m.ts - incoming.ts).abs() <= 30_000)
             && (m.text.trim() == target_text || href.is_some_and(|href| same_link(href, &m.text)))
-    }) {
-        list.remove(pos);
-    }
+    })?;
+    Some(list.remove(pos).id)
 }
 
 /// Whether two links lead to the same place; Zalo returns `https://example.com` with a slash added.

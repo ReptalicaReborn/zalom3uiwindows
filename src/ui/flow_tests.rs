@@ -687,7 +687,7 @@ async fn text_that_cannot_be_sent_is_never_lost() {
     rig.send(Message::InsertMention { uid: "5".into(), name: "An".into(), over: 3..4 }).await;
     rig.send(Message::SendMessage).await;
     assert_eq!(rig.app.composer_text, "hi @An");
-    assert_eq!(rig.app.composer_mentions, [("5".to_string(), "An".to_string())]);
+    assert_eq!(rig.app.settings.draft_mentions["group:9"], [("5".to_string(), "An".to_string())]);
     assert!(rig.app.messages_by_thread["group:9"].is_empty());
 
     // Something else was typed before the failure came back.
@@ -704,6 +704,113 @@ async fn text_that_cannot_be_sent_is_never_lost() {
     assert_eq!(rig.app.composer_text, "");
     rig.send(Message::SelectThread(group("9"))).await;
     assert_eq!(rig.app.composer_text, "and then\nhi @An");
+}
+
+#[tokio::test]
+async fn a_draft_keeps_its_mentions_while_other_chats_are_open() {
+    let mut rig = Rig::new().await;
+    let route = "POST /api/threads/group/9/messages";
+    rig.core.reply(route, 201, json!({ "msgId": "m1" }));
+    rig.send(Message::SelectThread(group("9"))).await;
+    rig.send(Message::ComposerTextChanged("hi @".to_string())).await;
+    rig.send(Message::InsertMention { uid: "5".into(), name: "An".into(), over: 3..4 }).await;
+    rig.send(Message::SelectThread(user("111"))).await;
+    // The window may be closed in between, too.
+    let kept = SettingsStore::open(&rig.dir).desktop_settings();
+    assert_eq!(kept.draft_mentions["group:9"], [("5".to_string(), "An".to_string())]);
+    rig.send(Message::SelectThread(group("9"))).await;
+    rig.send(Message::SendMessage).await;
+    assert_eq!(rig.core.sent(route)[0]["mentions"], json!([{ "uid": "5", "pos": 3, "len": 3 }]));
+    assert!(rig.app.settings.draft_mentions.is_empty());
+
+    // Another text has nothing to do with them.
+    rig.send(Message::ComposerTextChanged("@".to_string())).await;
+    rig.send(Message::InsertMention { uid: "5".into(), name: "An".into(), over: 0..1 }).await;
+    rig.send(Message::ComposerTextChanged(String::new())).await;
+    rig.send(Message::ComposerTextChanged("@An".to_string())).await;
+    rig.send(Message::SendMessage).await;
+    assert_eq!(rig.core.sent(route)[1], json!({ "text": "@An" }));
+}
+
+#[tokio::test]
+async fn a_message_can_be_replied_to_while_it_is_being_sent() {
+    let mut rig = Rig::new().await;
+    let route = "POST /api/threads/user/111/messages";
+    rig.core.reply(route, 201, json!({ "msgId": "m7" }));
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.send(Message::ComposerTextChanged("See you at 7".to_string())).await;
+    let sending = rig.app.update(Message::SendMessage);
+    let shown = rig.app.messages_by_thread["user:111"][0].clone();
+    rig.send(Message::ToggleMessageActions(shown.id.clone())).await;
+    rig.finish(sending).await;
+    assert_eq!(rig.app.expanded_msg_id.as_deref(), Some("m7"), "its menu stays open");
+
+    // This time Zalo says so before the answer is in.
+    rig.send(Message::ComposerTextChanged("Or at 8".to_string())).await;
+    let sending = rig.app.update(Message::SendMessage);
+    let shown = rig.app.messages_by_thread["user:111"].last().unwrap().clone();
+    rig.send(Message::StartReply(shown)).await;
+    let mut echo = message("m8", &user("111"), now_ms(), "Or at 8");
+    echo["isSelf"] = json!(true);
+    rig.event(json!({ "type": "message", "message": echo })).await;
+    rig.finish(sending).await;
+    rig.send(Message::ComposerTextChanged("Let's say 9".to_string())).await;
+    rig.send(Message::SendMessage).await;
+    assert_eq!(rig.core.sent(route)[2], json!({ "text": "Let's say 9", "quoteId": "m8" }));
+
+    // One that wasn't sent can't be replied to.
+    rig.core.fail(route, "Zalo is unreachable");
+    rig.send(Message::ComposerTextChanged("Hello?".to_string())).await;
+    let sending = rig.app.update(Message::SendMessage);
+    let shown = rig.app.messages_by_thread["user:111"].last().unwrap().clone();
+    rig.send(Message::StartReply(shown)).await;
+    rig.finish(sending).await;
+    assert!(rig.app.reply_to.is_none());
+    assert_eq!(rig.app.composer_text, "Hello?");
+}
+
+#[tokio::test]
+async fn a_deleted_chat_does_not_stay_for_its_draft() {
+    let mut rig = Rig::new().await;
+    rig.chats(json!([{ "id": "111", "kind": "user", "name": "Đức" }])).await;
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.send(Message::ComposerTextChanged("Never mind".to_string())).await;
+    rig.core.fail("DELETE /api/threads/user/111", "Zalo is unreachable");
+    rig.send(Message::ConfirmDeleteThread(user("111"))).await;
+    assert_eq!(rig.app.settings.drafts["user:111"], "Never mind");
+    rig.core.reply("DELETE /api/threads/user/111", 204, json!(null));
+    rig.send(Message::ConfirmDeleteThread(user("111"))).await;
+    assert!(rig.app.settings.drafts.is_empty());
+}
+
+#[tokio::test]
+async fn what_is_sent_disappears_for_as_long_as_the_chat_says_so() {
+    let mut rig = Rig::new().await;
+    let (texts, links, cards) = (
+        "POST /api/threads/user/111/messages",
+        "POST /api/threads/user/111/link",
+        "POST /api/threads/user/111/card",
+    );
+    for route in [texts, links, cards] {
+        rig.core.reply(route, 201, json!({}));
+    }
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.send(Message::SetMessageTimer { tref: user("111"), timer: Some(86_400_000) }).await;
+    assert_eq!(rig.toast(), "New messages you send here disappear after 1 day.");
+    // Closing the window ends its process.
+    rig.app.settings = (*SettingsStore::open(&rig.dir).desktop_settings()).clone();
+    for text in ["hi", "https://example.com/"] {
+        rig.send(Message::ComposerTextChanged(text.to_string())).await;
+        rig.send(Message::SendMessage).await;
+    }
+    rig.send(Message::SendContactCard { tref: user("111"), user_id: "5".to_string() }).await;
+    for route in [texts, links, cards] {
+        assert_eq!(rig.core.sent(route)[0]["ttl"], 86_400_000, "{route}");
+    }
+    rig.send(Message::SetMessageTimer { tref: user("111"), timer: None }).await;
+    rig.send(Message::ComposerTextChanged("to stay".to_string())).await;
+    rig.send(Message::SendMessage).await;
+    assert_eq!(rig.core.sent(texts)[1], json!({ "text": "to stay" }));
 }
 
 #[tokio::test]
@@ -790,9 +897,37 @@ async fn scheduled_text_does_not_stay_behind_as_a_draft() {
     rig.send(Message::SelectThread(user("111"))).await;
     assert_eq!(rig.app.composer_text, "", "it would be sent twice");
 
-    let res = Err("disk full".to_string());
-    rig.send(Message::MessageScheduled { tref: user("111"), text: "Happy birthday!".into(), mins: 60, res }).await;
-    assert_eq!(rig.app.composer_text, "Happy birthday!");
+}
+
+#[tokio::test]
+async fn a_scheduled_message_goes_out_with_everything_it_was_written_with() {
+    let mut rig = Rig::new().await;
+    let file = rig.dir.join("scheduled.json");
+    let chat = group("9");
+    rig.send(Message::SelectThread(chat.clone())).await;
+    rig.send(Message::SetMessageTimer { tref: chat.clone(), timer: Some(3_600_000) }).await;
+    let reply: ChatMessage = serde_json::from_value(message("m3", &chat, 3000, "When?")).unwrap();
+    let write = |rig: &mut Rig| {
+        drop(rig.app.update(Message::ComposerTextChanged("Now @An ".to_string())));
+        drop(rig.app.update(Message::InsertMention { uid: "5".into(), name: "An".into(), over: 4..8 }));
+        drop(rig.app.update(Message::StartReply(reply.clone())));
+    };
+    write(&mut rig);
+    rig.send(Message::ConfirmScheduleSend).await;
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved[0]["mentions"], json!([{ "uid": "5", "pos": 4, "len": 3 }]));
+    assert_eq!((&saved[0]["quoteId"], &saved[0]["ttl"]), (&json!("m3"), &json!(3_600_000)));
+    assert!(rig.app.reply_to.is_none() && rig.app.settings.draft_mentions.is_empty());
+
+    // It all comes back if it can't be saved.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(file.join("in the way")).unwrap();
+    write(&mut rig);
+    rig.send(Message::ConfirmScheduleSend).await;
+    assert!(rig.toast().starts_with("Couldn't schedule the message"), "{}", rig.toast());
+    assert_eq!(rig.app.composer_text, "Now @An");
+    assert_eq!(rig.app.reply_to.as_ref().map(|m| m.id.as_str()), Some("m3"));
+    assert_eq!(rig.app.settings.draft_mentions["group:9"], [("5".to_string(), "An".to_string())]);
 }
 
 #[tokio::test]

@@ -332,7 +332,24 @@ async fn send_message(core_mgr: &CoreManager, item: &Value) -> Attempt {
         return Attempt::Refused { reason: "It has no chat or no text.".to_string(), for_good: true };
     }
     let path = format!("/api/threads/{kind}/{id}/messages");
-    let (status, body) = match core_mgr.api("POST", &path, Some(json!({ "text": text }))).await {
+    let mut message = json!({ "text": text });
+    for more in ["mentions", "quoteId", "ttl"] {
+        if let Some(more_of_it) = item.get(more) {
+            message[more] = more_of_it.clone();
+        }
+    }
+    match post_message(core_mgr, &path, &message).await {
+        // What it replies to may be gone by now.
+        Attempt::Refused { for_good: true, .. } if message.get("quoteId").is_some() => {
+            message["quoteId"] = Value::Null;
+            post_message(core_mgr, &path, &message).await
+        }
+        attempt => attempt,
+    }
+}
+
+async fn post_message(core_mgr: &CoreManager, path: &str, message: &Value) -> Attempt {
+    let (status, body) = match core_mgr.api("POST", path, Some(message.clone())).await {
         Ok((200..300, _)) => return Attempt::Sent,
         Ok(refused) => refused,
         Err(_) => return Attempt::Offline,
@@ -713,6 +730,27 @@ mod tests {
         let kept = SchedulerStore::open(&dir).scheduled_list();
         assert_eq!(kept[0]["lastError"], "You can't write to this group");
         assert_eq!((&kept[1]["lastError"], &kept[1]["text"]), (&json!("No such chat"), &json!("gone")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_reply_is_sent_even_if_what_it_replies_to_is_gone() {
+        let (dir, store, core_mgr, server) = with_server("zalo-sched-reply").await;
+        let mentions = json!([{ "uid": "5", "pos": 0, "len": 3 }]);
+        let mut reply = message("@An yes", "9", 100);
+        for (what, value) in [("mentions", &mentions), ("quoteId", &json!("m3")), ("ttl", &json!(60_000))] {
+            reply[what] = value.clone();
+        }
+        store.scheduled_add(reply).unwrap();
+        let route = "POST /api/threads/group/9/messages";
+        server.reply(route, 404, json!({ "error": "message not found" }));
+        let Delivery { sent, given_up } = process_scheduled_due(&store, &core_mgr, 500).await;
+        assert_eq!((sent, given_up.len()), (0, 1), "without the reply it was refused as well");
+        let sent = server.sent(route);
+        let whole = json!({ "text": "@An yes", "mentions": mentions, "quoteId": "m3", "ttl": 60_000 });
+        assert_eq!(sent[0], whole);
+        assert_eq!(sent[1], json!({ "text": "@An yes", "mentions": mentions, "quoteId": null, "ttl": 60_000 }));
+        assert_eq!(sent.len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 

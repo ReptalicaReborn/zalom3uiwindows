@@ -1342,6 +1342,12 @@ pub struct DesktopSettings {
     pub chat_accents: HashMap<String, ChatAccent>,
     #[serde(default)]
     pub drafts: HashMap<String, String>,
+    /// Who was picked to be mentioned in them, as `(uid, name)`.
+    #[serde(default)]
+    pub draft_mentions: HashMap<String, Vec<(String, String)>>,
+    /// How long the messages sent to a chat are to stay there, in ms, where they are to disappear.
+    #[serde(default)]
+    pub message_timers: HashMap<String, u64>,
     #[serde(default)]
     pub hidden_chats: HashSet<String>,
     /// The user knows that the chats they hid in Zalo aren't hidden here.
@@ -1481,6 +1487,8 @@ impl Default for DesktopSettings {
             appearance: AppearanceSettings::default(),
             chat_accents: HashMap::new(),
             drafts: HashMap::new(),
+            draft_mentions: HashMap::new(),
+            message_timers: HashMap::new(),
             hidden_chats: HashSet::new(),
             hidden_chats_notice_read: false,
             hide_official_accounts: false,
@@ -1579,6 +1587,20 @@ pub const MUTE_OPTIONS: [(&str, Option<&str>); 5] = [
     ("Until I turn it back on", Some("forever")),
     ("Unmute", None),
 ];
+
+/// How long the messages sent to a chat can be made to stay there: in words, and in ms.
+pub const MESSAGE_TIMERS: [(&str, u64); 5] = [
+    ("1 minute", 60_000),
+    ("1 hour", 3_600_000),
+    ("1 day", 86_400_000),
+    ("7 days", 604_800_000),
+    ("30 days", 2_592_000_000),
+];
+
+/// One of [`MESSAGE_TIMERS`] in words.
+pub fn message_timer_label(ms: u64) -> &'static str {
+    MESSAGE_TIMERS.iter().find(|(_, timer)| *timer == ms).map_or("a while", |(label, _)| label)
+}
 
 /// Whether `key` names one of Zalo's own reactions, as opposed to typed text or an emoji.
 pub fn is_standard_reaction(key: &str) -> bool {

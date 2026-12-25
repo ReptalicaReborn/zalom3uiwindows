@@ -16,7 +16,7 @@ use gpui_kit::{
     Styled as _, Window,
 };
 
-use crate::models::{Attachment, ChatAccent, ThreadSummary};
+use crate::models::{message_timer_label, Attachment, ChatAccent, ThreadSummary, MESSAGE_TIMERS};
 use crate::ui::chat::{clip_badges, missing_picture, open_media};
 use crate::ui::icons::{
     svg_icon, svg_icon_rotated, ICON_BACK, ICON_BLOCK, ICON_CHECK, ICON_COPY, ICON_DELETE,
@@ -29,7 +29,7 @@ use crate::ui::pictures::Picture;
 use crate::ui::theme::{accent_swatch_color, hex, lerp_color, Color, M3Palette, Radius};
 use crate::ui::typography::{self as ty, BOLD, MEDIUM, SEMIBOLD};
 use crate::ui::widgets::{
-    avatar, hscroll_area, icon_button, m3_switch, pill_chip, pressable, row, rounded_image,
+    avatar, col, hscroll_area, icon_button, m3_switch, pill_chip, pressable, row, rounded_image,
     scroll_area,
 };
 use crate::ui::{InputOptions, Message, ThreadInfoState, ZaloApp};
@@ -270,35 +270,29 @@ pub fn view_chat_info(
     sections.push(info_card(media_card, &p).into_any_element());
 
     // ---- Disappearing messages (shared by 1:1 and group cards).
-    let current_ttl = info.map(|i| i.ttl_ms).unwrap_or(0);
-    let ttl_label = match current_ttl {
-        0 => "Off",
-        86_400_000 => "1 day",
-        604_800_000 => "7 days",
-        2_592_000_000 => "30 days",
-        _ => "On",
-    };
-    let ttl_chips = |cx: &Context<ZaloApp>| {
-        let mut r = row().flex_wrap().gap(px(6.0)).pl(px(52.0)).pr(px(16.0)).pb(px(14.0));
-        for (lbl, ms) in [
-            ("Off", 0u64),
-            ("1 day", 86_400_000),
-            ("7 days", 604_800_000),
-            ("30 days", 2_592_000_000),
-        ] {
-            r = r.child(pill_chip(
-                rid(&format!("ttl-{ms}")),
-                lbl,
-                current_ttl == ms,
+    let timer = app.message_timer(&tref);
+    let timer_label = timer.map_or("Off", message_timer_label);
+    let timer_chips = |cx: &Context<ZaloApp>| {
+        let choices = MESSAGE_TIMERS.map(|(label, ms)| (label, Some(ms)));
+        let chips = [("Off", None)].into_iter().chain(choices).map(|(label, choice)| {
+            pill_chip(
+                rid(&format!("timer-{label}")),
+                label,
+                timer == choice,
                 &p,
-                Message::SetThreadTtl {
-                    tref: tref.clone(),
-                    ttl_ms: ms,
-                },
+                Message::SetMessageTimer { tref: tref.clone(), timer: choice },
                 cx,
-            ));
-        }
-        r
+            )
+        });
+        // The core has a timer for these only.
+        let applies_to = "For the texts, links and contacts you send from now on. Files and stickers stay.";
+        col()
+            .gap(px(10.0))
+            .pl(px(52.0))
+            .pr(px(16.0))
+            .pb(px(14.0))
+            .child(row().flex_wrap().gap(px(6.0)).children(chips))
+            .child(ty::body_small(applies_to).text_color(p.on_surface_variant))
     };
 
     if is_group {
@@ -499,14 +493,14 @@ pub fn view_chat_info(
                         None,
                         ICON_TIMER,
                         "Disappearing messages",
-                        Some(ttl_label.to_string()),
+                        Some(timer_label.to_string()),
                         false,
                         None,
                         &p,
                         motion,
                         cx,
                     ))
-                    .child(ttl_chips(cx)),
+                    .child(timer_chips(cx)),
                 &p,
             )
             .into_any_element(),
@@ -792,14 +786,14 @@ pub fn view_chat_info(
                 None,
                 ICON_TIMER,
                 "Disappearing messages",
-                Some(ttl_label.to_string()),
+                Some(timer_label.to_string()),
                 false,
                 None,
                 &p,
                 motion,
                 cx,
             ))
-            .child(ttl_chips(cx));
+            .child(timer_chips(cx));
         if let Some(rename_input) = rename_input {
             group_card = group_card
                 .child(divider(&p))

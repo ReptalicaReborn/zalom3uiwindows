@@ -146,7 +146,6 @@ pub struct ThreadInfoState {
     pub common_groups: Vec<ThreadSummary>,
     pub board_notes: Vec<BoardNoteItem>,
     pub group_link: Option<GroupLinkInfo>,
-    pub ttl_ms: u64,
     /// Your standing in this group (`ownRole` from the core); `None` until known.
     pub own_role: Option<GroupRole>,
     /// What this group's settings keep plain members from doing.
@@ -511,7 +510,8 @@ pub enum Message {
     ClearChatWallpaper(Option<String>),
     UpdateChatNote { thread_key: String, note: String },
     ToggleThreadLabel { label_id: i64, thread: ThreadRef },
-    SetThreadTtl { tref: ThreadRef, ttl_ms: u64 },
+    /// Has the messages sent to a chat from now on disappear after this many ms, or stay.
+    SetMessageTimer { tref: ThreadRef, timer: Option<u64> },
     AliasInputChanged(String),
     SaveFriendAlias(String),
     BlockUser { user_id: String, block: bool },
@@ -747,6 +747,8 @@ pub enum Message {
     MessageScheduled {
         tref: ThreadRef,
         text: String,
+        mentions: Vec<(String, String)>,
+        reply: Option<ChatMessage>,
         mins: i64,
         res: Result<serde_json::Value, String>,
     },
@@ -892,7 +894,6 @@ pub struct ZaloApp {
     pub composer_text: String,
     /// `(uid, name)` pairs chosen from the `@mention` picker so `SendMessage` computes UTF-16
     /// offsets and sends real Zalo mentions.
-    pub composer_mentions: Vec<(String, String)>,
     pub drafts_dirty: bool,
     pub reply_to: Option<ChatMessage>,
     pub composer_panel: ComposerPanel,
@@ -1207,7 +1208,6 @@ impl ZaloApp {
             typing_by_thread: HashMap::new(),
             upload_progress_by_thread: HashMap::new(),
             composer_text: String::new(),
-            composer_mentions: Vec::new(),
             drafts_dirty: false,
             reply_to: None,
             composer_panel: ComposerPanel::None,
