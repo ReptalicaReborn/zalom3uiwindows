@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use image::ImageFormat;
 use tokio::io::AsyncWriteExt;
 
 use crate::backend::media_cache::{cache_key_for_url, validate_media_url};
@@ -287,6 +288,20 @@ fn file_name_for(name: &str, ext: Option<&str>) -> String {
     }
 }
 
+/// The file name to suggest for a photo titled `title`, whose content goes with `extension`.
+pub fn photo_name(title: &str, extension: Option<&str>) -> String {
+    let title = title.trim();
+    let stem = match split_extension(title) {
+        (stem, Some(own)) if own.eq_ignore_ascii_case("jxl") || ImageFormat::from_extension(own).is_some() => stem,
+        _ => title,
+    };
+    let stem = if stem.is_empty() { "Photo" } else { stem };
+    match extension {
+        Some(extension) => file_name_for(&format!("{stem}.{extension}"), None),
+        None => file_name_for(title, None),
+    }
+}
+
 fn url_extension(url: &url::Url) -> Option<String> {
     let last = url.path_segments()?.next_back()?;
     split_extension(last).1.map(str::to_string)
@@ -374,6 +389,20 @@ mod tests {
         assert_eq!(file_name_for("a", Some("../x")), "a");
         let long = file_name_for(&"ệ".repeat(500), Some("pdf"));
         assert!(long.len() <= MAX_NAME_BYTES + 4 && long.ends_with("ệ.pdf"));
+    }
+
+    #[test]
+    fn a_saved_photo_is_named_after_its_title_and_content() {
+        for (title, extension, name) in [
+            ("Photo", Some("jpg"), "Photo.jpg"),
+            ("IMG_1.JXL", Some("jpg"), "IMG_1.jpg"),
+            ("beach.png", Some("webp"), "beach.webp"),
+            ("Đà Lạt 12.2024", Some("jpg"), "Đà Lạt 12.2024.jpg"),
+            (" ", Some("png"), "Photo.png"),
+            ("scan.heic", None, "scan.heic"),
+        ] {
+            assert_eq!(photo_name(title, extension), name);
+        }
     }
 
     #[test]

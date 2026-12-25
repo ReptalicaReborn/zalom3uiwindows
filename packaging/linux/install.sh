@@ -39,7 +39,22 @@ install -Dm644 "$icons_src/32x32.png" "$icons_dir/32x32/apps/zalom3ui.png"
 install -Dm644 "$icons_src/128x128.png" "$icons_dir/128x128/apps/zalom3ui.png"
 install -Dm644 "$icons_src/128x128@2x.png" "$icons_dir/256x256/apps/zalom3ui.png"
 install -Dm644 "$here/zalom3ui.desktop" "$apps_dir/zalom3ui.desktop"
-sed -i "s|^Exec=zalom3ui|Exec=$bin_dir/zalom3ui|" "$apps_dir/zalom3ui.desktop"
+# Names the program by its path, quoted the way desktop entries want it: a character is escaped with
+# a backslash, and every backslash in the file with another one.
+program="$bin_dir/zalom3ui" awk '
+    /^Exec=zalom3ui/ {
+        path = ENVIRON["program"]
+        for (i = 1; i <= length(path); i++) {
+            c = substr(path, i, 1)
+            if (c == "\\") c = "\\\\\\\\"
+            else if (c == "\"" || c == "`" || c == "$") c = "\\\\" c
+            else if (c == "%") c = "%%"
+            quoted = quoted c
+        }
+        $0 = "Exec=\"" quoted "\"" substr($0, length("Exec=zalom3ui") + 1)
+    }
+    { print }
+' "$here/zalom3ui.desktop" > "$apps_dir/zalom3ui.desktop"
 
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$apps_dir" || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$icons_dir" || true

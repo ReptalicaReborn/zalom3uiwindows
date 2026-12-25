@@ -9,6 +9,7 @@
 //!   and DNS-rebinding attacks against localhost).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -38,9 +39,9 @@ use crate::backend::scheduler::SchedulerStore;
 use crate::backend::settings_store::{atomic_write_bytes, SettingsStore};
 use crate::backend::{
     apply_autostart, backup, compute_storage_breakdown, export,
-    maybe_append_image_dimensions, BackendEvent, StorageBreakdown,
+    maybe_append_image_dimensions, notifications, BackendEvent, StorageBreakdown,
 };
-use crate::models::{ConcealedChats, DesktopSettings, ServerSettings};
+use crate::models::{ConcealedChats, DesktopSettings, ServerSettings, ThreadRef};
 use crate::utils::now_ms;
 
 /// Wire protocol version written to `daemon.lock` and returned by `/daemon/health`.
@@ -115,6 +116,8 @@ pub enum DaemonPush {
         #[serde(rename = "wakeCallId", default)]
         wake_call_id: Option<String>,
     },
+    /// The window is to come to the front, on that chat if there is one.
+    NotificationClicked { chat: Option<ThreadRef> },
     SettingsChanged { settings: DesktopSettings },
     /// Which chats are hidden in Zalo; sent when the window attaches and whenever that changes.
     ConcealedChats { chats: ConcealedChats },
@@ -141,6 +144,12 @@ pub enum GuiPush {
     },
     CallActive {
         active: bool,
+    },
+    /// Something to tell the user, whose window is closed. A click opens it, on `chat` if there is one.
+    Notify {
+        title: String,
+        body: String,
+        chat: Option<ThreadRef>,
     },
     /// The window is closing for good.
     Leaving,
@@ -249,6 +258,8 @@ pub struct DaemonIpcState {
     pub started_at_ms: i64,
     gui: Arc<Mutex<Option<AttachedGui>>>,
     gui_connections: Arc<AtomicU64>,
+    /// What the next window opens on.
+    chat_to_open: Arc<Mutex<Option<ThreadRef>>>,
     pub has_active_call: Arc<AtomicBool>,
     pub lock_state: Arc<RwLock<AppLockState>>,
     pub shutdown_rx: watch::Receiver<bool>,
@@ -267,6 +278,23 @@ impl DaemonIpcState {
     /// The PID of the attached window, unless that is about to close.
     pub fn open_gui_pid(&self) -> Option<u32> {
         self.lock_gui().filter(|gui| !gui.leaving).map(|gui| gui.pid)
+    }
+
+    /// Tells the window that a notification about `chat` was clicked. If there is no window, that
+    /// is for the next one to know, and this is false.
+    pub fn notification_clicked(&self, chat: Option<ThreadRef>) -> bool {
+        let gui = self.lock_gui();
+        let open = gui.is_some_and(|gui| !gui.leaving);
+        if open {
+            self.push_to_gui(DaemonPush::NotificationClicked { chat });
+        } else {
+            *self.lock_chat_to_open() = chat;
+        }
+        open
+    }
+
+    fn lock_chat_to_open(&self) -> std::sync::MutexGuard<'_, Option<ThreadRef>> {
+        self.chat_to_open.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Has everything act on the settings that took the place of `before`.
@@ -358,6 +386,7 @@ pub async fn start_daemon_ipc(
         started_at_ms,
         gui: Arc::new(Mutex::new(None)),
         gui_connections: Arc::new(AtomicU64::new(0)),
+        chat_to_open: Default::default(),
         has_active_call: Arc::new(AtomicBool::new(false)),
         lock_state: Arc::new(RwLock::new(AppLockState {
             explicitly_locked: false,
@@ -729,6 +758,7 @@ async fn run_daemon_ws(mut socket: WebSocket, state: DaemonIpcState) {
                             BackendEvent::CallVideoFrameReady
                             | BackendEvent::CallCameraFailed(_)
                             | BackendEvent::TrayAction(_)
+                            | BackendEvent::NotificationClicked { .. }
                             | BackendEvent::ActivateWindow { .. }
                             | BackendEvent::SettingsSynced(_)
                             | BackendEvent::DaemonQuit
@@ -816,6 +846,9 @@ fn handle_gui_push(state: &DaemonIpcState, connection: u64, msg: GuiPush) {
     let mut gui = state.lock_gui();
     if let GuiPush::RegisterGui { pid } = msg {
         *gui = Some(AttachedGui { connection, pid, leaving: false });
+        if let Some(chat) = state.lock_chat_to_open().take() {
+            state.push_to_gui(DaemonPush::NotificationClicked { chat: Some(chat) });
+        }
         return;
     }
     let Some(gui) = gui.as_mut().filter(|gui| gui.connection == connection) else {
@@ -835,6 +868,9 @@ fn handle_gui_push(state: &DaemonIpcState, connection: u64, msg: GuiPush) {
         }
         GuiPush::CallActive { active } => {
             state.has_active_call.store(active, Ordering::Release);
+        }
+        GuiPush::Notify { title, body, chat } => {
+            notifications::show(&title, &body, chat, &state.event_tx);
         }
     }
 }
@@ -1102,16 +1138,17 @@ async fn handle_export_chat(
 struct UploadLocalFileBody {
     endpoint: String,
     content_type: String,
-    file_path: String,
+    file_path: PathBuf,
+    raw_path: Option<OsString>,
 }
 
 async fn handle_upload_local_file(
     State(state): State<DaemonIpcState>,
     Json(body): Json<UploadLocalFileBody>,
 ) -> Response {
-    let file_path = PathBuf::from(&body.file_path);
+    let file_path = body.raw_path.map_or(body.file_path, PathBuf::from);
     let effective_endpoint =
-        maybe_append_image_dimensions(&body.endpoint, &body.content_type, &file_path);
+        maybe_append_image_dimensions(&body.endpoint, &body.content_type, &file_path).await;
     let settings = state.load_desktop_settings();
 
     if settings.server.on_device {
@@ -1632,6 +1669,48 @@ mod tests {
         assert!(viewing("b") && state.presence.is_window_focused());
         assert!(!state.has_active_call.load(Ordering::Acquire));
         assert_eq!(state.open_gui_pid(), Some(2));
+
+        state.core.stop().unwrap();
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_clicked_notification_reaches_the_window_or_the_next_one() {
+        let dir = temp_dir("zalo-daemon-click");
+        let (handle, _cmd_rx) = spawn_test_ipc(&dir).await;
+        let state = &handle.state;
+        let chat = |id: &str| Some(ThreadRef::new("user", id));
+        // The next click a window hears of, past what every window is told at first.
+        let clicked = async |window: &mut Window| loop {
+            if let DaemonPush::NotificationClicked { chat } = next_push(window).await {
+                return chat;
+            }
+        };
+
+        assert!(!state.notification_clicked(chat("a")));
+        let mut first = attach(&handle).await;
+        tell(&mut first, GuiPush::RegisterGui { pid: 1 }).await;
+        assert_eq!(clicked(&mut first).await, chat("a"));
+        assert!(state.notification_clicked(chat("b")));
+        assert_eq!(clicked(&mut first).await, chat("b"));
+        assert!(state.notification_clicked(None));
+        assert_eq!(clicked(&mut first).await, None);
+
+        tell(&mut first, GuiPush::Leaving).await;
+        eventually("it can't show anything any more", || state.open_gui_pid().is_none()).await;
+        assert!(!state.notification_clicked(chat("c")));
+        drop(first);
+        for (pid, opens_on) in [(2, chat("c")), (3, chat("d"))] {
+            let mut next = attach(&handle).await;
+            tell(&mut next, GuiPush::RegisterGui { pid }).await;
+            eventually("it is known", || state.open_gui_pid() == Some(pid)).await;
+            if pid == 3 {
+                // What the one before opened on is not for this one.
+                state.notification_clicked(chat("d"));
+            }
+            assert_eq!(clicked(&mut next).await, opens_on);
+        }
 
         state.core.stop().unwrap();
         handle.shutdown().await;

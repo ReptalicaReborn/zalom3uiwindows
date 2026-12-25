@@ -31,13 +31,15 @@ pub const BOLD: FontWeight = FontWeight::BOLD;
 
 /// Cached emoji/symbol fallback chain computed once at startup.
 ///
+/// On Linux distros with bitmap `CBDT` `NotoColorEmoji.ttf`, this names that font, so that it comes
+/// before the plain outlines of `DejaVu Sans` and others (see [`super::emoji_font`]).
 /// On Linux distributions that ship COLRv1-only `Noto-COLRv1.ttf` (such as Fedora 42+),
 /// GPUI's `swash` glyph rasterizer cannot render COLRv1 tables and draws blank boxes whenever
 /// `cosmic-text` falls back to `"Noto Color Emoji"`. Putting outline-based fallback families
 /// that pass GPUI's `load_family` check (`Symbola`, `DejaVu Sans`, `FreeSans`) into
 /// `FontFallbacks` lets `cosmic-text` resolve emoji before hitting the unrenderable COLRv1 face.
-/// On Linux distros with bitmap `CBDT` `NotoColorEmoji.ttf` and on Windows (`Segoe UI Emoji`),
-/// this returns `None` so native full-color emoji rendering stays untouched.
+/// On Windows (`Segoe UI Emoji`), this returns `None` so native full-color emoji rendering stays
+/// untouched.
 static EMOJI_FALLBACKS: OnceLock<Option<FontFallbacks>> = OnceLock::new();
 
 pub fn font_fallbacks() -> Option<FontFallbacks> {
@@ -61,16 +63,14 @@ pub fn styled_font(weight: FontWeight) -> Font {
 
 fn detect_emoji_fallbacks() -> Option<FontFallbacks> {
     #[cfg(target_os = "linux")]
-    {
-        if linux_noto_color_emoji_needs_outline_fallback() {
-            return Some(FontFallbacks::from_fonts(vec![
-                "Symbola".to_string(),
-                "DejaVu Sans".to_string(),
-                "FreeSans".to_string(),
-            ]));
-        }
-    }
-    None
+    let families: &[&str] = match linux_emoji_font() {
+        EmojiFont::Bitmaps(_) => &[super::emoji_font::FAMILY],
+        EmojiFont::Colrv1 => &["Symbola", "DejaVu Sans", "FreeSans"],
+        EmojiFont::Unknown => &[],
+    };
+    #[cfg(not(target_os = "linux"))]
+    let families: &[&str] = &[];
+    (!families.is_empty()).then(|| FontFallbacks::from_fonts(families.iter().map(|f| f.to_string()).collect()))
 }
 
 /// Must be called on the main thread before GPUI initializes `CosmicTextSystem`.
@@ -121,99 +121,75 @@ pub fn prepare_linux_emoji_fontconfig(root_dir: &std::path::Path) {
 
 #[cfg(target_os = "linux")]
 fn find_user_cbdt_emoji_dir(root_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let mut candidates = vec![root_dir.join("fonts")];
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(".local/share/fonts"));
-        candidates.push(home.join(".fonts"));
-    }
-    for dir in candidates {
-        if dir_contains_cbdt_noto_emoji(&dir) {
-            return Some(dir);
-        }
-    }
-    None
+    let has_bitmaps = |dir: &std::path::PathBuf| matches!(find_emoji_font(vec![dir.clone()]), EmojiFont::Bitmaps(_));
+    user_font_dirs(root_dir).into_iter().find(has_bitmaps)
 }
 
+/// Where the user can put fonts of their own.
 #[cfg(target_os = "linux")]
-fn dir_contains_cbdt_noto_emoji(root: &std::path::Path) -> bool {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let lower = name.to_ascii_lowercase();
-            let is_noto_color = (lower.contains("noto") && lower.contains("emoji") && lower.contains("color"))
-                || lower == "notocoloremoji.ttf";
-            if is_noto_color && lower.ends_with(".ttf") {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    if sfnt_has_cbdt(&bytes) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Returns `true` on Linux when the installed `Noto Color Emoji` font uses COLRv1 without a
-/// `CBDT` bitmap table (which `swash` cannot rasterize), and no user-installed CBDT
-/// `NotoColorEmoji.ttf` is available.
-#[cfg(target_os = "linux")]
-fn linux_noto_color_emoji_needs_outline_fallback() -> bool {
-    let mut dirs = vec![
-        crate::backend::settings_store::resolve_app_root_dir().join("fonts"),
-        std::path::PathBuf::from("/usr/share/fonts"),
-        std::path::PathBuf::from("/usr/local/share/fonts"),
-    ];
+fn user_font_dirs(root_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![root_dir.join("fonts")];
     if let Some(home) = dirs::home_dir() {
         dirs.push(home.join(".local/share/fonts"));
         dirs.push(home.join(".fonts"));
     }
+    dirs
+}
 
-    let mut found_cbdt = false;
-    let mut found_colrv1_only = false;
-    let mut stack = dirs;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+/// What there is to draw emoji with.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq)]
+enum EmojiFont {
+    /// This `Noto Color Emoji` has a `CBDT` bitmap table.
+    Bitmaps(std::path::PathBuf),
+    /// The only `Noto Color Emoji` uses COLRv1, which `swash` cannot rasterize.
+    Colrv1,
+    Unknown,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_emoji_font() -> &'static EmojiFont {
+    static FOUND: OnceLock<EmojiFont> = OnceLock::new();
+    FOUND.get_or_init(|| {
+        let mut dirs = user_font_dirs(&crate::backend::settings_store::resolve_app_root_dir());
+        dirs.extend(["/usr/local/share/fonts", "/usr/share/fonts"].map(Into::into));
+        find_emoji_font(dirs)
+    })
+}
+
+/// Looks for `Noto Color Emoji` in `dirs`, the first one first.
+#[cfg(target_os = "linux")]
+fn find_emoji_font(mut dirs: Vec<std::path::PathBuf>) -> EmojiFont {
+    let mut found = EmojiFont::Unknown;
+    let mut seen = std::collections::HashSet::new();
+    dirs.reverse();
+    while let Some(dir) = dirs.pop() {
+        // Links between folders can go round in circles.
+        if !dir.canonicalize().is_ok_and(|dir| seen.insert(dir)) {
             continue;
-        };
-        for entry in entries.flatten() {
+        }
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.is_dir() {
-                stack.push(path);
+                dirs.push(path);
                 continue;
             }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let lower = name.to_ascii_lowercase();
-            let is_noto_color = (lower.contains("noto") && lower.contains("emoji") && lower.contains("color"))
-                || lower.contains("noto-colrv1")
-                || lower == "notocoloremoji.ttf";
-            if !is_noto_color || !lower.ends_with(".ttf") {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let is_noto_color = (name.contains("noto") && name.contains("emoji") && name.contains("color"))
+                || name.contains("noto-colrv1");
+            if !is_noto_color || !name.ends_with(".ttf") {
                 continue;
             }
             if let Ok(bytes) = std::fs::read(&path) {
                 if sfnt_has_cbdt(&bytes) {
-                    found_cbdt = true;
+                    return EmojiFont::Bitmaps(path);
                 } else if sfnt_colr_version(&bytes).is_some_and(|v| v >= 1) {
-                    found_colrv1_only = true;
+                    found = EmojiFont::Colrv1;
                 }
             }
         }
     }
-
-    !found_cbdt && found_colrv1_only
+    found
 }
 
 /// Inspects an OpenType/TrueType SFNT header to see whether it carries a `CBDT` bitmap table.
@@ -263,14 +239,19 @@ fn sfnt_find_table(bytes: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
     None
 }
 
-/// Registers the bundled Roboto faces with GPUI's text system. Call once at startup.
+/// Registers the bundled Roboto faces (and on Linux, the emoji font) with GPUI's text system. Call
+/// once at startup.
 pub fn register_fonts(cx: &mut gpui_kit::App) {
-    let fonts = ROBOTO_FONTS
-        .iter()
-        .map(|bytes| std::borrow::Cow::Borrowed(*bytes))
-        .collect();
+    #[cfg(target_os = "linux")]
+    let emoji = match linux_emoji_font() {
+        EmojiFont::Bitmaps(path) => super::emoji_font::usable_as_fallback(path),
+        _ => None,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let emoji = None;
+    let fonts = ROBOTO_FONTS.into_iter().chain(emoji).map(std::borrow::Cow::Borrowed).collect();
     if let Err(err) = cx.text_system().add_fonts(fonts) {
-        tracing::warn!("Failed to register bundled Roboto fonts: {err}");
+        tracing::warn!("Failed to register the fonts: {err}");
     }
 }
 

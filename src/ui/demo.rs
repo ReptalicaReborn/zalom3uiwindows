@@ -16,8 +16,8 @@ use crate::models::{
     Person, Quote, ReactionSummary, SessionStatus, ThreadRef, ThreadSummary, ThemeMode,
 };
 use crate::ui::{
-    ActiveModal, ComposerPanel, ContactsTab, GroupLocks, GroupRole, HelloAvailability, SettingsPage,
-    ThreadInfoState, ZaloApp,
+    ActiveModal, ComposerPanel, ContactsTab, GroupLocks, GroupRole, HelloAvailability, Question,
+    SettingsPage, ThreadInfoState, ZaloApp,
 };
 use crate::utils::now_ms;
 
@@ -405,7 +405,7 @@ pub fn populate(app: &mut ZaloApp, view: &str) {
                     title: "Ảnh".to_string(),
                 },
                 "mute" => ActiveModal::MuteThread(linh.clone()),
-                "delete" => ActiveModal::DeleteThread(linh.clone()),
+                "delete" => ActiveModal::Question(Question::delete_chat(linh.clone())),
                 "schedule" => ActiveModal::ScheduleSend,
                 "reminder" => ActiveModal::SetReminder {
                     thread_key: linh.key(),

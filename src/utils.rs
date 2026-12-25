@@ -2,6 +2,7 @@
 //! deterministic avatar palette indexing, grouped bubble geometry, formatting, and 16-bit RTP JitterBuffer.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::backend::events::os_utc_offset_secs;
@@ -189,9 +190,18 @@ fn format_day_divider_at(ts_ms: i64, now: i64, offset: UtcOffset) -> String {
     } else if d_msg + 1 == d_now {
         "Yesterday".to_string()
     } else {
-        let (year, month, day) = civil_from_days(d_msg);
-        format!("{day:02}/{month:02}/{year}")
+        format_date_at(ts_ms, offset)
     }
+}
+
+/// `DD/MM/YYYY`.
+pub fn format_date(ts_ms: i64) -> String {
+    format_date_at(ts_ms, &os_utc_offset_secs)
+}
+
+fn format_date_at(ts_ms: i64, offset: UtcOffset) -> String {
+    let (year, month, day) = civil_from_days(local_day(ts_ms, offset));
+    format!("{day:02}/{month:02}/{year}")
 }
 
 pub fn format_bytes(bytes: i64) -> String {
@@ -251,6 +261,8 @@ pub fn compute_bubble_grouping(messages: &[ChatMessage]) -> Vec<BubbleGroupFlags
 
 fn compute_bubble_grouping_at(messages: &[ChatMessage], offset: UtcOffset) -> Vec<BubbleGroupFlags> {
     let days: Vec<i64> = messages.iter().map(|m| local_day(m.ts, offset)).collect();
+    // Those stand between the bubbles.
+    let notices: Vec<bool> = messages.iter().map(|m| m.notice().is_some()).collect();
     let n = messages.len();
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -262,6 +274,8 @@ fn compute_bubble_grouping_at(messages: &[ChatMessage], offset: UtcOffset) -> Ve
 
         let same_as_prev = prev.is_some_and(|p| {
             !show_day_divider
+                && !notices[i]
+                && !notices[i - 1]
                 && p.is_self == cur.is_self
                 && p.from_id == cur.from_id
                 && (cur.ts - p.ts).abs() <= GROUP_GAP_MS
@@ -269,6 +283,8 @@ fn compute_bubble_grouping_at(messages: &[ChatMessage], offset: UtcOffset) -> Ve
 
         let same_as_next = next.is_some_and(|nx| {
             days[i + 1] == days[i]
+                && !notices[i]
+                && !notices[i + 1]
                 && nx.is_self == cur.is_self
                 && nx.from_id == cur.from_id
                 && (nx.ts - cur.ts).abs() <= GROUP_GAP_MS
@@ -705,11 +721,33 @@ pub fn typed_token(text: &str, marker: char) -> Option<(usize, &str)> {
     (starts_a_word && !token.starts_with(char::is_whitespace) && !token.contains('\n')).then_some((start, token))
 }
 
-/// Computes Zalo wire-format UTF-16 mentions `(uid, pos_utf16, len_utf16)` for every `(uid, name)`
-/// selected from the `@mention` picker that still appears as `@<name>` in `text`.
-pub fn compute_utf16_mentions(text: &str, picked: &[(String, String)]) -> Vec<(String, usize, usize)> {
-    let mut out = Vec::new();
-    let mut used: Vec<(usize, usize)> = Vec::new();
+/// Fills in the placeholders of a text, such as `{name}`, with what `value` has for them. Those it
+/// doesn't know stay as they are.
+pub fn fill_placeholders(text: &str, value: impl Fn(&str) -> Option<String>) -> String {
+    let mut filled = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('{') {
+        filled.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let known = rest.find('}').and_then(|end| Some((end, value(&rest[1..end].to_lowercase())?)));
+        match known {
+            Some((end, value)) => {
+                filled.push_str(&value);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                filled.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    filled + rest
+}
+
+/// Finds the mentions `(uid, name)` selected from the `@mention` picker that still appear as
+/// `@<name>` in `text`: whom each is of, and where in `text` it is.
+pub fn find_mentions<'a>(text: &str, picked: &'a [(String, String)]) -> Vec<(&'a str, Range<usize>)> {
+    let mut found: Vec<(&str, Range<usize>)> = Vec::new();
     // The longest names first: "@An" is also the start of "@An Nguyễn".
     let mut picked: Vec<_> = picked.iter().collect();
     picked.sort_by_key(|(_, name)| std::cmp::Reverse(name.len()));
@@ -720,22 +758,27 @@ pub fn compute_utf16_mentions(text: &str, picked: &[(String, String)]) -> Vec<(S
         let needle = format!("@{name}");
         let mut search_from = 0;
         while let Some(rel) = text[search_from..].find(&needle) {
-            let byte_start = search_from + rel;
-            let byte_end = byte_start + needle.len();
-            search_from = byte_end;
-            let overlaps = used.iter().any(|&(s, e)| byte_start < e && byte_end > s);
-            if overlaps || text[byte_end..].starts_with(char::is_alphanumeric) {
+            let place = search_from + rel..search_from + rel + needle.len();
+            search_from = place.end;
+            let overlaps = found.iter().any(|(_, other)| place.start < other.end && place.end > other.start);
+            if overlaps || text[place.end..].starts_with(char::is_alphanumeric) {
                 continue;
             }
-            used.push((byte_start, byte_end));
-            let pos_utf16 = text[..byte_start].encode_utf16().count();
-            let len_utf16 = needle.encode_utf16().count();
-            out.push((uid.clone(), pos_utf16, len_utf16));
+            found.push((uid, place));
             break;
         }
     }
-    out.sort_by_key(|(_, pos, _)| *pos);
-    out
+    found.sort_by_key(|(_, place)| place.start);
+    found
+}
+
+/// The mentions that [`find_mentions`] finds as Zalo sends them: `(uid, pos_utf16, len_utf16)`.
+pub fn compute_utf16_mentions(text: &str, picked: &[(String, String)]) -> Vec<(String, usize, usize)> {
+    let utf16_len = |text: &str| text.encode_utf16().count();
+    find_mentions(text, picked)
+        .into_iter()
+        .map(|(uid, place)| (uid.to_string(), utf16_len(&text[..place.start]), utf16_len(&text[place])))
+        .collect()
 }
 
 /// Converts a UTF-16 `(pos, len)` span (as sent by Zalo in `Mention`) into a valid UTF-8 byte
@@ -861,6 +904,8 @@ mod tests {
         );
         // The rest of a mention that was edited is no mention.
         assert_eq!(compute_utf16_mentions("@Anh ơi", &picked), []);
+        // Someone picked once is mentioned once.
+        assert_eq!(find_mentions("Đi @An, @An N", &picked), [("1", "Đi ".len().."Đi @An".len())]);
     }
 
     #[test]
@@ -877,6 +922,13 @@ mod tests {
         assert!(!flags[1].first_of_run && flags[1].last_of_run);
         assert!(flags[2].first_of_run && flags[2].last_of_run);
         assert!(flags[3].first_of_run && flags[3].last_of_run);
+    }
+
+    #[test]
+    fn a_notice_of_zalo_is_not_part_of_a_run() {
+        let msg = |msg_type: &str| ChatMessage { from_id: "a".into(), msg_type: msg_type.into(), ..Default::default() };
+        let flags = compute_bubble_grouping(&[msg("webchat"), msg("chat.call.feedback"), msg("webchat")]);
+        assert!(flags.iter().all(|flag| flag.first_of_run && flag.last_of_run));
     }
 
     #[test]
@@ -1115,6 +1167,16 @@ mod tests {
         for text in ["1/2", "https://example.com/a", "/ dc"] {
             assert_eq!(typed_token(text, '/'), None, "{text}");
         }
+    }
+
+    #[test]
+    fn placeholders_are_filled_in_and_other_braces_left_alone() {
+        let fill = |text: &str| fill_placeholders(text, |name| (name == "name").then(|| "Lan {me}".to_string()));
+        assert_eq!(fill("Chào {name}, {Name}!"), "Chào Lan {me}, Lan {me}!");
+        for text in ["", "{", "}{", "{names}", "{ name }", "fn main() { 1 }", "{đ"] {
+            assert_eq!(fill(text), text);
+        }
+        assert_eq!(fill("{ {name}"), "{ Lan {me}");
     }
 
     #[test]

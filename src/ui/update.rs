@@ -5,9 +5,10 @@
 //! is framework-independent apart from the few window [`Effect`]s.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -18,7 +19,7 @@ use crate::backend::tray::{spawn_exit_watchdog, TrayCommand};
 use crate::backend::BackendEvent;
 use crate::models::{
     ActiveCall, BoardNoteItem, ChatLabel, ChatMessage, CorePrefs, FoundUser, FriendRequest,
-    GroupLinkInfo, GroupMember, HistorySyncStatus, IncomingCall, LabelList, Person, PollDetail,
+    GroupLinkInfo, GroupMember, HistorySyncStatus, IncomingCall, LabelList, Mention, Person, PollDetail,
     QuickReplyTemplate, SavedMessage, SearchResults, ServerSettings, SessionStatus, StickerInfo,
     ThreadMessagesResponse, ThreadRef, ThreadSummary,
 };
@@ -30,6 +31,8 @@ const MAX_SEARCH_HITS: usize = 25;
 const DOUBLE_CLICK_WAIT: Duration = Duration::from_millis(300);
 /// How often a history sync on screen is asked for its progress, besides what its events tell.
 const HISTORY_SYNC_CHECK: Duration = Duration::from_secs(3);
+/// How long quitting the app waits for what is still being sent. The daemon waits longer for us.
+const QUIT_WAITS_FOR_WORK: Duration = Duration::from_secs(2);
 
 /// Index displayed attachments once per conversation revision, even during an avatar burst.
 pub(super) type MediaUrls = Memo<(u64, String), Rc<HashSet<String>>>;
@@ -174,6 +177,16 @@ impl ZaloApp {
             chats.into_iter().partition(|chat| self.concealed.conceals(&chat.key()));
     }
 
+    /// Remembers that the user wrote in these chats, so they are no message requests, whoever has
+    /// the last word later.
+    fn note_written_in(&mut self, keys: impl IntoIterator<Item = String>) {
+        let known = self.settings.moved_to_main.len();
+        self.settings.moved_to_main.extend(keys);
+        if self.settings.moved_to_main.len() != known {
+            self.save_settings();
+        }
+    }
+
     /// Adds a chat that the core doesn't list yet.
     fn add_thread(&mut self, chat: ThreadSummary) {
         if self.thread(&chat.kind, &chat.id).is_some() {
@@ -262,6 +275,13 @@ impl ZaloApp {
         if self.active_thread.as_ref().is_some_and(|open| self.concealed.conceals(&open.key())) {
             self.close_chat();
         }
+    }
+
+    /// Closes the menu that is open: that of the chat list, of a chat or of a message.
+    fn close_menus(&mut self) {
+        self.list_menu_open = false;
+        self.thread_menu_open = None;
+        self.expanded_msg_id = None;
     }
 
     fn close_search(&mut self) {
@@ -354,6 +374,7 @@ impl ZaloApp {
         }
         if self.drafts_dirty {
             next.drafts = std::mem::take(&mut self.settings.drafts);
+            next.draft_mentions = std::mem::take(&mut self.settings.draft_mentions);
         }
         self.settings = next;
         self.thread_items_changed();
@@ -413,16 +434,56 @@ impl ZaloApp {
         self.toast = Some((msg.into(), now_ms() + 4_000));
     }
 
-    /// Exits only the GUI process in 2-process daemon mode (flushing drafts & lock state to the
-    /// daemon first), leaving the headless tray daemon running at < 15 MB Commit Size.
-    pub(crate) fn exit_gui_process(&mut self) -> Task<Message> {
-        self.backend.announce_leaving();
+    /// Says that something the user asked for didn't work. With the window closed, only a
+    /// notification reaches them, which opens it on `chat` if that is what it was about.
+    fn tell_failure(&mut self, what: String, chat: Option<&ThreadRef>) {
+        if self.hidden_to_tray {
+            let chat = chat.filter(|chat| !self.concealed.conceals(&chat.key())).cloned();
+            self.backend.notify("Zalỏ", &what, chat);
+        }
+        self.show_toast(what);
+    }
+
+    /// The window was closed: ends its process once nothing needs it any more.
+    fn leave_when_done(&mut self) -> Task<Message> {
+        if !self.leaving || !self.hidden_to_tray || self.active_call.is_some() {
+            return Task::none();
+        }
+        if !self.backend.work.is_empty() {
+            let work = self.backend.work.clone();
+            return Task::perform(async move { work.finished().await }, |()| Message::WorkFinished);
+        }
+        self.leaving = false;
+        self.leave()
+    }
+
+    /// Ends the process of a closed window, and the rest of the app too if it isn't to stay in the
+    /// tray.
+    fn leave(&mut self) -> Task<Message> {
+        if self.backend.is_daemon_mode() && self.settings.eco_tray_mode {
+            self.exit_gui_process()
+        } else {
+            self.quit_app()
+        }
+    }
+
+    /// Closes the window for good, and stops everything in it that can be heard.
+    fn close_down(&mut self) -> Task<Message> {
+        self.hidden_to_tray = true;
         self.window_focused = false;
         self.backend.voice_player.stop();
         self.backend.call_media.stop_call_media();
         self.cancel_voice_recording();
         self.backend.set_call_active(false);
         self.flush_drafts_if_dirty();
+        Task::effect(Effect::HideToTray)
+    }
+
+    /// Exits only the GUI process in 2-process daemon mode (flushing drafts & lock state to the
+    /// daemon first), leaving the headless tray daemon running at < 15 MB Commit Size.
+    pub(crate) fn exit_gui_process(&mut self) -> Task<Message> {
+        self.backend.announce_leaving();
+        let closed = self.close_down();
         let b = self.backend.clone();
         let outbox = self.settings_outbox.clone();
         // Closed before the daemon said whether the app is locked: it knows better than we do.
@@ -431,9 +492,10 @@ impl ZaloApp {
             ever_unlocked: !self.app_locked,
             last_activity_ms: self.last_activity_ms,
         });
-        spawn_exit_watchdog(Duration::from_secs(3));
-        Task::perform(
+        spawn_exit_watchdog(Duration::from_secs(5));
+        let exit = Task::perform(
             async move {
+                let _ = tokio::time::timeout(QUIT_WAITS_FOR_WORK, b.work.finished()).await;
                 let _ = tokio::time::timeout(Duration::from_millis(1200), outbox.send(&b)).await;
                 if let Some(lock_state) = lock_state {
                     let _ = tokio::time::timeout(
@@ -444,7 +506,8 @@ impl ZaloApp {
                 }
             },
             |_| Message::FinishQuit,
-        )
+        );
+        Task::batch([closed, exit])
     }
 
     /// Queries GitHub Releases. `auto` checks stay silent unless an update turns up.
@@ -491,31 +554,25 @@ impl ZaloApp {
         )
     }
 
-    /// Quits the app: stops call media, flushes and stops the core (or signals daemon Quit All in
-    /// 2-process mode), removes the tray icon, and quits GPUI's event loop directly.
+    /// Quits the app: closes the window, waits a moment for what is still being sent, and stops the
+    /// daemon with the core and the tray icon, or in 1-process mode those of our own.
     pub(crate) fn quit_app(&mut self) -> Task<Message> {
-        self.flush_drafts_if_dirty();
-        self.backend.voice_player.stop();
-        self.backend.call_media.stop_call_media();
-        self.cancel_voice_recording();
-        self.backend.set_call_active(false);
-        if self.backend.is_daemon_mode() {
-            let b = self.backend.clone();
-            let outbox = self.settings_outbox.clone();
-            spawn_exit_watchdog(Duration::from_secs(5));
-            return Task::perform(
-                async move {
+        let closed = self.close_down();
+        let b = self.backend.clone();
+        let outbox = self.settings_outbox.clone();
+        spawn_exit_watchdog(Duration::from_secs(8));
+        let quit = Task::perform(
+            async move {
+                let _ = tokio::time::timeout(QUIT_WAITS_FOR_WORK, b.work.finished()).await;
+                if b.is_daemon_mode() {
                     let _ = tokio::time::timeout(Duration::from_millis(1200), outbox.send(&b)).await;
                     let _ = tokio::time::timeout(Duration::from_secs(2), b.quit_daemon_async())
                         .await;
-                },
-                |_| Message::FinishQuit,
-            );
-        }
-        self.backend.stop_local_core_if_owned();
-        self._tray = None;
-        spawn_exit_watchdog(Duration::from_secs(5));
-        Task::effect(Effect::Quit)
+                }
+            },
+            |_| Message::FinishQuit,
+        );
+        Task::batch([closed, quit])
     }
 
     pub(crate) fn fetch_status_task(&self) -> Task<Message> {
@@ -524,6 +581,20 @@ impl ZaloApp {
         Task::perform(
             async move { b.request_json::<SessionStatus>(&s, "GET", "/api/status", None).await },
             Message::StatusLoaded,
+        )
+    }
+
+    /// Has the core do `what` with the session.
+    fn change_session(
+        &self,
+        what: &'static str,
+        done: fn(Result<SessionStatus, String>) -> Message,
+    ) -> Task<Message> {
+        let b = self.backend.clone();
+        let s = self.settings.server.clone();
+        Task::perform(
+            async move { b.request_json::<SessionStatus>(&s, "POST", &format!("/api/{what}"), None).await },
+            done,
         )
     }
 
@@ -709,6 +780,10 @@ impl ZaloApp {
         if self.toast.as_ref().is_some_and(|(_, exp)| now >= *exp) {
             self.toast = None;
         }
+        // Nobody has to touch anything to talk.
+        if self.active_call.as_ref().is_some_and(ActiveCall::is_connected) {
+            self.last_activity_ms = now;
+        }
         if self.app_lock_armed() && !self.app_locked {
             let idle_secs = ((now - self.last_activity_ms).max(0) / 1000) as u64;
             if idle_secs >= self.settings.app_lock_timeout_secs {
@@ -767,7 +842,8 @@ impl ZaloApp {
         )
     }
 
-    /// Back from the tray: fetch the pictures now on screen that `release_memory_for_tray` dropped.
+    /// Fetches the pictures of the chat list and the open chat that weren't loaded so far: those of
+    /// what arrived while the window was hidden, or that data saver held back.
     pub(crate) fn reload_images_on_screen(&mut self) -> Task<Message> {
         let mut urls: Vec<String> = Vec::new();
         urls.extend(self.status.own_avatar.clone());
@@ -781,7 +857,7 @@ impl ZaloApp {
                 );
             }
         }
-        let mut tasks: Vec<Task<Message>> = urls.iter().filter_map(|u| self.queue_image_fetch(u)).collect();
+        let mut tasks: Vec<Task<Message>> = urls.iter().filter_map(|u| self.preload_image(u)).collect();
         if let Some(ActiveModal::Lightbox { url, .. }) = &self.active_modal {
             let url = url.clone();
             tasks.extend(self.queue_picture_fetch(&url, pictures::VIEWER_MAX_SIDE));
@@ -818,14 +894,9 @@ impl ZaloApp {
         let s = self.settings.server.clone();
         Task::perform(
             async move {
-                let received = b
-                    .request_json::<Vec<FriendRequest>>(&s, "GET", "/api/friend-requests", None)
-                    .await
-                    .unwrap_or_default();
-                let sent = b
-                    .request_json::<Vec<FriendRequest>>(&s, "GET", "/api/friend-requests/sent", None)
-                    .await
-                    .unwrap_or_default();
+                let requests = |path| b.request_json::<Vec<FriendRequest>>(&s, "GET", path, None);
+                let received = requests("/api/friend-requests").await.ok();
+                let sent = requests("/api/friend-requests/sent").await.ok();
                 (received, sent)
             },
             |(received, sent)| Message::FriendRequestsLoaded { received, sent },
@@ -1034,6 +1105,7 @@ impl ZaloApp {
         self.hidden_pin_input.clear();
         self.hidden_pin_error = None;
         self.messages_by_thread.clear();
+        self.chats_not_loaded.clear();
         self.ws_refreshes = WsRefreshes::default();
         self.loading_older_threads.clear();
         self.no_more_history_threads.clear();
@@ -1058,7 +1130,6 @@ impl ZaloApp {
         self.list_menu_open = false;
 
         self.composer_text.clear();
-        self.composer_mentions.clear();
         self.composer_panel = ComposerPanel::None;
         self.reply_to = None;
         self.expanded_msg_id = None;
@@ -1070,9 +1141,9 @@ impl ZaloApp {
         self.chat_scrolled_up = false;
         self.chat_unread_below = 0;
         self.chat_info_open = false;
-        self.group_rename_input.clear();
+        self.group_rename_input = None;
         self.group_note_input.clear();
-        self.alias_input.clear();
+        self.alias_input = None;
 
         self.active_modal = None;
         self.last_modal = None;
@@ -1220,6 +1291,15 @@ impl ZaloApp {
         self.queue_picture_fetch(url, pictures::MAX_SIDE)
     }
 
+    /// Fetches a picture before it's drawn. One that was dropped to save memory comes back when it
+    /// is drawn: bringing them all back at once would only drop them again.
+    fn preload_image(&mut self, url: &str) -> Option<Task<Message>> {
+        if self.pictures.known(url) {
+            return None;
+        }
+        self.queue_image_fetch(url)
+    }
+
     /// Whether `path` is a picture the user picked: a wallpaper or a sticker of their own. No other
     /// file on this computer is loaded, whatever a message names.
     fn is_picked_picture(&self, path: &str) -> bool {
@@ -1241,28 +1321,56 @@ impl ZaloApp {
         {
             return None;
         }
-        self.image_failed.remove(url);
+        Some(self.load_picture(url.to_string(), url.to_string(), max_side))
+    }
+
+    /// Loads the picture known as `url` from `link`: a file the user picked, or a download.
+    fn load_picture(&self, url: String, link: String, max_side: u32) -> Task<Message> {
+        let is_file = self.is_picked_picture(&link);
         let cache = self.backend.media_cache.clone();
-        let url_owned = url.to_string();
-        Some(Task::perform(
-            async move {
-                let bytes = if is_file {
-                    tokio::fs::read(&url_owned).await.map(Into::into).map_err(|e| e.to_string())
-                } else {
-                    cache.fetch_bytes(&url_owned).await
-                };
-                let picture = match bytes {
-                    Ok(bytes) => tokio::task::spawn_blocking(move || pictures::decode(&bytes, max_side))
-                        .await
-                        .ok()
-                        .flatten()
-                        .ok_or_else(|| "Not a picture".to_string()),
-                    Err(err) => Err(err),
-                };
-                (url_owned, picture)
-            },
-            |(url, picture)| Message::ImageLoaded { url, picture },
-        ))
+        let from = link.clone();
+        let picture = async move {
+            let bytes = if is_file {
+                tokio::fs::read(&from).await.map_err(|e| e.to_string())?.into()
+            } else {
+                cache.fetch_bytes(&from).await?
+            };
+            let decoding = tokio::task::spawn_blocking(move || {
+                let picture = pictures::decode(&bytes, max_side);
+                if picture.is_none() && !is_file {
+                    cache.forget(&from);
+                }
+                picture.ok_or_else(|| "Not a picture".to_string())
+            });
+            decoding.await.unwrap_or_else(|e| Err(e.to_string()))
+        };
+        Task::perform(picture, move |picture| Message::ImageLoaded { url, link, max_side, picture })
+    }
+
+    /// Another link to the picture at `url`, if a message has one.
+    fn other_picture_url(&self, url: &str) -> Option<String> {
+        self.messages_by_thread
+            .values()
+            .flatten()
+            .filter_map(|msg| msg.attachment.as_ref().or(msg.recalled_attachment.as_ref()))
+            .find_map(|att| att.other_picture_url(url))
+            .map(str::to_string)
+    }
+
+    /// The picture at `url` as it was sent, or else its preview.
+    pub(super) fn fetch_photo_file(
+        &self,
+        url: String,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, String>> {
+        let cache = self.backend.media_cache.clone();
+        let other = self.other_picture_url(&url);
+        async move {
+            let bytes = match (cache.fetch_bytes(&url).await, other) {
+                (Err(_), Some(other)) => cache.fetch_bytes(&other).await,
+                (result, _) => result,
+            };
+            bytes.map(|bytes| bytes.to_vec())
+        }
     }
 
     /// Tells the sound engine which microphone and speaker to use.
@@ -1311,7 +1419,7 @@ impl ZaloApp {
         normalize_own_message(&mut msg, self.status.own_id.as_deref());
         if !self.settings.data_saver {
             if let Some(u) = msg.picture_url() {
-                if let Some(t) = self.queue_image_fetch(u) {
+                if let Some(t) = self.preload_image(u) {
                     tasks.push(t);
                 }
             }
@@ -1325,6 +1433,9 @@ impl ZaloApp {
             tasks.push(Task::done(Message::FetchPoll(pid)));
         }
         let key = msg.thread_key();
+        if msg.is_self && msg.thread_kind == "user" {
+            self.note_written_in([key.clone()]);
+        }
         let counts_as_unread = !msg.is_self
             && self.chat_scrolled_up
             && self.active_thread.as_ref().is_some_and(|a| {
@@ -1338,13 +1449,16 @@ impl ZaloApp {
             self.chat_unread_below += 1;
         }
         self.messages_changed();
-        let list = self.messages_by_thread.entry(key).or_default();
+        let list = self.messages_by_thread.entry(key.clone()).or_default();
         // If this is a real echo of our own message, replace any matching optimistic `pending-*`
         // placeholder so there is never a duplicate bubble. It has only just arrived, so its time
         // says nothing: this PC's clock, which dated the placeholder, may be off.
         if msg.is_self && !msg.id.starts_with("pending-") {
-            reconcile_pending_placeholder(list, &msg, false);
+            if let Some(pending) = reconcile_pending_placeholder(list, &msg, false) {
+                self.sent_message_has_id(&pending, &msg.id);
+            }
         }
+        let list = self.messages_by_thread.entry(key).or_default();
         if let Some(existing) = list.iter_mut().find(|m| m.id == msg.id) {
             let ts_changed = existing.ts != msg.ts;
             *existing = msg;
@@ -1445,11 +1559,7 @@ impl ZaloApp {
         self.call_muted = false;
         self.call_camera_on = false;
         self.call_video_frame = None;
-        if self.exit_after_call && self.hidden_to_tray && self.backend.is_daemon_mode() {
-            self.exit_after_call = false;
-            return self.exit_gui_process();
-        }
-        Task::none()
+        self.leave_when_done()
     }
 
     /// A call comes in.
@@ -1700,14 +1810,13 @@ impl ZaloApp {
                 if !kind.is_empty() && !tid.is_empty() {
                     let key = format!("{kind}:{tid}");
                     let done = val.get("done").and_then(Value::as_bool).unwrap_or(false);
+                    let upload_id = val.get("uploadId").and_then(Value::as_str).unwrap_or("").to_string();
                     if done {
-                        self.upload_progress_by_thread.remove(&key);
+                        // Another one to the same chat may still be on its way.
+                        if self.upload_progress_by_thread.get(&key).is_some_and(|up| up.upload_id == upload_id) {
+                            self.upload_progress_by_thread.remove(&key);
+                        }
                     } else {
-                        let upload_id = val
-                            .get("uploadId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
                         let sent = val.get("sent").and_then(Value::as_u64).unwrap_or(0);
                         let total = val.get("total").and_then(Value::as_u64).unwrap_or(0);
                         self.upload_progress_by_thread.insert(
@@ -1716,7 +1825,6 @@ impl ZaloApp {
                                 upload_id,
                                 sent,
                                 total,
-                                updated_at: now_ms(),
                             },
                         );
                     }
@@ -1814,15 +1922,69 @@ impl ZaloApp {
         task
     }
 
+    /// The mentions picked in `text` with their places in it. Only groups have mentions.
+    fn mentions_in(chat: &ThreadRef, text: &str, picked: &[(String, String)]) -> Vec<Mention> {
+        if chat.kind != "group" {
+            return Vec::new();
+        }
+        let found = crate::utils::compute_utf16_mentions(text, picked);
+        found.into_iter().map(|(uid, pos, len)| Mention { uid, pos, len }).collect()
+    }
+
+    /// A text message to `chat` as the core takes it.
+    fn text_message(&self, chat: &ThreadRef, text: &str, mentions: &[Mention], reply: Option<&ChatMessage>) -> Value {
+        let mut message = json!({ "text": text });
+        if let Some(reply) = reply {
+            message["quoteId"] = json!(reply.id);
+        }
+        if !mentions.is_empty() {
+            message["mentions"] = json!(mentions);
+        }
+        if let Some(ttl) = self.message_timer(chat) {
+            message["ttl"] = json!(ttl);
+        }
+        message
+    }
+
+    /// How long messages sent to `chat` are to stay there, in ms, if they are to disappear.
+    pub(super) fn message_timer(&self, chat: &ThreadRef) -> Option<u64> {
+        self.settings.message_timers.get(&chat.key()).copied()
+    }
+
+    /// A message that was being sent has its id now: what was to be done with it can be.
+    fn sent_message_has_id(&mut self, pending: &str, id: &str) {
+        if let Some(reply) = self.reply_to.as_mut().filter(|reply| reply.id == pending) {
+            reply.id = id.to_string();
+        }
+        if self.expanded_msg_id.as_deref() == Some(pending) {
+            self.expanded_msg_id = Some(id.to_string());
+        }
+        if self.selected_msg_ids.remove(pending) {
+            self.selected_msg_ids.insert(id.to_string());
+        }
+        if let Some(ActiveModal::Forward { msg_ids }) = &mut self.active_modal {
+            for forwarded in msg_ids.iter_mut().filter(|forwarded| *forwarded == pending) {
+                *forwarded = id.to_string();
+            }
+        }
+    }
+
     /// Empties the composer of a message that is on its way out, and the chat's draft with it.
     /// Returns the picked mentions and the message replied to.
     fn take_composed(&mut self, tref: &ThreadRef) -> (Vec<(String, String)>, Option<ChatMessage>) {
         self.composer_text.clear();
-        self.settings.drafts.remove(&tref.key());
+        let mentions = self.drop_draft(&tref.key());
+        (mentions, self.reply_to.take())
+    }
+
+    /// Forgets a chat's draft. Returns the mentions picked in it.
+    fn drop_draft(&mut self, chat: &str) -> Vec<(String, String)> {
+        self.settings.drafts.remove(chat);
+        let mentions = self.settings.draft_mentions.remove(chat).unwrap_or_default();
         self.drafts_dirty = false;
         self.save_settings();
         self.thread_items_changed();
-        (std::mem::take(&mut self.composer_mentions), self.reply_to.take())
+        mentions
     }
 
     /// Returns text that couldn't be sent to where it was written: the composer, after anything
@@ -1845,10 +2007,12 @@ impl ZaloApp {
         let text = if nothing_since { text } else { format!("{since}\n{text}") };
         if open {
             self.composer_text = text.clone();
-            self.composer_mentions.extend(mentions);
             if nothing_since && self.reply_to.is_none() {
                 self.reply_to = reply;
             }
+        }
+        if !mentions.is_empty() {
+            self.settings.draft_mentions.entry(key.clone()).or_default().extend(mentions);
         }
         self.settings.drafts.insert(key, text);
         self.drafts_dirty = false;
@@ -1856,29 +2020,34 @@ impl ZaloApp {
         self.thread_items_changed();
     }
 
-    /// Sends the file at `path` to `tref` as an attachment. A `temporary` file is ours to delete
-    /// afterwards.
-    fn send_file_task(
-        &self,
-        tref: &ThreadRef,
-        name: String,
-        path: PathBuf,
-        done: String,
-        temporary: bool,
-    ) -> Task<Message> {
-        let query: String = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("name", &name)
-            .finish();
-        let endpoint = format!("/api/threads/{}/{}/attachments?{query}", tref.kind, tref.id);
+    /// Sends the files at `paths` to `chat`, one after another so that they arrive in this order.
+    fn send_files_task(&mut self, chat: ThreadRef, paths: Vec<PathBuf>) -> Task<Message> {
+        let what = match paths.as_slice() {
+            [] => return Task::none(),
+            [path] => file_name(path),
+            paths => format!("{} files", paths.len()),
+        };
+        self.show_sent(&chat);
+        self.show_toast(format!("Uploading {what}…"));
         let b = self.backend.clone();
         let s = self.settings.server.clone();
         Task::perform(
             async move {
-                let res = b.upload_file(&s, &endpoint, guess_content_type(&name), &path).await;
-                if temporary {
-                    let _ = tokio::fs::remove_file(&path).await;
+                let _work = b.work.begin();
+                let mut failed = Vec::new();
+                for path in &paths {
+                    let name = file_name(path);
+                    if let Err(err) = send_file(&b, &s, &chat, &name, path).await {
+                        failed.push(format!("Couldn't send {name}: {err}"));
+                    }
                 }
-                res.map(|_| done)
+                match failed.as_slice() {
+                    [] => Ok(format!("Sent {what}")),
+                    [only] if paths.len() == 1 => Err(only.clone()),
+                    [first, ..] => {
+                        Err(format!("Sent {} of {what}. {first}", paths.len() - failed.len()))
+                    }
+                }
             },
             Message::ActionResult,
         )
@@ -1946,11 +2115,14 @@ impl ZaloApp {
         let key = tref.key();
         if self.active_thread.as_ref() != Some(&tref) {
             // Typed for the chat that was open; saved here, they would go to this one.
-            self.alias_input.clear();
+            self.alias_input = None;
+            self.group_rename_input = None;
             self.group_note_input.clear();
-            self.composer_mentions.clear();
             self.reply_to = None;
+            self.composer_panel = ComposerPanel::None;
         }
+        // Beside the chat, the info follows it. Over the chat, it's in the way.
+        self.chat_info_open &= chat::can_dock_info(self.window_width);
         self.active_thread = Some(tref.clone());
         self.unlocked_chat = self.concealed.conceals(&key).then(|| tref.clone());
         self.chat_scrolled_up = false;
@@ -1964,16 +2136,54 @@ impl ZaloApp {
         self.in_chat_search_query.clear();
         self.in_chat_search_cursor = 0;
         self.composer_text = self.settings.drafts.get(&key).cloned().unwrap_or_default();
-        self.group_rename_input =
-            self.thread(&tref.kind, &tref.id).map(|t| t.name.clone()).unwrap_or_default();
 
+        self.chats_not_loaded.remove(&key);
         let mut tasks = vec![
             self.fetch_messages_task(tref.clone(), None),
             self.fetch_thread_info_task(tref),
+            self.focus_message_box(),
         ];
         // Opening a chat reads it: the badge goes at once and the core sends "seen".
         tasks.extend(self.mark_open_chat_read());
         Task::batch(tasks)
+    }
+
+    /// Has the open chat get what is typed from now on.
+    fn focus_message_box(&self) -> Task<Message> {
+        if self.active_thread.is_some() && self.chat_screen_in_use() {
+            Task::focus_input(chat::COMPOSER_INPUT_ID)
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Goes to the end of the open chat, and stays there when messages are added.
+    fn scroll_to_newest(&mut self) {
+        self.chat_list.scroll_to_end();
+        self.chat_list.set_follow_mode(gpui_kit::FollowMode::Tail);
+        self.chat_scrolled_up = false;
+        self.chat_unread_below = 0;
+    }
+
+    /// Something is on its way to `chat`: if that is open, the user gets to see it.
+    fn show_sent(&mut self, chat: &ThreadRef) {
+        if self.active_thread.as_ref() == Some(chat) {
+            self.scroll_to_newest();
+        }
+    }
+
+    /// Has the core drop a chat, or tell Zalo something about a friend. `then` gets `done` if it did.
+    fn have_core(
+        &self,
+        method: &'static str,
+        path: String,
+        body: Option<Value>,
+        done: &'static str,
+        then: impl FnOnce(Result<&'static str, String>) -> Message + Send + 'static,
+    ) -> Task<Message> {
+        let b = self.backend.clone();
+        let s = self.settings.server.clone();
+        Task::perform(async move { b.request_empty(&s, method, &path, body).await.map(|()| done) }, then)
     }
 
     fn close_chat(&mut self) {
@@ -1983,6 +2193,7 @@ impl ZaloApp {
         self.chat_scrolled_up = false;
         self.chat_unread_below = 0;
         self.chat_info_open = false;
+        self.composer_panel = ComposerPanel::None;
         self.in_chat_search_open = false;
         self.in_chat_search_query.clear();
         self.in_chat_search_cursor = 0;
@@ -2010,6 +2221,7 @@ impl ZaloApp {
         );
         let b = self.backend.clone();
         let s = self.settings.server.clone();
+        self.show_sent(&tref);
         self.show_toast("Sending voice message…");
         Task::perform(
             async move {
@@ -2059,34 +2271,28 @@ impl ZaloApp {
                 self.flush_drafts_if_dirty();
                 // Nothing on screen would show that the microphone is still on.
                 self.cancel_voice_recording();
-                if self.backend.is_daemon_mode() {
-                    if self.settings.eco_tray_mode {
-                        if self.active_call.is_some() {
-                            self.exit_after_call = true;
-                            self.hidden_to_tray = true;
-                            self.show_toast(
-                                "Call in progress — minimized; closing will resume after call ends.",
-                            );
-                            return Task::effect(Effect::HideToTray);
-                        }
-                        return self.exit_gui_process();
-                    }
-                    return self.quit_app();
+                // In 2-process mode the tray icon is the daemon's, and this process goes with its
+                // window. A call goes on, though, and so does what is being sent.
+                let eco = self.settings.eco_tray_mode;
+                let stays = eco && self._tray.is_some();
+                let in_call = eco && self.backend.is_daemon_mode() && self.active_call.is_some();
+                if !stays && !in_call && self.backend.work.is_empty() {
+                    return self.leave();
                 }
-                if self.settings.eco_tray_mode && self._tray.is_some() {
-                    self.hidden_to_tray = true;
-                    self.leave_hidden_chats();
-                    Task::batch(vec![
-                        Task::effect(Effect::HideToTray),
-                        self.release_memory_for_tray(),
-                    ])
-                } else {
-                    self.quit_app()
-                }
+                self.hidden_to_tray = true;
+                self.window_focused = false;
+                self.leaving = !stays;
+                self.leave_hidden_chats();
+                Task::batch([
+                    Task::effect(Effect::HideToTray),
+                    self.release_memory_for_tray(),
+                    self.leave_when_done(),
+                ])
             }
+            Message::WorkFinished => self.leave_when_done(),
             Message::WindowFocusChanged(true) => {
                 self.window_focused = true;
-                self.exit_after_call = false;
+                self.leaving = false;
                 // Focus means the window is on screen, however it got there.
                 let was_hidden = std::mem::take(&mut self.hidden_to_tray);
                 self.housekeeping();
@@ -2105,7 +2311,7 @@ impl ZaloApp {
                 self.flush_drafts_if_dirty();
                 Task::none()
             }
-            Message::FileDropped(path) => {
+            Message::FilesDropped(paths) => {
                 self.last_activity_ms = now_ms();
                 // A drop reaches the window whatever it shows. Behind the app lock, the settings or
                 // a dialog there is no chat to be seen that it could be meant for.
@@ -2113,7 +2319,7 @@ impl ZaloApp {
                     return Task::none();
                 }
                 match self.active_thread.clone() {
-                    Some(tref) => Task::done(Message::UploadFile { tref, path }),
+                    Some(tref) => Task::done(Message::UploadFiles { tref, paths }),
                     None => {
                         self.show_toast("Open a conversation first to drop files.");
                         Task::none()
@@ -2122,6 +2328,10 @@ impl ZaloApp {
             }
             Message::KeyPressed { key, modifiers } => {
                 self.last_activity_ms = now_ms();
+                // What is behind the lock screen stays as it is.
+                if self.app_locked {
+                    return Task::none();
+                }
                 if matches!(self.active_modal, Some(ActiveModal::Lightbox { .. }))
                     && !modifiers.control()
                     && !modifiers.alt()
@@ -2172,18 +2382,23 @@ impl ZaloApp {
                             self.settings_open = false;
                         }
                     } else if self.in_chat_search_open {
-                        self.in_chat_search_open = false;
-                        self.in_chat_search_query.clear();
-                        self.in_chat_search_cursor = 0;
+                        return Task::done(Message::ToggleInChatSearch);
                     } else if self.search_open {
                         self.close_search();
+                        return self.focus_message_box();
                     } else if self.multi_select_mode {
                         self.multi_select_mode = false;
                         self.selected_msg_ids.clear();
-                    } else {
-                        self.expanded_msg_id = None;
-                        self.thread_menu_open = None;
+                    } else if self.suggested.get_mut().as_ref().is_some_and(|(text, _)| *text == self.composer_text) {
+                        self.suggestions_closed_for = Some(self.composer_text.clone());
+                    } else if self.composer_panel != ComposerPanel::None {
                         self.composer_panel = ComposerPanel::None;
+                    } else if self.reply_to.is_some() {
+                        self.reply_to = None;
+                    } else if self.chat_info_open && !chat::can_dock_info(self.window_width) {
+                        self.chat_info_open = false;
+                    } else if self.window_width < chat::NARROW_WIDTH && self.recording_voice_for.is_none() {
+                        self.close_chat();
                     }
                 }
                 Task::none()
@@ -2247,6 +2462,18 @@ impl ZaloApp {
                         ),
                     ])
                 }
+                BackendEvent::NotificationClicked { chat } => {
+                    // What the daemon knows of the hidden chats came before this, on another way.
+                    let mut tasks = vec![self.follow_concealed_chats(), self.show_window_from_tray()];
+                    if let Some(chat) = chat {
+                        // The chat would open behind these.
+                        self.settings_open = false;
+                        self.active_modal = None;
+                        self.close_menus();
+                        tasks.push(Task::done(Message::SelectThread(chat)));
+                    }
+                    Task::batch(tasks)
+                }
                 BackendEvent::ActivateWindow { .. } => self.show_window_from_tray(),
                 BackendEvent::SettingsSynced(next) => {
                     self.adopt_settings(next);
@@ -2302,17 +2529,14 @@ impl ZaloApp {
                     Task::none()
                 }
             },
-            Message::StartQrLogin => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_json::<SessionStatus>(&s, "POST", "/api/login", None)
-                            .await
-                    },
-                    Message::StatusLoaded,
-                )
+            Message::SessionChanged(res) => {
+                if let (Err(err), true) = (&res, self.status.is_logged_in()) {
+                    // Only the login screen shows it by itself.
+                    self.tell_failure(err.clone(), None);
+                }
+                self.update_inner(Message::StatusLoaded(res))
             }
+            Message::StartQrLogin => self.change_session("login", Message::SessionChanged),
             Message::PollStatus => {
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
@@ -2327,34 +2551,22 @@ impl ZaloApp {
                     },
                 )
             }
-            Message::RetryConnection => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_json::<SessionStatus>(&s, "POST", "/api/retry", None)
-                            .await
-                    },
-                    Message::StatusLoaded,
-                )
-            }
+            Message::RetryConnection => self.change_session("retry", Message::SessionChanged),
             Message::ToggleLoginHelp => {
                 self.login_help_expanded = !self.login_help_expanded;
                 Task::none()
             }
-            Message::Logout => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                self.clear_account_data();
-                self.settings_open = false;
-                Task::perform(
-                    async move {
-                        b.request_json::<SessionStatus>(&s, "POST", "/api/logout", None)
-                            .await
-                    },
-                    Message::StatusLoaded,
-                )
-            }
+            Message::Logout => self.change_session("logout", Message::LoggedOut),
+            Message::LoggedOut(res) => match res {
+                Ok(status) => {
+                    self.settings_open = false;
+                    self.apply_status(status, true)
+                }
+                Err(err) => {
+                    self.tell_failure(format!("Couldn't log out: {err}"), None);
+                    Task::none()
+                }
+            },
             Message::RestartCore => {
                 let b = self.backend.clone();
                 Task::perform(
@@ -2362,28 +2574,8 @@ impl ZaloApp {
                     Message::CoreRestarted,
                 )
             }
-            Message::PauseListener => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_json::<SessionStatus>(&s, "POST", "/api/listener/pause", None)
-                            .await
-                    },
-                    Message::StatusLoaded,
-                )
-            }
-            Message::ResumeListener => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_json::<SessionStatus>(&s, "POST", "/api/listener/resume", None)
-                            .await
-                    },
-                    Message::StatusLoaded,
-                )
-            }
+            Message::PauseListener => self.change_session("listener/pause", Message::SessionChanged),
+            Message::ResumeListener => self.change_session("listener/resume", Message::SessionChanged),
 
             // ---- App Lock ----
             Message::PinInputChanged(v) => {
@@ -2535,10 +2727,12 @@ impl ZaloApp {
                         });
                         list.splice(0..0, new_chat.cloned());
                         for t in &list {
-                            if let Some(task) = self.queue_image_fetch(&t.avatar) {
+                            if let Some(task) = self.preload_image(&t.avatar) {
                                 tasks.push(task);
                             }
                         }
+                        let mine = |t: &&ThreadSummary| t.kind == "user" && t.last_message.as_ref().is_some_and(|m| m.is_self);
+                        self.note_written_in(list.iter().filter(mine).map(ThreadSummary::key).collect::<Vec<_>>());
                         self.set_threads(list);
                     }
                     Err(err) => tracing::debug!("Threads load error: {err}"),
@@ -2584,7 +2778,9 @@ impl ZaloApp {
                 }
             }
             Message::ToggleListMenu => {
-                self.list_menu_open = !self.list_menu_open;
+                let open = !self.list_menu_open;
+                self.close_menus();
+                self.list_menu_open = open;
                 Task::none()
             }
             Message::GlobalSearchChanged(q) => {
@@ -2645,11 +2841,9 @@ impl ZaloApp {
                 Task::none()
             }
             Message::ToggleThreadMenu(key) => {
-                if self.thread_menu_open.as_deref() == Some(key.as_str()) {
-                    self.thread_menu_open = None;
-                } else {
-                    self.thread_menu_open = Some(key);
-                }
+                let open = self.thread_menu_open.as_ref() != Some(&key);
+                self.close_menus();
+                self.thread_menu_open = open.then_some(key);
                 Task::none()
             }
             Message::SelectThread(tref) => {
@@ -2809,39 +3003,24 @@ impl ZaloApp {
                 self.show_toast("Moved conversation to main list.");
                 Task::none()
             }
-            Message::OpenDeleteModal(tref) => {
-                self.thread_menu_open = None;
-                self.active_modal = Some(ActiveModal::DeleteThread(tref));
-                Task::none()
+            Message::DeleteThread(tref) => {
+                let path = format!("/api/threads/{}/{}", tref.kind, tref.id);
+                self.have_core("DELETE", path, None, "Conversation deleted.", |res| Message::ThreadGone { tref, res })
             }
-            Message::ConfirmDeleteThread(tref) => {
-                self.active_modal = None;
-                let closed = if self.active_thread.as_ref() == Some(&tref) {
-                    self.update_inner(Message::CloseActiveThread)
-                } else {
-                    Task::none()
-                };
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                let delete = Task::perform(
-                    async move {
-                        let path = format!("/api/threads/{}/{}", tref.kind, tref.id);
-                        let res = b.request_empty(&s, "DELETE", &path, None).await;
-                        (tref, res)
-                    },
-                    |(tref, res)| Message::ThreadDeleted { tref, res },
-                );
-                Task::batch([closed, delete])
-            }
-            Message::ThreadDeleted { tref, res } => {
+            Message::ThreadGone { tref, res } => {
                 if res.is_ok() {
-                    // Otherwise the next message from them would bring the deleted ones back.
+                    if self.active_thread.as_ref() == Some(&tref) {
+                        self.close_chat();
+                    }
                     let key = tref.key();
+                    // A draft would keep the chat in the list.
+                    self.drop_draft(&key);
+                    // Otherwise the next message from them would bring the deleted ones back.
                     self.messages_by_thread.remove(&key);
                     self.no_more_history_threads.remove(&key);
                     self.messages_changed();
                 }
-                self.update_inner(Message::ActionResult(res.map(|_| "Conversation deleted.".to_string())))
+                self.update_inner(Message::ActionResult(res.map(str::to_string)))
             }
             Message::ToggleVipChat(key) => {
                 if !self.settings.vip_chats.remove(&key) {
@@ -2882,12 +3061,16 @@ impl ZaloApp {
                         for m in &mut incoming {
                             normalize_own_message(m, own_id);
                         }
+                        if key.starts_with("user:") && incoming.iter().any(|m| m.is_self) {
+                            self.note_written_in([key.clone()]);
+                        }
                         incoming.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
                         let incoming_len = incoming.len();
+                        let mut sent: Vec<(String, String)> = Vec::new();
                         for m in &incoming {
                             if !self.settings.data_saver {
                                 if let Some(u) = m.picture_url() {
-                                    if let Some(t) = self.queue_image_fetch(u) {
+                                    if let Some(t) = self.preload_image(u) {
                                         tasks.push(t);
                                     }
                                 }
@@ -2921,17 +3104,11 @@ impl ZaloApp {
                                         oldest_returned_ts == Some(b.saturating_sub(1))
                                     });
                                 if same_ms_overflow {
-                                    if let Some((kind, id)) = key.split_once(':') {
+                                    if let Some(chat) = ThreadRef::from_key(&key) {
                                         let fallback_before =
                                             requested_before.map(|b| b.saturating_sub(1));
                                         self.loading_older_threads.insert(key.clone());
-                                        tasks.push(self.fetch_messages_task(
-                                            ThreadRef {
-                                                kind: kind.to_string(),
-                                                id: id.to_string(),
-                                            },
-                                            fallback_before,
-                                        ));
+                                        tasks.push(self.fetch_messages_task(chat, fallback_before));
                                     }
                                 } else {
                                     self.no_more_history_threads.insert(key.clone());
@@ -2966,7 +3143,8 @@ impl ZaloApp {
                             } else {
                                 for m in &incoming {
                                     if m.is_self && !m.id.starts_with("pending-") {
-                                        reconcile_pending_placeholder(existing, m, true);
+                                        let pending = reconcile_pending_placeholder(existing, m, true);
+                                        sent.extend(pending.map(|pending| (pending, m.id.clone())));
                                     }
                                 }
                                 let mut by_id: HashMap<String, usize> = existing
@@ -2987,6 +3165,9 @@ impl ZaloApp {
                                     .sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
                             }
                         }
+                        for (pending, id) in sent {
+                            self.sent_message_has_id(&pending, &id);
+                        }
                         if self.in_chat_search_open
                             && self.active_thread.as_ref().is_some_and(|t| t.key() == key)
                         {
@@ -2999,6 +3180,9 @@ impl ZaloApp {
                         }
                     }
                     Err(err) => {
+                        if !self.messages_by_thread.contains_key(&key) {
+                            self.chats_not_loaded.insert(key);
+                        }
                         self.show_toast(format!("Failed to load messages: {err}"));
                     }
                 }
@@ -3029,7 +3213,7 @@ impl ZaloApp {
                 self.in_chat_search_cursor = 0;
                 if !self.in_chat_search_open {
                     self.in_chat_search_query.clear();
-                    Task::none()
+                    self.focus_message_box()
                 } else {
                     Task::focus_input(chat::IN_CHAT_SEARCH_INPUT_ID)
                 }
@@ -3069,10 +3253,7 @@ impl ZaloApp {
                 }
             }
             Message::ScrollChatToBottom => {
-                self.chat_list.scroll_to_end();
-                self.chat_list.set_follow_mode(gpui_kit::FollowMode::Tail);
-                self.chat_scrolled_up = false;
-                self.chat_unread_below = 0;
+                self.scroll_to_newest();
                 Task::none()
             }
             Message::ToggleChatInfo => {
@@ -3088,8 +3269,6 @@ impl ZaloApp {
                 let known = self.thread_info.entry(key).or_default();
                 if let Some(info) = res.info {
                     *known = ThreadInfoState {
-                        // The disappearing-message timer is set here, not by the core: keep it.
-                        ttl_ms: known.ttl_ms,
                         group_link: known.group_link.take(),
                         board_notes: std::mem::take(&mut known.board_notes),
                         ..info
@@ -3121,7 +3300,7 @@ impl ZaloApp {
                     }
                     if now_empty {
                         self.settings.drafts.remove(&key);
-                        self.composer_mentions.clear();
+                        self.settings.draft_mentions.remove(&key);
                     } else {
                         self.settings.drafts.insert(key, v);
                     }
@@ -3157,7 +3336,10 @@ impl ZaloApp {
                 {
                     return Task::none();
                 }
-                Task::done(Message::SendMessage)
+                match self.suggested.take() {
+                    Some((text, Some(pick))) if text == self.composer_text => Task::done(pick),
+                    _ => Task::done(Message::SendMessage),
+                }
             }
             Message::SendMessage => {
                 let text = self.composer_text.trim().to_string();
@@ -3168,17 +3350,15 @@ impl ZaloApp {
                     return Task::none();
                 }
                 let (picked_mentions, orig_reply) = self.take_composed(&tref);
-                let quote_id = orig_reply.as_ref().map(|m| m.id.clone());
-                let ttl_ms = self
-                    .thread_info
-                    .get(&tref.key())
-                    .map(|i| i.ttl_ms)
-                    .unwrap_or(0);
-
-                let mentions = if tref.kind == "group" {
-                    crate::utils::compute_utf16_mentions(&text, &picked_mentions)
+                let mentions = Self::mentions_in(&tref, &text, &picked_mentions);
+                let msg_payload = self.text_message(&tref, &text, &mentions, orig_reply.as_ref());
+                let ttl = self.message_timer(&tref);
+                // Standalone URL (no reply quote, no mentions) → try `/link` for a rich link
+                // preview, and fall back to plain `/messages` if link preview lookup fails.
+                let standalone_link = if orig_reply.is_none() && mentions.is_empty() {
+                    crate::utils::extract_standalone_http_url(&text)
                 } else {
-                    Vec::new()
+                    None
                 };
 
                 // Insert an optimistic outgoing bubble immediately so sent messages appear even
@@ -3202,16 +3382,9 @@ impl ZaloApp {
                         msg_id: r.id.clone(),
                         from_id: r.from_id.clone(),
                         from_name: r.from_name.clone(),
-                        text: r.text.clone(),
+                        text: r.in_words(),
                     }),
-                    mentions: mentions
-                        .iter()
-                        .map(|(uid, pos, len)| crate::models::Mention {
-                            uid: uid.clone(),
-                            pos: *pos,
-                            len: *len,
-                        })
-                        .collect(),
+                    mentions,
                     ..Default::default()
                 };
                 if let Some(th) = self.thread_mut(&tref.kind, &tref.id) {
@@ -3222,28 +3395,7 @@ impl ZaloApp {
                     .entry(tref.key())
                     .or_default()
                     .push(optimistic);
-
-                // Standalone URL (no reply quote, no mentions) → try `/link` for a rich link
-                // preview, and fall back to plain `/messages` if link preview lookup fails.
-                let standalone_link = if quote_id.is_none() && mentions.is_empty() {
-                    crate::utils::extract_standalone_http_url(&text)
-                } else {
-                    None
-                };
-
-                let mut msg_payload = json!({ "text": text });
-                if let Some(qid) = quote_id {
-                    msg_payload["quoteId"] = json!(qid);
-                }
-                if !mentions.is_empty() {
-                    msg_payload["mentions"] = json!(mentions
-                        .into_iter()
-                        .map(|(uid, pos, len)| json!({ "uid": uid, "pos": pos, "len": len }))
-                        .collect::<Vec<_>>());
-                }
-                if ttl_ms > 0 {
-                    msg_payload["ttl"] = json!(ttl_ms);
-                }
+                self.show_sent(&tref);
 
                 let msg_endpoint = format!("/api/threads/{}/{}/messages", tref.kind, tref.id);
                 let link_endpoint = format!("/api/threads/{}/{}/link", tref.kind, tref.id);
@@ -3255,8 +3407,8 @@ impl ZaloApp {
                     async move {
                         if let Some(link) = standalone_link {
                             let mut link_payload = json!({ "link": link });
-                            if ttl_ms > 0 {
-                                link_payload["ttl"] = json!(ttl_ms);
+                            if let Some(ttl) = ttl {
+                                link_payload["ttl"] = json!(ttl);
                             }
                             if b.request_empty(&s, "POST", &link_endpoint, Some(link_payload))
                                 .await
@@ -3302,6 +3454,9 @@ impl ZaloApp {
                 let key = tref.key();
                 match res {
                     Ok(real_id) => {
+                        if let Some(id) = &real_id {
+                            self.sent_message_has_id(&temp_id, id);
+                        }
                         if let Some(list) = self.messages_by_thread.get_mut(&key) {
                             if let Some(rid) = real_id {
                                 let echo_already_present = list.iter().any(|m| m.id == rid);
@@ -3329,8 +3484,10 @@ impl ZaloApp {
                         if let Some(th) = self.thread_mut(&tref.kind, &tref.id) {
                             th.last_message = last;
                         }
+                        // There is nothing to reply to after all.
+                        self.reply_to.take_if(|reply| reply.id == temp_id);
                         self.give_back_unsent(&tref, orig_text, orig_mentions, orig_reply);
-                        self.show_toast(format!("Failed to send: {err}"));
+                        self.tell_failure(format!("Failed to send: {err}"), Some(&tref));
                         self.fetch_threads_task()
                     }
                 }
@@ -3346,12 +3503,21 @@ impl ZaloApp {
             }
             Message::InsertMention { uid, name, over } => {
                 let text = format!("@{name} ");
-                if !uid.is_empty() {
-                    self.composer_mentions.push((uid, name));
+                if let Some(chat) = self.active_thread.as_ref().filter(|_| !uid.is_empty()) {
+                    self.settings.draft_mentions.entry(chat.key()).or_default().push((uid, name));
+                    self.drafts_dirty = true;
                 }
                 Task::effect(Effect::TypeInComposer { over: Some(over), text })
             }
             Message::ApplyQuickReply { text, over } => {
+                let chat = self.active_thread.as_ref().and_then(|chat| self.thread(&chat.kind, &chat.id));
+                let text = crate::utils::fill_placeholders(&text, |placeholder| match placeholder {
+                    "name" => chat.map(|chat| chat.name.clone()),
+                    "me" => Some(self.status.own_name.clone().unwrap_or_default()),
+                    "date" => Some(crate::utils::format_date(now_ms())),
+                    "time" => Some(crate::utils::format_clock(now_ms())),
+                    _ => None,
+                });
                 Task::effect(Effect::TypeInComposer { over: Some(over), text })
             }
             Message::ToggleComposerPanel(panel) => {
@@ -3367,7 +3533,7 @@ impl ZaloApp {
                 Task::none()
             }
             Message::InsertEmoji(text) => Task::effect(Effect::TypeInComposer { over: None, text }),
-            Message::PickAttachmentFile => {
+            Message::PickAttachmentFiles => {
                 self.composer_panel = ComposerPanel::None;
                 // The dialog leaves the window usable, so the open chat can change before it closes.
                 let Some(tref) = self.active_thread.clone() else {
@@ -3375,35 +3541,25 @@ impl ZaloApp {
                 };
                 Task::perform(
                     async {
-                        rfd::AsyncFileDialog::new()
-                            .set_title("Choose photo, video, or file to send")
-                            .pick_file()
-                            .await
-                            .map(|h| h.path().to_path_buf())
+                        let picked = rfd::AsyncFileDialog::new()
+                            .set_title("Choose photos, videos, or files to send")
+                            .pick_files()
+                            .await;
+                        picked.unwrap_or_default().iter().map(|h| h.path().to_path_buf()).collect()
                     },
-                    |picked| match picked {
-                        Some(path) => Message::UploadFile { tref, path },
-                        None => Message::Noop,
-                    },
+                    |paths| Message::UploadFiles { tref, paths },
                 )
             }
-            Message::UploadFile { tref, path } => {
-                let filename = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("attachment.bin")
-                    .to_string();
-                self.show_toast(format!("Uploading {filename}…"));
-                let sent = format!("Sent {filename}");
-                self.send_file_task(&tref, filename, path, sent, false)
-            }
+            Message::UploadFiles { tref, paths } => self.send_files_task(tref, paths),
             Message::PasteClipboardImage => {
                 let Some(tref) = self.active_thread.clone() else {
                     return Task::none();
                 };
                 let core = std::sync::Arc::clone(&self.backend.core);
+                let work = self.backend.work.clone();
                 Task::perform(
                     async move {
+                        let _work = work.begin();
                         tokio::task::spawn_blocking(move || -> Result<Option<(String, PathBuf)>, String> {
                             let mut clipboard = lock_clipboard();
                             let Ok(cb) = clipboard.get() else {
@@ -3447,12 +3603,23 @@ impl ZaloApp {
             }
             Message::ClipboardImageReady { tref, res } => match res {
                 Ok(Some((fname, path))) => {
+                    self.show_sent(&tref);
                     self.show_toast("Sending pasted image…");
-                    self.send_file_task(&tref, fname, path, "Sent pasted image".to_string(), true)
+                    let b = self.backend.clone();
+                    let s = self.settings.server.clone();
+                    Task::perform(
+                        async move {
+                            let sent = send_file(&b, &s, &tref, &fname, &path).await;
+                            let _ = tokio::fs::remove_file(&path).await;
+                            sent.map(|()| "Sent pasted image".to_string())
+                                .map_err(|err| format!("Couldn't send the pasted image: {err}"))
+                        },
+                        Message::ActionResult,
+                    )
                 }
                 Ok(None) => Task::none(),
                 Err(err) => {
-                    self.show_toast(err);
+                    self.tell_failure(err, Some(&tref));
                     Task::none()
                 }
             },
@@ -3490,6 +3657,11 @@ impl ZaloApp {
             }
             Message::SendContactCard { tref, user_id } => {
                 self.composer_panel = ComposerPanel::None;
+                self.show_sent(&tref);
+                let mut card = json!({ "userId": user_id });
+                if let Some(ttl) = self.message_timer(&tref) {
+                    card["ttl"] = json!(ttl);
+                }
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 Task::perform(
@@ -3498,7 +3670,7 @@ impl ZaloApp {
                             &s,
                             "POST",
                             &format!("/api/threads/{}/{}/card", tref.kind, tref.id),
-                            Some(json!({ "userId": user_id })),
+                            Some(card),
                         )
                         .await
                         .map(|_| "Contact card sent.".to_string())
@@ -3552,6 +3724,7 @@ impl ZaloApp {
             },
             Message::SendSticker { tref, sticker } => {
                 self.composer_panel = ComposerPanel::None;
+                self.show_sent(&tref);
                 if self.settings.sticker_extras_enabled {
                     let recent = &mut self.settings.recent_stickers;
                     recent.retain(|s| s.id != sticker.id);
@@ -3626,9 +3799,19 @@ impl ZaloApp {
             }
             Message::SendMySticker { tref, path } => {
                 self.composer_panel = ComposerPanel::None;
-                let path = PathBuf::from(path);
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("sticker.png").to_string();
-                self.send_file_task(&tref, name, path, String::new(), false)
+                self.show_sent(&tref);
+                let b = self.backend.clone();
+                let s = self.settings.server.clone();
+                Task::perform(
+                    async move {
+                        let path = Path::new(&path);
+                        send_file(&b, &s, &tref, &file_name(path), path).await
+                    },
+                    |sent| match sent {
+                        Ok(()) => Message::Noop,
+                        Err(err) => Message::ActionResult(Err(format!("Couldn't send the sticker: {err}"))),
+                    },
+                )
             }
 
             // ---- Message Actions ----
@@ -3661,11 +3844,9 @@ impl ZaloApp {
             }
             Message::ToggleMessageActions(id) => {
                 self.custom_react_input.clear();
-                if self.expanded_msg_id.as_deref() == Some(id.as_str()) {
-                    self.expanded_msg_id = None;
-                } else {
-                    self.expanded_msg_id = Some(id);
-                }
+                let open = self.expanded_msg_id.as_ref() != Some(&id);
+                self.close_menus();
+                self.expanded_msg_id = open.then_some(id);
                 Task::none()
             }
             Message::PeekMessage(id) => {
@@ -3743,7 +3924,10 @@ impl ZaloApp {
                 }
                 Task::none()
             }
-            Message::LoadMedia(url) => self.queue_image_fetch(&url).unwrap_or_else(Task::none),
+            Message::LoadMedia(url) => {
+                self.image_failed.remove(&url);
+                self.queue_image_fetch(&url).unwrap_or_else(Task::none)
+            }
             Message::RecallMessage { tref, msg_id } => {
                 self.expanded_msg_id = None;
                 let b = self.backend.clone();
@@ -3797,6 +3981,7 @@ impl ZaloApp {
                     self.settings.saved_messages.insert(
                         0,
                         SavedMessage {
+                            text: msg.in_words(),
                             id: msg.id,
                             thread_key,
                             thread_name,
@@ -3805,7 +3990,6 @@ impl ZaloApp {
                             } else {
                                 msg.from_name
                             },
-                            text: msg.text,
                             ts: msg.ts,
                             saved_at: now_ms(),
                         },
@@ -3881,11 +4065,12 @@ impl ZaloApp {
                     self.fetch_thread_info_task(ThreadRef::new("group", group_id))
                 }
                 Err(err) => {
-                    let open = self.active_thread == Some(ThreadRef::new("group", group_id));
+                    let group = ThreadRef::new("group", group_id);
+                    let open = self.active_thread.as_ref() == Some(&group);
                     if let Some(text) = typed.filter(|_| open && self.group_note_input.is_empty()) {
                         self.group_note_input = text;
                     }
-                    self.show_toast(format!("Couldn't pin the note: {err}"));
+                    self.tell_failure(format!("Couldn't pin the note: {err}"), Some(&group));
                     Task::none()
                 }
             },
@@ -3981,7 +4166,7 @@ impl ZaloApp {
                         Task::none()
                     }
                     (None, Err(err)) => {
-                        self.show_toast(format!("Couldn't vote: {err}"));
+                        self.tell_failure(format!("Couldn't vote: {err}"), None);
                         Task::done(Message::FetchPoll(poll_id))
                     }
                 }
@@ -3992,7 +4177,7 @@ impl ZaloApp {
                     Task::none()
                 }
                 Err(err) => {
-                    self.show_toast(err);
+                    self.tell_failure(err, None);
                     if let Some(typed) = typed {
                         let field = self.poll_new_option.entry(poll_id).or_default();
                         if field.trim().is_empty() {
@@ -4104,9 +4289,12 @@ impl ZaloApp {
                 )
             }
             Message::PollCreated { tref, res } => match res {
-                Ok(()) => Task::done(Message::ActionResult(Ok("Poll created.".to_string()))),
+                Ok(()) => {
+                    self.show_sent(&tref);
+                    Task::done(Message::ActionResult(Ok("Poll created.".to_string())))
+                }
                 Err(err) => {
-                    self.show_toast(format!("Couldn't create the poll: {err}"));
+                    self.tell_failure(format!("Couldn't create the poll: {err}"), Some(&tref));
                     // What they typed is still in the form.
                     if self.active_modal.is_none() && self.active_thread.as_ref() == Some(&tref) {
                         self.active_modal = Some(ActiveModal::CreatePoll);
@@ -4188,77 +4376,74 @@ impl ZaloApp {
                 self.thread_items_changed();
                 self.save_thread_label_task(label_id, thread, on)
             }
-            Message::SetThreadTtl { tref, ttl_ms } => {
-                self.thread_info.entry(tref.key()).or_default().ttl_ms = ttl_ms;
-                self.show_toast(if ttl_ms == 0 {
-                    "Disappearing messages turned off."
-                } else {
-                    "Disappearing message TTL set for new messages."
+            Message::SetMessageTimer { tref, timer } => {
+                match timer {
+                    Some(ms) => self.settings.message_timers.insert(tref.key(), ms),
+                    None => self.settings.message_timers.remove(&tref.key()),
+                };
+                self.save_settings();
+                self.show_toast(match timer {
+                    Some(ms) => format!("New messages you send here disappear after {}.", crate::models::message_timer_label(ms)),
+                    None => "Disappearing messages turned off.".to_string(),
                 });
                 Task::none()
             }
             Message::AliasInputChanged(v) => {
-                self.alias_input = v;
+                self.alias_input = Some(v);
                 Task::none()
             }
             Message::SaveFriendAlias(user_id) => {
-                let alias = self.alias_input.trim().to_string();
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        if alias.is_empty() {
-                            b.request_empty(&s, "DELETE", &format!("/api/friends/{user_id}/alias"), None)
-                                .await
-                                .map(|_| "Alias removed.".to_string())
-                        } else {
-                            b.request_empty(
-                                &s,
-                                "PUT",
-                                &format!("/api/friends/{user_id}/alias"),
-                                Some(json!({ "alias": alias })),
-                            )
-                            .await
-                            .map(|_| "Alias saved.".to_string())
-                        }
-                    },
-                    Message::ActionResult,
-                )
+                let Some(alias) = self.alias_input.as_deref().map(str::trim).filter(|a| !a.is_empty()) else {
+                    return Task::none();
+                };
+                let path = format!("/api/friends/{user_id}/alias");
+                let body = Some(json!({ "alias": alias }));
+                self.have_core("PUT", path, body, "Nickname saved.", |res| Message::FriendsChanged { user_id, res })
+            }
+            Message::ResetFriendAlias(user_id) => {
+                let path = format!("/api/friends/{user_id}/alias");
+                self.have_core("DELETE", path, None, "Nickname reset.", |res| Message::FriendsChanged { user_id, res })
             }
             Message::BlockUser { user_id, block } => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                let method = if block { "POST" } else { "DELETE" };
-                Task::perform(
-                    async move {
-                        b.request_empty(&s, method, &format!("/api/users/{user_id}/block"), None)
-                            .await
-                            .map(|_| if block { "User blocked." } else { "User unblocked." }.to_string())
-                    },
-                    Message::ActionResult,
-                )
+                let path = format!("/api/users/{user_id}/block");
+                let (method, done) = if block { ("POST", "User blocked.") } else { ("DELETE", "User unblocked.") };
+                self.have_core(method, path, None, done, move |res| Message::UserBlocked { user_id, block, res })
+            }
+            Message::UserBlocked { user_id, block, res } => {
+                if res.is_ok() {
+                    if block {
+                        self.settings.blocked_users.insert(user_id);
+                    } else {
+                        self.settings.blocked_users.remove(&user_id);
+                    }
+                    self.save_settings();
+                }
+                self.update_inner(Message::ActionResult(res.map(str::to_string)))
             }
             Message::RemoveFriend(user_id) => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_empty(&s, "DELETE", &format!("/api/friends/{user_id}"), None)
-                            .await
-                            .map(|_| "Friend removed.".to_string())
-                    },
-                    Message::ActionResult,
-                )
+                let path = format!("/api/friends/{user_id}");
+                self.have_core("DELETE", path, None, "Friend removed.", |res| Message::FriendsChanged { user_id, res })
+            }
+            Message::FriendsChanged { user_id, res } => {
+                if res.is_ok() {
+                    self.friend_requests.retain(|request| request.id != user_id);
+                    self.sent_requests.retain(|request| request.id != user_id);
+                    if self.active_thread.as_ref().is_some_and(|open| open.kind == "user" && open.id == user_id) {
+                        self.alias_input = None;
+                    }
+                }
+                let told = self.update_inner(Message::ActionResult(res.map(str::to_string)));
+                Task::batch([told, self.fetch_friends_task()])
             }
             Message::GroupRenameInputChanged(v) => {
-                self.group_rename_input = v;
+                self.group_rename_input = Some(v);
                 Task::none()
             }
             Message::RenameGroup(group_id) => {
-                let name = self.group_rename_input.trim().to_string();
-                if name.is_empty() {
+                let typed = self.group_rename_input.as_deref().map(str::trim).filter(|name| !name.is_empty());
+                let Some(name) = typed.map(str::to_string) else {
                     return Task::none();
-                }
+                };
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 Task::perform(
@@ -4377,15 +4562,7 @@ impl ZaloApp {
                     Message::ActionResult,
                 )
             }
-            Message::OpenRemoveMember { group_id, user_id, name } => {
-                self.active_modal = Some(ActiveModal::RemoveMember { group_id, user_id, name });
-                Task::none()
-            }
-            Message::ConfirmRemoveMember => {
-                let Some(ActiveModal::RemoveMember { group_id, user_id, .. }) = self.active_modal.clone() else {
-                    return Task::none();
-                };
-                self.active_modal = None;
+            Message::RemoveGroupMember { group_id, user_id } => {
                 let b = self.backend.clone();
                 let s = self.settings.server.clone();
                 Task::perform(
@@ -4403,23 +4580,10 @@ impl ZaloApp {
                 )
             }
             Message::LeaveGroup { group_id, silent } => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                let closed = self.update_inner(Message::CloseActiveThread);
-                let leave = Task::perform(
-                    async move {
-                        b.request_empty(
-                            &s,
-                            "POST",
-                            &format!("/api/groups/{group_id}/leave"),
-                            Some(json!({ "silent": silent })),
-                        )
-                        .await
-                        .map(|_| "Left group.".to_string())
-                    },
-                    Message::ActionResult,
-                );
-                Task::batch([closed, leave])
+                let path = format!("/api/groups/{group_id}/leave");
+                let body = Some(json!({ "silent": silent }));
+                let tref = ThreadRef::new("group", group_id);
+                self.have_core("POST", path, body, "Left group.", |res| Message::ThreadGone { tref, res })
             }
             Message::ExportChat {
                 tref,
@@ -4457,6 +4621,19 @@ impl ZaloApp {
                 self.active_modal = None;
                 Task::none()
             }
+            Message::Ask(question) => {
+                self.thread_menu_open = None;
+                self.expanded_msg_id = None;
+                self.active_modal = Some(ActiveModal::Question(question));
+                Task::none()
+            }
+            Message::SayYes => {
+                let Some(ActiveModal::Question(question)) = self.active_modal.clone() else {
+                    return Task::none();
+                };
+                self.active_modal = None;
+                self.update_inner(*question.then)
+            }
             Message::OpenContacts(tab) => {
                 self.list_menu_open = false;
                 if tab != ContactsTab::JoinLink {
@@ -4476,8 +4653,12 @@ impl ZaloApp {
                 Task::none()
             }
             Message::FriendRequestsLoaded { received, sent } => {
-                self.friend_requests = received;
-                self.sent_requests = sent;
+                if let Some(received) = received {
+                    self.friend_requests = received;
+                }
+                if let Some(sent) = sent {
+                    self.sent_requests = sent;
+                }
                 Task::none()
             }
             Message::OpenUserThread { user_id, name } => self.open_chat(ThreadSummary {
@@ -4487,41 +4668,20 @@ impl ZaloApp {
                 ..Default::default()
             }),
             Message::OpenChat(chat) => self.open_chat(chat),
-            Message::AcceptFriendRequest(uid) => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_empty(&s, "POST", &format!("/api/friend-requests/{uid}/accept"), None)
-                            .await
-                            .map(|_| "Friend request accepted.".to_string())
-                    },
-                    Message::ActionResult,
-                )
+            Message::AcceptFriendRequest(user_id) => {
+                let path = format!("/api/friend-requests/{user_id}/accept");
+                let done = "Friend request accepted.";
+                self.have_core("POST", path, None, done, |res| Message::FriendsChanged { user_id, res })
             }
-            Message::RejectFriendRequest(uid) => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_empty(&s, "POST", &format!("/api/friend-requests/{uid}/reject"), None)
-                            .await
-                            .map(|_| "Friend request rejected.".to_string())
-                    },
-                    Message::ActionResult,
-                )
+            Message::RejectFriendRequest(user_id) => {
+                let path = format!("/api/friend-requests/{user_id}/reject");
+                let done = "Friend request rejected.";
+                self.have_core("POST", path, None, done, |res| Message::FriendsChanged { user_id, res })
             }
-            Message::CancelSentFriendRequest(uid) => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_empty(&s, "DELETE", &format!("/api/friend-requests/{uid}"), None)
-                            .await
-                            .map(|_| "Friend request canceled.".to_string())
-                    },
-                    Message::ActionResult,
-                )
+            Message::CancelSentFriendRequest(user_id) => {
+                let path = format!("/api/friend-requests/{user_id}");
+                let done = "Friend request canceled.";
+                self.have_core("DELETE", path, None, done, |res| Message::FriendsChanged { user_id, res })
             }
             Message::PhoneQueryChanged(v) => {
                 self.phone_query = v;
@@ -4555,22 +4715,17 @@ impl ZaloApp {
                 }
                 Task::none()
             }
-            Message::SendFriendRequest(uid) => {
-                let b = self.backend.clone();
-                let s = self.settings.server.clone();
-                Task::perform(
-                    async move {
-                        b.request_empty(
-                            &s,
-                            "POST",
-                            "/api/friend-requests",
-                            Some(json!({ "userId": uid, "message": "Hi!" })),
-                        )
-                        .await
-                        .map(|_| "Friend request sent.".to_string())
-                    },
-                    Message::ActionResult,
-                )
+            Message::SendFriendRequest(user_id) => {
+                let body = Some(json!({ "userId": user_id, "message": "Hi!" }));
+                let (path, done) = ("/api/friend-requests".to_string(), "Friend request sent.");
+                self.have_core("POST", path, body, done, |res| Message::FriendRequestSent { user_id, res })
+            }
+            Message::FriendRequestSent { user_id, res } => {
+                if let (Ok(_), Some(found)) = (&res, &mut self.found_user) {
+                    found.requested |= found.id == user_id;
+                }
+                let told = self.update_inner(Message::ActionResult(res.map(str::to_string)));
+                Task::batch([told, self.fetch_friend_requests_task()])
             }
             Message::NewGroupNameChanged(v) => {
                 self.new_group_name = v;
@@ -4802,6 +4957,8 @@ impl ZaloApp {
                 self.lightbox_gallery = gallery;
                 self.lightbox_index = index;
                 self.lightbox_zoom = 1.0;
+                // This is what "Retry" does, too.
+                self.image_failed.remove(&url);
 
                 let mut tasks = Vec::new();
                 if let Some(t) = self.queue_picture_fetch(&url, pictures::VIEWER_MAX_SIDE) {
@@ -4824,13 +4981,13 @@ impl ZaloApp {
                 Task::batch(tasks)
             }
             Message::CopyImageToClipboard(url) => {
-                let cache = self.backend.media_cache.clone();
+                let photo = self.fetch_photo_file(url);
                 Task::perform(
                     async move {
-                        let bytes = cache.fetch_bytes(&url).await?;
+                        let bytes = photo.await?;
                         tokio::task::spawn_blocking(move || {
-                            let rgba = image::load_from_memory(&bytes)
-                                .map_err(|e| format!("Failed to decode image: {e}"))?
+                            let rgba = crate::image_file::decode(&bytes)
+                                .ok_or("Couldn't copy the image: this isn't a picture.")?
                                 .to_rgba8();
                             let (w, h) = rgba.dimensions();
                             lock_clipboard().get()?.set_image(arboard::ImageData {
@@ -4892,18 +5049,24 @@ impl ZaloApp {
                 url,
                 suggested_name,
             } => {
-                let cache = self.backend.media_cache.clone();
+                let photo = self.fetch_photo_file(url);
+                let work = self.backend.work.clone();
                 Task::perform(
                     async move {
-                        let bytes = cache.fetch_bytes(&url).await?;
-                        let Some(handle) = rfd::AsyncFileDialog::new()
-                            .set_file_name(&suggested_name)
-                            .save_file()
-                            .await
+                        let bytes = photo.await?;
+                        let (file, name) = tokio::task::spawn_blocking(move || {
+                            let (file, extension) = crate::image_file::for_keeping(bytes);
+                            (file, crate::backend::downloads::photo_name(&suggested_name, extension))
+                        })
+                        .await
+                        .map_err(|e| format!("Save failed: {e}"))?;
+                        let Some(handle) =
+                            rfd::AsyncFileDialog::new().set_file_name(&name).save_file().await
                         else {
                             return Ok(String::new());
                         };
-                        tokio::fs::write(handle.path(), &bytes)
+                        let _work = work.begin();
+                        tokio::fs::write(handle.path(), &file)
                             .await
                             .map_err(|e| format!("Save failed: {e}"))?;
                         Ok(format!("Saved to {}", handle.path().display()))
@@ -4917,8 +5080,10 @@ impl ZaloApp {
                 }
                 self.show_toast(format!("Opening {name}…"));
                 let downloads = self.backend.downloads.clone();
+                let work = self.backend.work.clone();
                 Task::perform(
                     async move {
+                        let _work = work.begin();
                         let result = match downloads.fetch(&url, &name, ext.as_deref()).await {
                             Ok(path) => tokio::task::spawn_blocking(move || {
                                 crate::backend::downloads::open_saved(&path)
@@ -4934,7 +5099,10 @@ impl ZaloApp {
             }
             Message::AttachmentOpened { url, result } => {
                 self.attachments_opening.remove(&url);
-                self.show_toast(result.unwrap_or_else(|err| err));
+                match result {
+                    Ok(msg) => self.show_toast(msg),
+                    Err(err) => self.tell_failure(err, None),
+                }
                 Task::none()
             }
             Message::OpenHistorySyncModal => {
@@ -4986,27 +5154,27 @@ impl ZaloApp {
                     .thread(&tref.kind, &tref.id)
                     .map(|t| t.name.clone())
                     .unwrap_or_else(|| tref.id.clone());
-                self.take_composed(&tref);
+                let (mentions, reply) = self.take_composed(&tref);
                 self.active_modal = None;
-                let item = json!({
-                    "kind": tref.kind,
-                    "threadId": tref.id,
-                    "threadName": thread_name,
-                    "text": text,
-                    "sendAt": now_ms() + mins * 60_000,
-                });
+                let places = Self::mentions_in(&tref, &text, &mentions);
+                let mut item = self.text_message(&tref, &text, &places, reply.as_ref());
+                item["kind"] = json!(tref.kind);
+                item["threadId"] = json!(tref.id);
+                item["threadName"] = json!(thread_name);
+                item["sendAt"] = json!(now_ms() + mins * 60_000);
                 let b = self.backend.clone();
                 Task::perform(
                     async move { b.scheduled_add_async(item).await },
-                    move |res| Message::MessageScheduled { tref, text, mins, res },
+                    move |res| Message::MessageScheduled { tref, text, mentions, reply, mins, res },
                 )
             }
-            Message::MessageScheduled { tref, text, mins, res } => {
-                if res.is_ok() {
-                    self.show_toast(format!("Scheduled to send in {mins} min."));
-                } else {
-                    self.give_back_unsent(&tref, text, Vec::new(), None);
+            Message::MessageScheduled { tref, text, mentions, reply, mins, res } => {
+                if let Err(err) = res {
+                    self.give_back_unsent(&tref, text, mentions, reply);
+                    self.tell_failure(format!("Couldn't schedule the message: {err}"), Some(&tref));
+                    return Task::none();
                 }
+                self.show_toast(format!("Scheduled to send in {mins} min."));
                 self.update_inner(Message::ScheduledListLoaded(res))
             }
             Message::RemoveScheduledMessage(id) => {
@@ -5491,7 +5659,7 @@ impl ZaloApp {
             Message::SetDataSaver(v) => {
                 self.settings.data_saver = v;
                 self.save_settings();
-                Task::none()
+                self.reload_images_on_screen()
             }
             Message::BackupPasswordChanged(v) => {
                 self.backup_password = v;
@@ -5814,10 +5982,10 @@ impl ZaloApp {
                 }
                 Task::none()
             }
-            Message::ImageLoaded { url, picture } => {
-                self.image_inflight.remove(&url);
+            Message::ImageLoaded { url, link, max_side, picture } => {
                 match picture {
                     Ok(decoded) => {
+                        self.image_inflight.remove(&url);
                         self.image_failed.remove(&url);
                         if self.active_thread_uses_media_url(&url) {
                             self.chat_media_gen = self.chat_media_gen.wrapping_add(1);
@@ -5825,12 +5993,22 @@ impl ZaloApp {
                         self.pictures.insert(url, decoded);
                     }
                     Err(err) => {
-                        tracing::debug!("Picture failed to load ({url}): {err}");
-                        self.image_failed.insert(url);
+                        tracing::debug!("Picture failed to load ({link}): {err}");
+                        if link == url {
+                            if let Some(other) = self.other_picture_url(&url) {
+                                return self.load_picture(url, other, max_side);
+                            }
+                        }
+                        self.image_inflight.remove(&url);
+                        let failure = self.image_failed.entry(url).or_default();
+                        if let Some(delay) = failure.count(max_side, Instant::now()) {
+                            return Task::perform(tokio::time::sleep(delay), |()| Message::ImageRetryDue);
+                        }
                     }
                 }
                 Task::none()
             }
+            Message::ImageRetryDue => Task::none(),
             // ---- Inline voice note playback ----
             Message::ToggleVoicePlayback {
                 msg_id,
@@ -5883,6 +6061,7 @@ impl ZaloApp {
                             }
                             Err(e) => {
                                 player.fail_loading(gen);
+                                cache.forget(&url);
                                 Err(e)
                             }
                         }
@@ -6025,8 +6204,10 @@ impl ZaloApp {
                 }
                 let update = update.clone();
                 self.update_state = UpdateState::Installing { version: version.clone() };
+                let work = self.backend.work.clone();
                 Task::perform(
                     async move {
+                        let _work = work.begin();
                         tokio::task::spawn_blocking(move || {
                             crate::backend::updater::apply_update(&update)
                         })
@@ -6042,7 +6223,7 @@ impl ZaloApp {
                     self.quit_app()
                 }
                 Err(err) => {
-                    self.show_toast(err.clone());
+                    self.tell_failure(err.clone(), None);
                     self.update_state = crate::backend::updater::UpdateState::Error(err);
                     Task::none()
                 }
@@ -6063,7 +6244,7 @@ impl ZaloApp {
                             self.show_toast(msg);
                         }
                     }
-                    Err(err) => self.show_toast(err),
+                    Err(err) => self.tell_failure(err, None),
                 }
                 let mut tasks = vec![self.fetch_threads_task()];
                 if let Some(active) = self.active_thread.clone() {
@@ -6189,7 +6370,8 @@ impl ZaloApp {
                 self.fetch_status_task()
             }
             Message::ResyncAfterLag => {
-                // Any event may be among the missed ones: a new status, a call that ended.
+                // Any event may be among the missed ones: a new status, a call or an upload that ended.
+                self.upload_progress_by_thread.clear();
                 let call = self.backend.presence.call_event();
                 let mut tasks = vec![self.fetch_status_task(), self.handle_zalo_raw(&call)];
                 if let Some(active) = self.active_thread.clone() {
@@ -6206,7 +6388,11 @@ impl ZaloApp {
                 self.output_devices = outputs;
                 Task::none()
             }
-            Message::FinishQuit => Task::effect(Effect::Quit),
+            Message::FinishQuit => {
+                self.backend.stop_local_core_if_owned();
+                self._tray = None;
+                Task::effect(Effect::Quit)
+            }
         }
     }
 
@@ -6311,6 +6497,38 @@ fn unanswered_reason(act: &str) -> Option<&'static str> {
     }
 }
 
+/// The core takes files up to this size.
+const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Sends the file at `path` to `chat` as an attachment called `name`.
+async fn send_file(
+    backend: &DesktopBackend,
+    server: &ServerSettings,
+    chat: &ThreadRef,
+    name: &str,
+    path: &Path,
+) -> Result<(), String> {
+    let file = tokio::fs::metadata(path).await.map_err(|err| err.to_string())?;
+    if file.is_dir() {
+        return Err("folders can't be sent.".to_string());
+    }
+    if file.len() > MAX_FILE_BYTES {
+        return Err("files can be at most 100 MB.".to_string());
+    }
+    // Zalo only takes names with an extension.
+    let name = match name.rsplit_once('.') {
+        Some((_, extension)) if !extension.is_empty() => name.to_string(),
+        _ => format!("{}.bin", name.trim_end_matches('.')),
+    };
+    let query = url::form_urlencoded::Serializer::new(String::new()).append_pair("name", &name).finish();
+    let endpoint = format!("/api/threads/{}/{}/attachments?{query}", chat.kind, chat.id);
+    backend.upload_file(server, &endpoint, guess_content_type(&name), path).await.map(|_| ())
+}
+
 fn guess_content_type(filename: &str) -> &'static str {
     let lower = filename.to_ascii_lowercase();
     if lower.ends_with(".png") {
@@ -6367,17 +6585,21 @@ fn batch_outcome(done: &str, verb: &str, total: usize, errors: &[String]) -> Res
 /// Removes an optimistic `pending-*` placeholder when the matching echoed message from Zalo
 /// arrives (same trimmed text), preventing duplicate outgoing bubbles. `check_time`: also only if
 /// it was sent within 30s of it, for a message that may just as well be an old one with that text.
-fn reconcile_pending_placeholder(list: &mut Vec<ChatMessage>, incoming: &ChatMessage, check_time: bool) {
+/// Returns the id of the placeholder.
+fn reconcile_pending_placeholder(
+    list: &mut Vec<ChatMessage>,
+    incoming: &ChatMessage,
+    check_time: bool,
+) -> Option<String> {
     let target_text = incoming.text.trim();
     let href = incoming.attachment.as_ref().and_then(|a| a.href.as_deref());
-    if let Some(pos) = list.iter().position(|m| {
+    let pos = list.iter().position(|m| {
         m.is_self
             && m.id.starts_with("pending-")
             && (!check_time || (m.ts - incoming.ts).abs() <= 30_000)
             && (m.text.trim() == target_text || href.is_some_and(|href| same_link(href, &m.text)))
-    }) {
-        list.remove(pos);
-    }
+    })?;
+    Some(list.remove(pos).id)
 }
 
 /// Whether two links lead to the same place; Zalo returns `https://example.com` with a slash added.

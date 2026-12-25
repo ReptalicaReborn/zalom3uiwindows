@@ -38,6 +38,9 @@ const TRAY_QUIT_DEADLINE: Duration = Duration::from_secs(10);
 /// Force-ends the process after `delay` if it is still running by then, so a stuck shutdown
 /// can never leave a windowless `zalom3ui-windows.exe` behind.
 pub fn spawn_exit_watchdog(delay: Duration) {
+    if cfg!(test) {
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("zalo-exit-watchdog".to_string())
         .spawn(move || {
@@ -318,6 +321,8 @@ pub fn spawn_system_tray(event_tx: broadcast::Sender<BackendEvent>) -> Option<Tr
             .with_tooltip("Zalỏ")
             .with_icon(icon)
             .with_menu(Box::new(menu))
+            // That opens the window. The menu is for the right button.
+            .with_menu_on_left_click(false)
             .build()
     }));
 
@@ -504,6 +509,15 @@ mod linux {
             self.send(TrayCommand::ShowWindow);
         }
 
+        fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+            tracing::warn!(
+                "No system tray to show the icon in ({reason:?}). On GNOME, install/enable the \
+                 AppIndicator extension (gnome-shell-extension-appindicator)"
+            );
+            // It may still come: at login, the panel often starts later than this.
+            true
+        }
+
         fn menu(&self) -> Vec<MenuItem<Self>> {
             vec![
                 StandardItem {
@@ -532,8 +546,8 @@ mod linux {
 
     /// Registers the StatusNotifierItem and forwards menu/click actions into `event_tx`.
     ///
-    /// Returns `None` on headless sessions, without a D-Bus session bus, or when no
-    /// StatusNotifierWatcher (tray host) is running.
+    /// Returns `None` on headless sessions or without a D-Bus session bus. The icon appears as soon
+    /// as a StatusNotifierWatcher (tray host) is running.
     pub fn spawn_system_tray(event_tx: broadcast::Sender<BackendEvent>) -> Option<TrayHandle> {
         if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
             tracing::info!("Headless Linux detected; skipping system tray initialization");
@@ -567,9 +581,8 @@ mod linux {
                     }
                 };
                 rt.block_on(async move {
-                    let handle = match tokio::time::timeout(Duration::from_secs(4), tray.spawn())
-                        .await
-                    {
+                    let tray = tray.assume_sni_available(true).spawn();
+                    let handle = match tokio::time::timeout(Duration::from_secs(4), tray).await {
                         Ok(Ok(h)) => h,
                         Ok(Err(e)) => {
                             let _ = ready_tx.send(Err(e.to_string()));
@@ -609,10 +622,7 @@ mod linux {
                 last_tooltip: Mutex::new("Zalỏ".to_string()),
             }),
             Ok(Err(err)) => {
-                tracing::warn!(
-                    "System tray unavailable ({err}). On GNOME, install/enable the AppIndicator \
-                     extension (gnome-shell-extension-appindicator); continuing without tray"
-                );
+                tracing::warn!("System tray unavailable ({err}); continuing without tray");
                 None
             }
             Err(_) => {

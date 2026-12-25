@@ -8,16 +8,25 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use tokio::sync::mpsc;
+
 use super::runtime::{Effect, Task};
 use super::*;
+use crate::backend::daemon_client::tests::spawn_test_ipc;
+use crate::backend::daemon_ipc::DaemonIpcHandle;
+use crate::backend::notifications;
 use crate::backend::settings_store::SettingsStore;
 use crate::backend::stand_in_core::{eventually, Call, StandInCore};
+use crate::backend::tray::TrayCommand;
 use crate::models::ConcealedList;
 
 struct Rig {
     app: ZaloApp,
     core: StandInCore,
     dir: PathBuf,
+    /// What came of the tasks that [`Self::start`] started.
+    done: mpsc::UnboundedReceiver<Message>,
+    started: mpsc::UnboundedSender<Message>,
 }
 
 impl Drop for Rig {
@@ -50,7 +59,52 @@ impl Rig {
         eventually("it looked for them", || *concealed.borrow() != ConcealedChats::Unknown).await;
         app.concealed = ConcealedChats::Known(Default::default());
         app.backend.presence.set_concealed(app.concealed.clone());
-        Self { app, core, dir }
+        let (started, done) = mpsc::unbounded_channel();
+        Self { app, core, dir, done, started }
+    }
+
+    /// From now on there is a background process between the window and the core, as there is unless
+    /// it can't be started.
+    async fn attach_to_daemon(&mut self) -> DaemonIpcHandle {
+        let (daemon, _) = spawn_test_ipc(&self.dir).await;
+        let backend = DesktopBackend::with_daemon(self.dir.clone(), daemon.lock.clone());
+        let status = std::mem::take(&mut self.app.status);
+        self.app = ZaloApp::from_backend(backend);
+        self.app.status = status;
+        self.app.concealed = ConcealedChats::Known(Default::default());
+        eventually("the window attached", || daemon.state.attached_gui_pid().is_some()).await;
+        daemon
+    }
+
+    /// Dispatches `msg` and starts what it asks for. As in the app, that runs side by side.
+    fn start(&mut self, msg: Message) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let mut queue = VecDeque::from([self.app.update(msg)]);
+        while let Some(task) = queue.pop_front() {
+            match task {
+                Task::None => {}
+                Task::Done(msg) => queue.push_back(self.app.update(msg)),
+                Task::Future(future) => {
+                    let started = self.started.clone();
+                    tokio::spawn(async move { started.send(future.await) });
+                }
+                Task::Effect(effect) => effects.push(effect),
+                Task::Batch(tasks) => queue.extend(tasks),
+            }
+        }
+        effects
+    }
+
+    /// Dispatches the next thing that comes of what was started, and says whether that was it.
+    async fn go_on(&mut self, until: impl Fn(&Message) -> bool) -> (bool, Vec<Effect>) {
+        let msg = tokio::time::timeout(Duration::from_secs(20), self.done.recv());
+        let msg = msg.await.expect("nothing happened any more").unwrap();
+        (until(&msg), self.start(msg))
+    }
+
+    /// Goes on until the app quits.
+    async fn until_it_quits(&mut self) {
+        while self.go_on(|_| true).await.1 != [Effect::Quit] {}
     }
 
     /// Dispatches `msg` and everything that follows from it, until nothing is left to do.
@@ -97,6 +151,17 @@ impl Rig {
         self.send(Message::Backend(BackendEvent::ZaloRaw(event.to_string()))).await;
     }
 
+    /// Draws the picture at `url`, and loads it if that asks for it. Returns whether it's there.
+    async fn draw(&mut self, url: &str) -> bool {
+        self.app.image_or_load(url, pictures::MAX_SIDE);
+        for (url, side) in self.app.pictures.take_wanted() {
+            if let Some(task) = self.app.queue_picture_fetch(&url, side) {
+                self.finish(task).await;
+            }
+        }
+        self.app.image(url).is_some()
+    }
+
     fn toast(&self) -> &str {
         self.app.toast.as_ref().map(|(text, _)| text.as_str()).unwrap_or("")
     }
@@ -108,6 +173,10 @@ fn user(id: &str) -> ThreadRef {
 
 fn group(id: &str) -> ThreadRef {
     ThreadRef::new("group", id)
+}
+
+fn escape() -> Message {
+    Message::KeyPressed { key: "escape".to_string(), modifiers: Modifiers::default() }
 }
 
 fn message(id: &str, chat: &ThreadRef, ts: i64, text: &str) -> Value {
@@ -406,8 +475,7 @@ async fn the_pin_in_the_search_lists_the_hidden_chats() {
     assert_eq!(rig.app.active_thread, Some(user("111")));
 
     // Closing the search, whichever way, takes the PIN back.
-    let escape = Message::KeyPressed { key: "escape".to_string(), modifiers: Modifiers::default() };
-    for close in [Message::ToggleGlobalSearch, escape] {
+    for close in [Message::ToggleGlobalSearch, escape()] {
         rig.send(close).await;
         rig.send(Message::CloseActiveThread).await;
         rig.send(Message::ToggleGlobalSearch).await;
@@ -467,6 +535,31 @@ async fn no_chat_is_shown_before_it_is_known_which_are_hidden() {
     rig.conceal(&["user:111"]).await;
     assert_eq!(rig.listed(), ["222"]);
     assert!(!rig.app.settings.hidden_chats_notice_read);
+}
+
+#[tokio::test]
+async fn a_click_on_a_notification_opens_its_chat() {
+    let mut rig = with_hidden_chats(lan_and_minh(), &["user:222"]).await;
+    let click = |chat| Message::Backend(BackendEvent::NotificationClicked { chat });
+    // A window that just opened may not have looked yet which chats are hidden.
+    rig.app.concealed = ConcealedChats::Unknown;
+    rig.app.settings_open = true;
+    rig.app.hidden_to_tray = true;
+    let effects = rig.send(click(Some(user("111")))).await;
+    assert!(effects.iter().any(|effect| matches!(effect, Effect::ShowWindow)));
+    assert_eq!(rig.app.active_thread, Some(user("111")));
+    assert!(!rig.app.settings_open && !rig.app.hidden_to_tray);
+
+    // Hidden after its notification was shown.
+    rig.send(click(Some(user("222")))).await;
+    assert!(rig.asks_for_the_pin());
+    rig.enter_pin("7193").await;
+    assert_eq!(rig.app.active_thread, Some(user("222")));
+
+    // That of a hidden chat doesn't say which one it is.
+    rig.app.settings_open = true;
+    rig.send(click(None)).await;
+    assert!(rig.app.settings_open);
 }
 
 #[tokio::test]
@@ -594,7 +687,7 @@ async fn text_that_cannot_be_sent_is_never_lost() {
     rig.send(Message::InsertMention { uid: "5".into(), name: "An".into(), over: 3..4 }).await;
     rig.send(Message::SendMessage).await;
     assert_eq!(rig.app.composer_text, "hi @An");
-    assert_eq!(rig.app.composer_mentions, [("5".to_string(), "An".to_string())]);
+    assert_eq!(rig.app.settings.draft_mentions["group:9"], [("5".to_string(), "An".to_string())]);
     assert!(rig.app.messages_by_thread["group:9"].is_empty());
 
     // Something else was typed before the failure came back.
@@ -614,6 +707,113 @@ async fn text_that_cannot_be_sent_is_never_lost() {
 }
 
 #[tokio::test]
+async fn a_draft_keeps_its_mentions_while_other_chats_are_open() {
+    let mut rig = Rig::new().await;
+    let route = "POST /api/threads/group/9/messages";
+    rig.core.reply(route, 201, json!({ "msgId": "m1" }));
+    rig.send(Message::SelectThread(group("9"))).await;
+    rig.send(Message::ComposerTextChanged("hi @".to_string())).await;
+    rig.send(Message::InsertMention { uid: "5".into(), name: "An".into(), over: 3..4 }).await;
+    rig.send(Message::SelectThread(user("111"))).await;
+    // The window may be closed in between, too.
+    let kept = SettingsStore::open(&rig.dir).desktop_settings();
+    assert_eq!(kept.draft_mentions["group:9"], [("5".to_string(), "An".to_string())]);
+    rig.send(Message::SelectThread(group("9"))).await;
+    rig.send(Message::SendMessage).await;
+    assert_eq!(rig.core.sent(route)[0]["mentions"], json!([{ "uid": "5", "pos": 3, "len": 3 }]));
+    assert!(rig.app.settings.draft_mentions.is_empty());
+
+    // Another text has nothing to do with them.
+    rig.send(Message::ComposerTextChanged("@".to_string())).await;
+    rig.send(Message::InsertMention { uid: "5".into(), name: "An".into(), over: 0..1 }).await;
+    rig.send(Message::ComposerTextChanged(String::new())).await;
+    rig.send(Message::ComposerTextChanged("@An".to_string())).await;
+    rig.send(Message::SendMessage).await;
+    assert_eq!(rig.core.sent(route)[1], json!({ "text": "@An" }));
+}
+
+#[tokio::test]
+async fn a_message_can_be_replied_to_while_it_is_being_sent() {
+    let mut rig = Rig::new().await;
+    let route = "POST /api/threads/user/111/messages";
+    rig.core.reply(route, 201, json!({ "msgId": "m7" }));
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.send(Message::ComposerTextChanged("See you at 7".to_string())).await;
+    let sending = rig.app.update(Message::SendMessage);
+    let shown = rig.app.messages_by_thread["user:111"][0].clone();
+    rig.send(Message::ToggleMessageActions(shown.id.clone())).await;
+    rig.finish(sending).await;
+    assert_eq!(rig.app.expanded_msg_id.as_deref(), Some("m7"), "its menu stays open");
+
+    // This time Zalo says so before the answer is in.
+    rig.send(Message::ComposerTextChanged("Or at 8".to_string())).await;
+    let sending = rig.app.update(Message::SendMessage);
+    let shown = rig.app.messages_by_thread["user:111"].last().unwrap().clone();
+    rig.send(Message::StartReply(shown)).await;
+    let mut echo = message("m8", &user("111"), now_ms(), "Or at 8");
+    echo["isSelf"] = json!(true);
+    rig.event(json!({ "type": "message", "message": echo })).await;
+    rig.finish(sending).await;
+    rig.send(Message::ComposerTextChanged("Let's say 9".to_string())).await;
+    rig.send(Message::SendMessage).await;
+    assert_eq!(rig.core.sent(route)[2], json!({ "text": "Let's say 9", "quoteId": "m8" }));
+
+    // One that wasn't sent can't be replied to.
+    rig.core.fail(route, "Zalo is unreachable");
+    rig.send(Message::ComposerTextChanged("Hello?".to_string())).await;
+    let sending = rig.app.update(Message::SendMessage);
+    let shown = rig.app.messages_by_thread["user:111"].last().unwrap().clone();
+    rig.send(Message::StartReply(shown)).await;
+    rig.finish(sending).await;
+    assert!(rig.app.reply_to.is_none());
+    assert_eq!(rig.app.composer_text, "Hello?");
+}
+
+#[tokio::test]
+async fn a_deleted_chat_does_not_stay_for_its_draft() {
+    let mut rig = Rig::new().await;
+    rig.chats(json!([{ "id": "111", "kind": "user", "name": "Đức" }])).await;
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.send(Message::ComposerTextChanged("Never mind".to_string())).await;
+    rig.core.fail("DELETE /api/threads/user/111", "Zalo is unreachable");
+    rig.send(Message::DeleteThread(user("111"))).await;
+    assert_eq!(rig.app.settings.drafts["user:111"], "Never mind");
+    rig.core.reply("DELETE /api/threads/user/111", 204, json!(null));
+    rig.send(Message::DeleteThread(user("111"))).await;
+    assert!(rig.app.settings.drafts.is_empty());
+}
+
+#[tokio::test]
+async fn what_is_sent_disappears_for_as_long_as_the_chat_says_so() {
+    let mut rig = Rig::new().await;
+    let (texts, links, cards) = (
+        "POST /api/threads/user/111/messages",
+        "POST /api/threads/user/111/link",
+        "POST /api/threads/user/111/card",
+    );
+    for route in [texts, links, cards] {
+        rig.core.reply(route, 201, json!({}));
+    }
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.send(Message::SetMessageTimer { tref: user("111"), timer: Some(86_400_000) }).await;
+    assert_eq!(rig.toast(), "New messages you send here disappear after 1 day.");
+    // Closing the window ends its process.
+    rig.app.settings = (*SettingsStore::open(&rig.dir).desktop_settings()).clone();
+    for text in ["hi", "https://example.com/"] {
+        rig.send(Message::ComposerTextChanged(text.to_string())).await;
+        rig.send(Message::SendMessage).await;
+    }
+    rig.send(Message::SendContactCard { tref: user("111"), user_id: "5".to_string() }).await;
+    for route in [texts, links, cards] {
+        assert_eq!(rig.core.sent(route)[0]["ttl"], 86_400_000, "{route}");
+    }
+    rig.send(Message::SetMessageTimer { tref: user("111"), timer: None }).await;
+    rig.send(Message::ComposerTextChanged("to stay".to_string())).await;
+    rig.send(Message::SendMessage).await;
+    assert_eq!(rig.core.sent(texts)[1], json!({ "text": "to stay" }));
+}
+
+#[tokio::test]
 async fn a_picked_emoji_is_part_of_the_draft() {
     let mut rig = Rig::new().await;
     rig.send(Message::SelectThread(user("111"))).await;
@@ -624,6 +824,52 @@ async fn a_picked_emoji_is_part_of_the_draft() {
     assert_eq!(rig.app.composer_text, "ok 👍");
     rig.send(Message::ApplyQuickReply { text: "On my way".to_string(), over: 0..7 }).await;
     assert_eq!(rig.app.settings.drafts["user:111"], "On my way");
+}
+
+#[tokio::test]
+async fn enter_picks_the_suggestion_that_stands_out_and_otherwise_sends() {
+    let mut rig = Rig::new().await;
+    let sent = "POST /api/threads/group/9/messages";
+    rig.core.reply(sent, 201, message("m1", &group("9"), 1000, "Hi @Đức Anh"));
+    rig.send(Message::SelectThread(group("9"))).await;
+    let suggest = |rig: &mut Rig, text: &str, on_enter: bool| {
+        let pick = Message::InsertMention { uid: "5".into(), name: "Đức Anh".into(), over: 3..text.len() };
+        *rig.app.suggested.get_mut() = Some((text.to_string(), on_enter.then_some(pick)));
+    };
+    rig.send(Message::ComposerTextChanged("Hi @Đứ".to_string())).await;
+    suggest(&mut rig, "Hi @Đứ", true);
+    rig.send(Message::ComposerSubmit).await;
+    assert_eq!(rig.app.composer_text, "Hi @Đức Anh ");
+    assert!(rig.core.calls(sent).is_empty());
+    // None to pick, or they are for what was there before.
+    for (n, for_text) in ["Hi @Đức Anh ", "Hi @Đứ"].into_iter().enumerate() {
+        rig.send(Message::ComposerTextChanged("Hi @Đức Anh ".to_string())).await;
+        suggest(&mut rig, for_text, n == 1);
+        rig.send(Message::ComposerSubmit).await;
+        assert_eq!((rig.core.calls(sent).len(), rig.app.composer_text.as_str()), (n + 1, ""), "{for_text}");
+    }
+
+    // Escape closes them first, and only for this text.
+    rig.app.composer_panel = ComposerPanel::Emoji;
+    rig.send(Message::ComposerTextChanged("@".to_string())).await;
+    suggest(&mut rig, "@", false);
+    rig.send(escape()).await;
+    assert_eq!(rig.app.suggestions_closed_for.as_deref(), Some("@"));
+    assert_eq!(rig.app.composer_panel, ComposerPanel::Emoji);
+}
+
+#[tokio::test]
+async fn placeholders_in_a_quick_reply_are_filled_in() {
+    let mut rig = Rig::new().await;
+    rig.app.status.own_name = Some("Lan".to_string());
+    rig.chats(json!([{ "id": "111", "kind": "user", "name": "Đức" }])).await;
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.send(Message::ComposerTextChanged("/dc".to_string())).await;
+    let text = "Chào {name}, {Me} đây. {date} {time} {code}".to_string();
+    rig.send(Message::ApplyQuickReply { text, over: 0..3 }).await;
+    let filled = rig.app.composer_text.strip_prefix("Chào Đức, Lan đây. ").unwrap();
+    let when = filled.strip_suffix(" {code}").unwrap();
+    assert!(when.contains('/') && when.contains(':') && !when.contains('{'), "{filled}");
 }
 
 #[tokio::test]
@@ -651,9 +897,37 @@ async fn scheduled_text_does_not_stay_behind_as_a_draft() {
     rig.send(Message::SelectThread(user("111"))).await;
     assert_eq!(rig.app.composer_text, "", "it would be sent twice");
 
-    let res = Err("disk full".to_string());
-    rig.send(Message::MessageScheduled { tref: user("111"), text: "Happy birthday!".into(), mins: 60, res }).await;
-    assert_eq!(rig.app.composer_text, "Happy birthday!");
+}
+
+#[tokio::test]
+async fn a_scheduled_message_goes_out_with_everything_it_was_written_with() {
+    let mut rig = Rig::new().await;
+    let file = rig.dir.join("scheduled.json");
+    let chat = group("9");
+    rig.send(Message::SelectThread(chat.clone())).await;
+    rig.send(Message::SetMessageTimer { tref: chat.clone(), timer: Some(3_600_000) }).await;
+    let reply: ChatMessage = serde_json::from_value(message("m3", &chat, 3000, "When?")).unwrap();
+    let write = |rig: &mut Rig| {
+        drop(rig.app.update(Message::ComposerTextChanged("Now @An ".to_string())));
+        drop(rig.app.update(Message::InsertMention { uid: "5".into(), name: "An".into(), over: 4..8 }));
+        drop(rig.app.update(Message::StartReply(reply.clone())));
+    };
+    write(&mut rig);
+    rig.send(Message::ConfirmScheduleSend).await;
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved[0]["mentions"], json!([{ "uid": "5", "pos": 4, "len": 3 }]));
+    assert_eq!((&saved[0]["quoteId"], &saved[0]["ttl"]), (&json!("m3"), &json!(3_600_000)));
+    assert!(rig.app.reply_to.is_none() && rig.app.settings.draft_mentions.is_empty());
+
+    // It all comes back if it can't be saved.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(file.join("in the way")).unwrap();
+    write(&mut rig);
+    rig.send(Message::ConfirmScheduleSend).await;
+    assert!(rig.toast().starts_with("Couldn't schedule the message"), "{}", rig.toast());
+    assert_eq!(rig.app.composer_text, "Now @An");
+    assert_eq!(rig.app.reply_to.as_ref().map(|m| m.id.as_str()), Some("m3"));
+    assert_eq!(rig.app.settings.draft_mentions["group:9"], [("5".to_string(), "An".to_string())]);
 }
 
 #[tokio::test]
@@ -663,16 +937,92 @@ async fn a_file_goes_to_the_chat_it_was_picked_for_and_nowhere_from_a_locked_app
     std::fs::write(&file, b"%PDF").unwrap();
     rig.core.reply("POST /api/threads/user/111/attachments", 201, json!({}));
     rig.send(Message::SelectThread(user("222"))).await;
-    rig.send(Message::UploadFile { tref: user("111"), path: file.clone() }).await;
+    rig.send(Message::UploadFiles { tref: user("111"), paths: vec![file.clone()] }).await;
     assert_eq!(rig.core.calls("POST /api/threads/user/111/attachments")[0].query, "name=report.pdf");
+    assert_eq!(rig.toast(), "Sent report.pdf");
     assert!(file.exists());
 
     rig.app.app_locked = true;
-    rig.send(Message::FileDropped(file.clone())).await;
+    rig.send(Message::FilesDropped(vec![file.clone()])).await;
     assert!(rig.core.calls("POST /api/threads/user/222/attachments").is_empty());
     rig.app.app_locked = false;
-    rig.send(Message::FileDropped(file)).await;
+    rig.send(Message::FilesDropped(vec![file])).await;
     assert_eq!(rig.core.calls("POST /api/threads/user/222/attachments").len(), 1);
+}
+
+#[tokio::test]
+async fn several_files_are_sent_one_after_another() {
+    let mut rig = Rig::new().await;
+    let chat = user("111");
+    let route = "POST /api/threads/user/111/attachments";
+    rig.core.reply(route, 201, json!({}));
+    let dir = rig.dir.clone();
+    let file = |name: &str, size: u64| {
+        let path = dir.join(name);
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        path
+    };
+    let sent = |rig: &Rig| rig.core.calls(route).into_iter().map(|c| c.query).collect::<Vec<_>>();
+
+    let holding = rig.core.hold(route);
+    let paths = vec![file("b.pdf", 5), file("a.txt", 5), file("notes", 5)];
+    rig.start(Message::UploadFiles { tref: chat.clone(), paths });
+    eventually("the first one was sent", || !sent(&rig).is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(sent(&rig), ["name=b.pdf"], "the next one overtook it");
+    drop(holding);
+    rig.go_on(|_| true).await;
+    // Zalo refuses names without an extension.
+    assert_eq!(sent(&rig), ["name=b.pdf", "name=a.txt", "name=notes.bin"]);
+    assert_eq!(rig.toast(), "Sent 3 files");
+
+    // One that can't be sent doesn't keep the others back.
+    let film = file("film.mkv", 100 * 1024 * 1024 + 1);
+    let paths = vec![dir.clone(), file("c.txt", 5), film.clone()];
+    rig.send(Message::UploadFiles { tref: chat.clone(), paths }).await;
+    assert_eq!(sent(&rig)[3..], ["name=c.txt"]);
+    let folder = dir.file_name().unwrap().to_str().unwrap();
+    assert_eq!(rig.toast(), format!("Sent 1 of 3 files. Couldn't send {folder}: folders can't be sent."));
+    rig.send(Message::UploadFiles { tref: chat, paths: vec![film] }).await;
+    assert_eq!(rig.toast(), "Couldn't send film.mkv: files can be at most 100 MB.");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_file_can_be_sent_whatever_it_is_called() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut rig = Rig::new().await;
+    let _daemon = rig.attach_to_daemon().await;
+    let route = "POST /api/threads/user/111/attachments";
+    rig.core.reply(route, 201, json!({}));
+    let path = rig.dir.join(std::ffi::OsStr::from_bytes(b"b\xe1o c\xe1o.doc"));
+    std::fs::write(&path, b"hi").unwrap();
+    rig.send(Message::UploadFiles { tref: user("111"), paths: vec![path] }).await;
+    assert_eq!(rig.toast(), "Sent b\u{fffd}o c\u{fffd}o.doc");
+    assert_eq!(rig.core.calls(route).len(), 1);
+}
+
+#[tokio::test]
+async fn the_progress_shown_is_that_of_an_upload_that_is_still_running() {
+    let mut rig = Rig::new().await;
+    let progress = |id: &str, done: bool| {
+        json!({
+            "type": "upload_progress", "threadKind": "user", "threadId": "111",
+            "uploadId": id, "sent": 1, "total": 2, "done": done,
+        })
+    };
+    let shown = |rig: &Rig| rig.app.upload_progress_by_thread.get("user:111").map(|up| up.upload_id.clone());
+    rig.event(progress("a", false)).await;
+    rig.event(progress("b", false)).await;
+    rig.event(progress("a", true)).await;
+    assert_eq!(shown(&rig).as_deref(), Some("b"));
+    rig.event(progress("b", true)).await;
+    assert_eq!(shown(&rig), None);
+
+    // The end of it may be among the events that got lost.
+    rig.event(progress("c", false)).await;
+    rig.send(Message::Backend(BackendEvent::Resync)).await;
+    assert_eq!(shown(&rig), None);
 }
 
 #[tokio::test]
@@ -723,7 +1073,7 @@ async fn a_deleted_chat_stays_empty_when_they_write_again() {
     let chat = user("111");
     rig.core.reply("GET /api/threads/user/111/messages", 200, messages(&chat, 1..4));
     rig.send(Message::SelectThread(chat.clone())).await;
-    rig.send(Message::ConfirmDeleteThread(chat.clone())).await;
+    rig.send(Message::DeleteThread(chat.clone())).await;
     assert_eq!(rig.app.active_thread, None);
     eventually("notifications are on again", || {
         rig.core.sent("PUT /api/presence").last() == Some(&json!({ "kind": null, "id": null }))
@@ -738,12 +1088,165 @@ async fn a_deleted_chat_stays_empty_when_they_write_again() {
 async fn a_nickname_typed_for_one_chat_is_not_offered_in_another() {
     let mut rig = Rig::new().await;
     rig.send(Message::SelectThread(user("111"))).await;
-    rig.app.alias_input = "Boss".to_string();
+    rig.send(Message::AliasInputChanged("Boss".to_string())).await;
     rig.app.group_note_input = "Lunch".to_string();
     rig.send(Message::SelectThread(user("111"))).await;
-    assert_eq!(rig.app.alias_input, "Boss");
+    assert_eq!(rig.app.alias_input.as_deref(), Some("Boss"));
     rig.send(Message::SelectThread(user("222"))).await;
-    assert_eq!((rig.app.alias_input.as_str(), rig.app.group_note_input.as_str()), ("", ""));
+    assert_eq!((rig.app.alias_input.as_deref(), rig.app.group_note_input.as_str()), (None, ""));
+}
+
+#[tokio::test]
+async fn a_nickname_goes_only_when_that_is_asked_for() {
+    let mut rig = Rig::new().await;
+    let alias = "/api/friends/111/alias";
+    rig.send(Message::SelectThread(user("111"))).await;
+    for nothing in ["", "  "] {
+        rig.send(Message::AliasInputChanged(nothing.to_string())).await;
+        rig.send(Message::SaveFriendAlias("111".to_string())).await;
+    }
+    rig.send(Message::AliasInputChanged(" Boss ".to_string())).await;
+    rig.core.fail(&format!("PUT {alias}"), "Zalo is unreachable");
+    rig.send(Message::SaveFriendAlias("111".to_string())).await;
+    assert_eq!(rig.app.alias_input.as_deref(), Some(" Boss "), "it's still there to be saved");
+
+    rig.core.reply(&format!("PUT {alias}"), 204, json!(null));
+    rig.send(Message::SaveFriendAlias("111".to_string())).await;
+    assert_eq!(rig.core.sent(&format!("PUT {alias}")), [json!({ "alias": "Boss" }), json!({ "alias": "Boss" })]);
+    assert_eq!(rig.app.alias_input, None, "the field follows the name again");
+    assert!(rig.core.calls(&format!("DELETE {alias}")).is_empty());
+    rig.send(Message::ResetFriendAlias("111".to_string())).await;
+    assert_eq!(rig.core.calls(&format!("DELETE {alias}")).len(), 1);
+}
+
+#[tokio::test]
+async fn what_cannot_be_undone_is_done_after_a_yes() {
+    let mut rig = Rig::new().await;
+    let (chat, route) = (user("111"), "DELETE /api/threads/user/111");
+    let question = || Message::Ask(Question::delete_chat(chat.clone()));
+    rig.send(question()).await;
+    assert!(matches!(rig.app.active_modal, Some(ActiveModal::Question(_))));
+    rig.send(Message::CloseModal).await;
+    rig.send(Message::SayYes).await;
+    assert!(rig.core.calls(route).is_empty(), "the question was gone");
+
+    rig.send(question()).await;
+    rig.send(Message::SayYes).await;
+    rig.send(Message::SayYes).await;
+    assert_eq!((rig.app.active_modal.clone(), rig.core.calls(route).len()), (None, 1));
+}
+
+#[tokio::test]
+async fn a_group_that_could_not_be_left_stays_open() {
+    let mut rig = Rig::new().await;
+    let (team, route) = (group("222"), "POST /api/groups/222/leave");
+    rig.send(Message::SelectThread(team.clone())).await;
+    rig.core.fail(route, "Zalo is unreachable");
+    let leave = Message::LeaveGroup { group_id: "222".to_string(), silent: true };
+    rig.send(leave.clone()).await;
+    assert_eq!(rig.app.active_thread, Some(team));
+    assert!(rig.toast().contains("Zalo is unreachable"), "{}", rig.toast());
+
+    rig.core.reply(route, 204, json!(null));
+    rig.send(leave.clone()).await;
+    assert_eq!((rig.app.active_thread.as_ref(), rig.toast()), (None, "Left group."));
+
+    // Left from the background, it doesn't close another chat.
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.send(leave).await;
+    assert_eq!(rig.app.active_thread, Some(user("111")));
+}
+
+#[tokio::test]
+async fn whoever_was_blocked_can_be_unblocked() {
+    let mut rig = Rig::new().await;
+    let block = |block| Message::BlockUser { user_id: "111".to_string(), block };
+    rig.core.fail("POST /api/users/111/block", "Zalo is unreachable");
+    rig.send(block(true)).await;
+    assert!(rig.app.settings.blocked_users.is_empty());
+    rig.core.reply("POST /api/users/111/block", 204, json!(null));
+    rig.send(block(true)).await;
+    assert!(rig.app.settings.blocked_users.contains("111"));
+
+    // The window may have been closed in between.
+    let saved = rig.app.backend.settings.desktop_settings();
+    assert!(saved.blocked_users.contains("111"));
+    rig.send(block(false)).await;
+    assert_eq!(rig.core.calls("DELETE /api/users/111/block").len(), 1);
+    assert!(rig.app.settings.blocked_users.is_empty());
+}
+
+#[tokio::test]
+async fn an_answered_friend_request_is_gone_at_once() {
+    let mut rig = Rig::new().await;
+    let requests = |ids: &[&str]| {
+        json!(ids.iter().map(|id| json!({ "id": id, "name": id, "avatar": "" })).collect::<Vec<_>>())
+    };
+    rig.core.reply("GET /api/friend-requests", 200, requests(&["1", "2", "3"]));
+    rig.core.reply("GET /api/friend-requests/sent", 200, requests(&["4", "5"]));
+    rig.send(Message::OpenContacts(ContactsTab::Received)).await;
+    let shown = |rig: &Rig| {
+        let ids = |list: &[FriendRequest]| list.iter().map(|r| r.id.clone()).collect::<Vec<_>>().join(" ");
+        (ids(&rig.app.friend_requests), ids(&rig.app.sent_requests))
+    };
+    assert_eq!(shown(&rig), ("1 2 3".to_string(), "4 5".to_string()));
+
+    rig.core.reply("GET /api/friends", 200, json!([{ "id": "1", "name": "An", "avatar": "" }]));
+    rig.send(Message::AcceptFriendRequest("1".to_string())).await;
+    assert_eq!(rig.app.friends.len(), 1, "a friend now");
+    rig.send(Message::RejectFriendRequest("2".to_string())).await;
+    rig.send(Message::CancelSentFriendRequest("4".to_string())).await;
+    rig.core.fail("POST /api/friend-requests/3/reject", "Zalo is unreachable");
+    rig.send(Message::RejectFriendRequest("3".to_string())).await;
+    assert_eq!(shown(&rig), ("3".to_string(), "5".to_string()));
+
+    // What is known stays when it can't be loaded again.
+    rig.core.fail("GET /api/friend-requests", "Zalo is unreachable");
+    rig.core.reply("GET /api/friend-requests/sent", 200, requests(&["6"]));
+    rig.send(Message::OpenContacts(ContactsTab::Received)).await;
+    assert_eq!(shown(&rig), ("3".to_string(), "6".to_string()));
+
+    rig.core.reply("GET /api/friends", 200, json!([]));
+    rig.send(Message::RemoveFriend("1".to_string())).await;
+    assert!(rig.app.friends.is_empty());
+}
+
+#[tokio::test]
+async fn somebody_found_by_phone_is_asked_once() {
+    let mut rig = Rig::new().await;
+    let found = json!({ "id": "9", "name": "Chi", "avatar": "", "isFriend": false, "requested": false });
+    rig.core.reply("GET /api/users/find", 200, found);
+    rig.send(Message::PhoneQueryChanged("0901234567".to_string())).await;
+    rig.send(Message::FindUserByPhone).await;
+    rig.core.fail("POST /api/friend-requests", "Zalo is unreachable");
+    rig.send(Message::SendFriendRequest("9".to_string())).await;
+    assert!(!rig.app.found_user.as_ref().unwrap().requested);
+    rig.core.reply("POST /api/friend-requests", 204, json!(null));
+    rig.send(Message::SendFriendRequest("9".to_string())).await;
+    assert!(rig.app.found_user.as_ref().unwrap().requested);
+}
+
+#[tokio::test]
+async fn a_logout_that_did_not_work_leaves_everything_as_it_was() {
+    let mut rig = Rig::new().await;
+    rig.chats(json!([{ "id": "111", "kind": "user", "name": "Đức" }])).await;
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.app.settings_open = true;
+    rig.core.fail("POST /api/logout", "The server can't be reached");
+    rig.send(Message::Logout).await;
+    assert_eq!((rig.app.threads.len(), rig.app.settings_open), (1, true));
+    assert!(rig.toast().starts_with("Couldn't log out: "), "{}", rig.toast());
+
+    // The same goes for the rest of what can be done with the session.
+    rig.core.fail("POST /api/listener/pause", "The server is busy");
+    rig.send(Message::PauseListener).await;
+    assert_eq!(rig.app.status.state, "ready");
+    assert!(rig.toast().contains("The server is busy"), "{}", rig.toast());
+
+    rig.core.reply("POST /api/logout", 200, json!({ "state": "logged_out" }));
+    rig.send(Message::Logout).await;
+    assert_eq!((rig.app.threads.len(), rig.app.settings_open), (0, false));
+    assert!(!rig.app.status.is_logged_in());
 }
 
 /// A poll that takes several votes and new options, as the core sends it.
@@ -999,6 +1502,304 @@ async fn pictures_that_were_held_back_load_when_clicked_and_videos_are_not_leafe
     assert_eq!(rig.app.lightbox_gallery.iter().map(|(url, _)| url.as_str()).collect::<Vec<_>>(), [first, last]);
 }
 
+#[tokio::test]
+async fn only_strangers_nobody_answered_are_message_requests() {
+    let mut rig = Rig::new().await;
+    rig.app.settings.message_requests_enabled = true;
+    let chat = |id: &str, more: Value| {
+        let mut chat = json!({
+            "id": id, "kind": "user", "name": id, "lastMessage": message(id, &user(id), 1, "hi"),
+        });
+        chat.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        chat
+    };
+    let mut answered = message("m", &user("answered"), 1, "ok");
+    answered["isSelf"] = json!(true);
+    let chats = json!([
+        chat("stranger", json!({})),
+        chat("friend", json!({})),
+        chat("me", json!({})),
+        chat("pinned", json!({ "pinned": true })),
+        chat("answered", json!({ "lastMessage": answered })),
+        chat("shop", json!({ "isOfficialAccount": true })),
+    ]);
+    let requests = |app: &ZaloApp| {
+        let friends = app.friends.iter().map(|f| f.id.as_str()).collect();
+        let is_request = |t: &&ThreadSummary| thread_list::is_request_thread(app, t, &t.key(), &friends);
+        app.threads.iter().filter(is_request).map(|t| t.id.clone()).collect::<Vec<_>>()
+    };
+    rig.chats(chats.clone()).await;
+    // Everyone could be a friend until the app knows who is.
+    assert!(requests(&rig.app).is_empty());
+    rig.app.friends = vec![Person { id: "friend".to_string(), ..Default::default() }];
+    assert_eq!(requests(&rig.app), ["stranger"]);
+
+    // They write back.
+    let mut chats = chats;
+    chats[4]["lastMessage"] = message("m2", &user("answered"), 2, "thanks");
+    rig.chats(chats.clone()).await;
+    assert_eq!(requests(&rig.app), ["stranger"]);
+
+    // Opening the chat shows that the user wrote there, before all this.
+    let mut old = message("m0", &user("stranger"), 0, "hello?");
+    old["isSelf"] = json!(true);
+    rig.core.reply("GET /api/threads/user/stranger/messages", 200, json!({ "messages": [old] }));
+    rig.send(Message::SelectThread(user("stranger"))).await;
+    assert!(requests(&rig.app).is_empty());
+}
+
+#[tokio::test]
+async fn opening_a_chat_shows_its_messages() {
+    let mut rig = Rig::new().await;
+    rig.chats(json!([{ "id": "111", "kind": "user" }, { "id": "222", "kind": "group" }])).await;
+    for (window_width, info_stays) in [(800.0, false), (1400.0, true)] {
+        rig.app.window_width = window_width;
+        rig.send(Message::SelectThread(user("111"))).await;
+        rig.send(Message::ToggleChatInfo).await;
+        rig.app.composer_panel = ComposerPanel::Attachments;
+        assert!(rig.app.chat_info_open);
+
+        rig.send(Message::SelectThread(group("222"))).await;
+        assert_eq!(rig.app.chat_info_open, info_stays, "{window_width}");
+        assert_eq!(rig.app.composer_panel, ComposerPanel::None);
+        rig.app.chat_info_open = false;
+    }
+}
+
+#[tokio::test]
+async fn an_opened_chat_gets_what_is_typed() {
+    let mut rig = Rig::new().await;
+    let focus = Effect::FocusInput(chat::COMPOSER_INPUT_ID.into());
+    assert!(rig.send(Message::SelectThread(user("111"))).await.contains(&focus));
+    rig.send(Message::ToggleInChatSearch).await;
+    assert!(rig.send(escape()).await.contains(&focus));
+    // Not when there is something in front of it, such as the lock screen.
+    rig.app.app_locked = true;
+    assert!(!rig.send(Message::SelectThread(user("222"))).await.contains(&focus));
+    rig.app.app_locked = false;
+    rig.app.settings_open = true;
+    assert!(!rig.send(Message::SelectThread(user("111"))).await.contains(&focus));
+}
+
+#[tokio::test]
+async fn escape_closes_one_thing_at_a_time() {
+    let mut rig = Rig::new().await;
+    rig.chats(json!([{ "id": "111", "kind": "user" }])).await;
+    for (window_width, chat_stays) in [(500.0, false), (1400.0, true)] {
+        rig.app.window_width = window_width;
+        rig.send(Message::SelectThread(user("111"))).await;
+        let quoted = serde_json::from_value(message("m1", &user("111"), 1000, "hi")).unwrap();
+        rig.send(Message::StartReply(quoted)).await;
+        rig.app.chat_info_open = true;
+        rig.app.composer_panel = ComposerPanel::Emoji;
+        rig.app.recording_voice_for = Some(user("111"));
+
+        let left = |rig: &Rig| {
+            let panel = rig.app.composer_panel != ComposerPanel::None;
+            (panel, rig.app.reply_to.is_some(), rig.app.chat_info_open, rig.app.active_thread.is_some())
+        };
+        assert_eq!(left(&rig), (true, true, true, true));
+        rig.send(escape()).await;
+        assert_eq!(left(&rig), (false, true, true, true));
+        rig.send(escape()).await;
+        assert_eq!(left(&rig), (false, false, true, true));
+        // The info pane is over the chat only if there's no room for it next to it.
+        rig.send(escape()).await;
+        assert_eq!(left(&rig), (false, false, chat_stays, true));
+        // A recording would be lost with the chat.
+        rig.send(escape()).await;
+        assert_eq!(left(&rig), (false, false, chat_stays, true));
+        rig.app.recording_voice_for = None;
+        rig.send(escape()).await;
+        assert_eq!(left(&rig), (false, false, chat_stays, chat_stays));
+    }
+}
+
+#[tokio::test]
+async fn one_menu_is_open_at_a_time() {
+    let mut rig = Rig::new().await;
+    let open = |rig: &Rig| {
+        (rig.app.expanded_msg_id.is_some(), rig.app.thread_menu_open.is_some(), rig.app.list_menu_open)
+    };
+    rig.send(Message::ToggleMessageActions("m1".to_string())).await;
+    assert_eq!(open(&rig), (true, false, false));
+    rig.send(Message::ToggleThreadMenu("user:111".to_string())).await;
+    assert_eq!(open(&rig), (false, true, false));
+    rig.send(Message::ToggleListMenu).await;
+    assert_eq!(open(&rig), (false, false, true));
+    rig.send(Message::ToggleMessageActions("m1".to_string())).await;
+    assert_eq!(open(&rig), (true, false, false));
+    rig.send(Message::ToggleMessageActions("m1".to_string())).await;
+    assert_eq!(open(&rig), (false, false, false));
+}
+
+#[tokio::test]
+async fn what_is_sent_comes_into_view() {
+    let mut rig = Rig::new().await;
+    let file = rig.dir.join("report.pdf");
+    std::fs::write(&file, b"%PDF").unwrap();
+    rig.send(Message::SelectThread(user("111"))).await;
+    let sticker = StickerInfo { id: 1, ..Default::default() };
+    let to = |chat: &str| {
+        [
+            Message::SendSticker { tref: user(chat), sticker: sticker.clone() },
+            Message::SendContactCard { tref: user(chat), user_id: "5".to_string() },
+            Message::UploadFiles { tref: user(chat), paths: vec![file.clone()] },
+            Message::PollCreated { tref: user(chat), res: Ok(()) },
+        ]
+    };
+    let scroll_up = |rig: &mut Rig| (rig.app.chat_scrolled_up, rig.app.chat_unread_below) = (true, 2);
+    for send in to("111").into_iter().chain([Message::SendMessage]) {
+        scroll_up(&mut rig);
+        rig.app.composer_text = "hi".to_string();
+        let label = format!("{send:?}");
+        rig.send(send).await;
+        assert_eq!((rig.app.chat_scrolled_up, rig.app.chat_unread_below), (false, 0), "{label}");
+    }
+    for send in to("222") {
+        scroll_up(&mut rig);
+        rig.send(send).await;
+        assert!(rig.app.chat_scrolled_up, "it went to another chat");
+    }
+}
+
+#[tokio::test]
+async fn a_chat_that_did_not_load_does_not_look_empty() {
+    let mut rig = Rig::new().await;
+    let page = "GET /api/threads/user/111/messages";
+    let shows = |rig: &Rig| {
+        (rig.app.messages_by_thread.contains_key("user:111"), rig.app.chats_not_loaded.contains("user:111"))
+    };
+    rig.core.fail(page, "Zalo is unreachable");
+    rig.send(Message::SelectThread(user("111"))).await;
+    assert_eq!(shows(&rig), (false, true));
+
+    rig.core.reply(page, 200, json!({ "messages": [] }));
+    let task = rig.app.update(Message::SelectThread(user("111")));
+    assert_eq!(shows(&rig), (false, false), "it's loading");
+    rig.finish(task).await;
+    assert_eq!(shows(&rig), (true, false));
+
+    // What is there stays if it can't be loaded again.
+    rig.core.fail(page, "Zalo is unreachable");
+    rig.send(Message::SelectThread(user("111"))).await;
+    assert_eq!(shows(&rig), (true, false));
+}
+
+#[tokio::test]
+async fn the_user_counts_as_a_member_of_the_group() {
+    let mut rig = Rig::new().await;
+    let members = json!({ "members": [{ "id": "1", "name": "Lan" }, { "id": "2", "name": "Minh" }] });
+    rig.core.reply("GET /api/threads/group/222/info", 200, members);
+    let task = rig.app.fetch_thread_info_task(group("222"));
+    rig.finish(task).await;
+    assert_eq!(rig.app.thread_info["group:222"].member_count(), Some(3));
+    assert_eq!(ThreadInfoState::default().member_count(), None);
+}
+
+#[test]
+fn the_banner_counts_what_is_pinned_and_not_the_whole_board() {
+    let entry = |title: &str, pinned| BoardNoteItem { title: title.to_string(), pinned, ..Default::default() };
+    let board = |board_notes| ThreadInfoState { board_notes, ..Default::default() };
+    let banner = |info: &ThreadInfoState| info.board_banner().map(|(note, count)| (note.title.clone(), count));
+    assert_eq!(banner(&board(vec![])), None);
+    let some = board(vec![entry("poll", false), entry("rules", true), entry("note", false), entry("link", true)]);
+    assert_eq!(banner(&some), Some(("rules".to_string(), "2 pinned".to_string())));
+    let none = board(vec![entry("newest", false), entry("older", false)]);
+    assert_eq!(banner(&none), Some(("newest".to_string(), "2 on the group board".to_string())));
+}
+
+/// Opens a chat with one photo in it, which can be had from these links.
+async fn open_chat_with_photo(rig: &mut Rig, preview: &str, href: &str) {
+    let mut photo = message("m1", &user("111"), 1000, "");
+    photo["attachment"] = json!({ "kind": "photo", "href": href, "thumb": preview });
+    rig.core.reply("GET /api/threads/user/111/messages", 200, json!({ "messages": [photo] }));
+    rig.send(Message::SelectThread(user("111"))).await;
+}
+
+#[tokio::test]
+async fn a_photo_is_shown_from_whichever_of_its_links_works() {
+    let mut rig = Rig::new().await;
+    let preview = rig.core.serve("preview", 404, b"");
+    let href = rig.core.serve("photo", 200, &crate::image_file::samples::jpeg_as_jpeg_xl());
+    open_chat_with_photo(&mut rig, &preview, &href).await;
+    assert_eq!(rig.app.image_size(&preview), Some((16, 8)));
+    assert!(rig.app.image_failed.is_empty() && rig.app.image_inflight.is_empty());
+
+    // It's saved from the preview if there is nothing better.
+    rig.core.serve("preview", 200, &crate::image_file::samples::jpeg());
+    let gone = rig.core.serve("gone", 404, b"");
+    open_chat_with_photo(&mut rig, &preview, &gone).await;
+    assert_eq!(rig.app.fetch_photo_file(gone).await.unwrap(), crate::image_file::samples::jpeg());
+}
+
+#[tokio::test]
+async fn a_photo_that_does_not_load_is_tried_again_while_it_is_on_screen() {
+    let mut rig = Rig::new().await;
+    let photo = rig.core.serve("photo", 404, b"");
+    open_chat_with_photo(&mut rig, &photo, &photo).await;
+    let tries = |rig: &Rig| rig.core.calls("GET /files/photo").len();
+    assert_eq!((tries(&rig), rig.app.missing_image(&photo)), (1, pictures::Missing::Loading));
+
+    // Zalo has processed it by now, or the network is back.
+    rig.core.serve("photo", 200, &crate::image_file::samples::jpeg());
+    assert!(rig.draw(&photo).await);
+    assert!(rig.app.image_failed.is_empty());
+
+    let gone = rig.core.serve("gone", 404, b"");
+    open_chat_with_photo(&mut rig, &gone, &gone).await;
+    for _ in 0..10 {
+        assert!(!rig.draw(&gone).await);
+    }
+    assert_eq!(rig.core.calls("GET /files/gone").len(), 6);
+    assert_eq!(rig.app.missing_image(&gone), pictures::Missing::Failed);
+    rig.core.serve("gone", 200, &crate::image_file::samples::jpeg());
+    rig.send(Message::LoadMedia(gone.clone())).await;
+    assert!(rig.draw(&gone).await);
+}
+
+#[tokio::test]
+async fn a_download_that_is_no_picture_is_not_kept() {
+    let mut rig = Rig::new().await;
+    // Public Wi-Fi that wants a sign-in first answers for every server.
+    let photo = rig.core.serve("photo", 200, b"<html>Sign in</html>");
+    open_chat_with_photo(&mut rig, &photo, &photo).await;
+    rig.core.serve("photo", 200, &crate::image_file::samples::jpeg());
+    assert!(rig.draw(&photo).await);
+}
+
+#[tokio::test]
+async fn photos_load_once_data_saver_is_turned_off() {
+    let mut rig = Rig::new().await;
+    rig.send(Message::SetDataSaver(true)).await;
+    let photo = rig.core.serve("photo", 200, &crate::image_file::samples::jpeg());
+    open_chat_with_photo(&mut rig, &photo, &photo).await;
+    assert_eq!(rig.app.missing_image(&photo), pictures::Missing::HeldBack);
+    rig.send(Message::SetDataSaver(false)).await;
+    assert!(rig.app.image(&photo).is_some());
+}
+
+#[tokio::test]
+async fn people_in_a_group_have_the_pictures_known_from_elsewhere() {
+    let mut rig = Rig::new().await;
+    let [friend, contact] = ["friend", "contact"].map(|name| {
+        rig.core.serve(name, 200, &crate::image_file::samples::jpeg())
+    });
+    rig.core.reply("GET /api/friends", 200, json!([{ "id": "111", "name": "Lan", "avatar": friend }]));
+    let task = rig.app.fetch_friends_task();
+    rig.finish(task).await;
+    let chat = json!({ "id": "222", "kind": "user", "name": "Minh", "avatar": contact });
+    rig.app.set_threads(vec![serde_json::from_value(chat).unwrap()]);
+    for (id, url) in [("111", &friend), ("222", &contact)] {
+        assert!(rig.app.person_image(id).is_none());
+        rig.draw(url).await;
+        assert!(rig.app.person_image(id).is_some(), "{id}");
+    }
+    assert!(rig.app.person_image("333").is_none());
+    rig.app.settings.hide_avatars = true;
+    assert!(rig.app.person_image("111").is_none());
+}
+
 /// A `call` event of the core, about a call with Lan (`111`). `more` is added to it or replaces some.
 fn call_event(kind: &str, id: &str, more: Value) -> Value {
     let mut call = json!({ "callId": id, "callerId": "111", "callerName": "Lan", "video": false });
@@ -1192,6 +1993,40 @@ async fn the_app_opens_with_the_pin_that_was_set() {
 }
 
 #[tokio::test]
+async fn keys_do_nothing_behind_the_lock_screen() {
+    let mut rig = Rig::new().await;
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.app.active_modal = Some(ActiveModal::Lightbox { url: "a".to_string(), title: String::new() });
+    rig.app.app_locked = true;
+    rig.send(Message::KeyPressed { key: "+".to_string(), modifiers: Modifiers::default() }).await;
+    rig.send(escape()).await;
+    assert_eq!(rig.app.lightbox_zoom, 1.0);
+    assert!(rig.app.active_modal.is_some());
+}
+
+#[tokio::test]
+async fn the_app_does_not_lock_during_a_call() {
+    let mut rig = Rig::new().await;
+    rig.app.settings.app_lock_enabled = true;
+    rig.app.settings.app_lock_pin_hash = crate::utils::sha256_hex("2468");
+    rig.app.settings.app_lock_timeout_secs = 60;
+    rig.call_lan(true).await;
+    rig.event(call_event("connected", "out", json!({ "outgoing": true }))).await;
+    assert_eq!(rig.call(), Some(("out", "connected")));
+
+    rig.app.last_activity_ms = now_ms() - 61_000;
+    rig.send(Message::Tick).await;
+    assert!(!rig.app.app_locked);
+    // The time runs from its end.
+    rig.event(call_event("ended", "out", json!({}))).await;
+    rig.send(Message::Tick).await;
+    assert!(!rig.app.app_locked);
+    rig.app.last_activity_ms = now_ms() - 61_000;
+    rig.send(Message::Tick).await;
+    assert!(rig.app.app_locked);
+}
+
+#[tokio::test]
 async fn another_server_is_used_once_its_address_is_complete() {
     let mut rig = Rig::new().await;
     rig.chats(json!([{ "id": "111", "kind": "user", "name": "Lan" }])).await;
@@ -1365,4 +2200,104 @@ async fn the_address_of_the_phone_bridge_stays_in_its_field() {
     // The next start of the app.
     let again = ZaloApp::from_backend(DesktopBackend::with_root_dir(rig.dir.clone()));
     assert_eq!(again.relay_custom_url_input, "https://zalo.example.org");
+}
+
+/// The window was closed while a message is on its way to a core that takes its time.
+async fn closed_while_sending(daemon: bool) -> (Rig, Option<DaemonIpcHandle>, tokio::sync::watch::Sender<()>) {
+    let mut rig = Rig::new().await;
+    let daemon = if daemon { Some(rig.attach_to_daemon().await) } else { None };
+    rig.chats(json!([{ "id": "111", "kind": "user", "name": "Lan" }])).await;
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.send(Message::ComposerTextChanged("On my way".to_string())).await;
+    let route = "POST /api/threads/user/111/messages";
+    rig.core.reply(route, 200, json!({ "msgId": "m1" }));
+    let slow = rig.core.hold(route);
+    rig.start(Message::SendMessage);
+    eventually("it is on its way", || !rig.core.calls(route).is_empty()).await;
+    assert_eq!(rig.start(Message::WindowCloseRequested), [Effect::HideToTray]);
+    (rig, daemon, slow)
+}
+
+#[tokio::test]
+async fn closing_the_window_does_not_cut_off_a_message() {
+    let (mut rig, _daemon, slow) = closed_while_sending(true).await;
+    drop(slow);
+    rig.until_it_quits().await;
+    let sent = rig.app.messages_by_thread["user:111"].last().unwrap();
+    assert_eq!((sent.id.as_str(), sent.status.as_deref()), ("m1", Some("sent")));
+
+    // With nothing left to do, it goes at once.
+    let mut rig = Rig::new().await;
+    let _daemon = rig.attach_to_daemon().await;
+    assert_eq!(rig.send(Message::WindowCloseRequested).await, [Effect::HideToTray, Effect::Quit]);
+}
+
+#[tokio::test]
+async fn a_message_that_fails_after_the_window_was_closed_is_told_and_kept() {
+    let (mut rig, _daemon, slow) = closed_while_sending(true).await;
+    rig.core.fail("POST /api/threads/user/111/messages", "Zalo is unreachable");
+    drop(slow);
+    rig.until_it_quits().await;
+    eventually("a notification says so", || notifications::SHOWN.with_borrow(|shown| !shown.is_empty())).await;
+    let failure = "Failed to send: HTTP 502: Zalo is unreachable".to_string();
+    assert_eq!(notifications::SHOWN.take(), [("Zalỏ".to_string(), failure, Some(user("111")))]);
+    assert_eq!(SettingsStore::open(&rig.dir).desktop_settings().drafts["user:111"], "On my way");
+}
+
+#[tokio::test]
+async fn a_window_that_was_opened_again_meanwhile_stays() {
+    let (mut rig, _daemon, slow) = closed_while_sending(true).await;
+    assert_eq!(rig.start(Message::Backend(BackendEvent::ActivateWindow { wake_call_id: None })), [Effect::ShowWindow]);
+    rig.start(Message::WindowFocusChanged(true));
+    drop(slow);
+    loop {
+        let (done, effects) = rig.go_on(|msg| matches!(msg, Message::WorkFinished)).await;
+        assert!(!effects.contains(&Effect::Quit));
+        if done {
+            break;
+        }
+    }
+    assert!(rig.app.active_thread.is_some() && !rig.app.hidden_to_tray);
+}
+
+#[tokio::test]
+async fn quitting_waits_for_a_message_but_not_forever() {
+    for daemon in [true, false] {
+        let mut rig = Rig::new().await;
+        let _daemon = if daemon { Some(rig.attach_to_daemon().await) } else { None };
+        let route = "POST /api/threads/user/111/read";
+        let slow = rig.core.hold(route);
+        rig.start(Message::MarkThreadRead(user("111")));
+        eventually("it is on its way", || !rig.core.calls(route).is_empty()).await;
+        let quit = Message::Backend(BackendEvent::TrayAction(TrayCommand::Quit));
+        assert_eq!(rig.start(quit), [Effect::HideToTray]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(rig.done.try_recv().is_err(), "it may still get there");
+        rig.until_it_quits().await;
+        drop(slow);
+    }
+}
+
+#[tokio::test]
+async fn a_closed_window_is_not_read_in() {
+    let (mut rig, _daemon, _slow) = closed_while_sending(true).await;
+    assert!(rig.app.reported_viewing.is_none());
+    let read = "POST /api/threads/user/111/read";
+    let when_it_was_open = rig.core.calls(read).len();
+    let news = message("m2", &user("111"), now_ms(), "Where are you?");
+    rig.event(json!({ "type": "message", "notify": true, "message": news })).await;
+    assert_eq!(rig.core.calls(read).len(), when_it_was_open);
+}
+
+#[tokio::test]
+async fn a_call_goes_on_after_the_window_was_closed() {
+    let mut rig = Rig::new().await;
+    let _daemon = rig.attach_to_daemon().await;
+    rig.call_lan(false).await;
+    assert_eq!(rig.start(Message::WindowCloseRequested), [Effect::HideToTray]);
+    assert_eq!(rig.call(), Some(("out", "calling")));
+    let over = Message::Backend(BackendEvent::ZaloRaw(call_event("ended", "out", json!({ "act": "declined" })).to_string()));
+    rig.start(over);
+    assert_eq!(rig.call(), None);
+    rig.until_it_quits().await;
 }

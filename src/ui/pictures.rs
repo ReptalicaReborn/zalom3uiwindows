@@ -20,11 +20,9 @@ use std::time::{Duration, Instant};
 use gpui_kit::{RenderImage, Window};
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
-use image::metadata::Orientation;
-use image::{
-    AnimationDecoder, DynamicImage, Frame, Frames, ImageDecoder, ImageFormat, ImageReader,
-    RgbaImage,
-};
+use image::{AnimationDecoder, Frame, Frames, ImageFormat, RgbaImage};
+
+use crate::image_file;
 
 /// A decoded picture, ready for `img(ImageSource::Render(..))`.
 pub type Picture = Arc<RenderImage>;
@@ -83,40 +81,32 @@ impl std::fmt::Debug for Decoded {
     }
 }
 
-/// Decodes picture bytes (PNG, JPEG, GIF, WebP), scaled to fit `max_side`. Animated GIF and WebP keep
-/// their frames within [`ANIMATION_LIMITS`]. Slow for big photos: call it off the UI thread.
+/// Decodes picture bytes (PNG, JPEG, GIF, WebP, JPEG XL), scaled to fit `max_side`. Animated GIF and
+/// WebP keep their frames within [`ANIMATION_LIMITS`]. Slow for big photos: call it off the UI thread.
 pub fn decode(bytes: &[u8], max_side: u32) -> Option<Decoded> {
     decode_with(bytes, max_side, ANIMATION_LIMITS)
 }
 
 fn decode_with(bytes: &[u8], max_side: u32, limits: AnimationLimits) -> Option<Decoded> {
-    let format = image::guess_format(bytes).ok()?;
-    let animated = match format {
-        ImageFormat::Gif => GifDecoder::new(Cursor::new(bytes))
-            .ok()
-            .and_then(|d| decode_animation(d.into_frames(), max_side, limits)),
-        ImageFormat::WebP => WebPDecoder::new(Cursor::new(bytes))
+    let animated = match image_file::format(bytes) {
+        Some(ImageFormat::Gif) => GifDecoder::new(Cursor::new(bytes)).ok().and_then(|mut d| {
+            image_file::set_limits(&mut d)?;
+            decode_animation(d.into_frames(), max_side, limits)
+        }),
+        Some(ImageFormat::WebP) => WebPDecoder::new(Cursor::new(bytes))
             .ok()
             .filter(|d| d.has_animation())
-            .and_then(|d| decode_animation(d.into_frames(), max_side, limits)),
+            .and_then(|mut d| {
+                image_file::set_limits(&mut d)?;
+                decode_animation(d.into_frames(), max_side, limits)
+            }),
         _ => None,
     };
-    animated.or_else(|| decode_still(bytes, format, max_side))
+    animated.or_else(|| decode_still(bytes, max_side))
 }
 
-fn decode_still(bytes: &[u8], format: ImageFormat, max_side: u32) -> Option<Decoded> {
-    // Decode via `ImageReader::into_decoder` so EXIF orientation (e.g. phone portrait photos
-    // stored sideways with Orientation 6/8) is respected instead of showing rotated/wrong-aspect.
-    let mut image = if let Ok(mut decoder) =
-        ImageReader::with_format(Cursor::new(bytes), format).into_decoder()
-    {
-        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-        let mut img = DynamicImage::from_decoder(decoder).ok()?;
-        img.apply_orientation(orientation);
-        img
-    } else {
-        image::load_from_memory_with_format(bytes, format).ok()?
-    };
+fn decode_still(bytes: &[u8], max_side: u32) -> Option<Decoded> {
+    let mut image = image_file::decode(bytes)?;
     let source_size = (image.width(), image.height());
     let scaled = source_size.0.max(source_size.1) > max_side;
     if scaled {
@@ -207,6 +197,48 @@ fn to_bgra(mut buffer: RgbaImage) -> RgbaImage {
     buffer
 }
 
+/// How many seconds to wait before a picture that couldn't be loaded is tried again: about a minute
+/// in all. A photo that was just sent can't be had until Zalo has processed it.
+const RETRY_DELAYS: [u32; 5] = [2, 4, 8, 15, 30];
+const SECOND: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
+
+/// A picture that couldn't be loaded so far.
+#[derive(Debug, Default)]
+pub struct Failure {
+    tries: usize,
+    max_side: u32,
+    /// When it's worth another try. Nothing once it was tried often enough.
+    retry_at: Option<Instant>,
+}
+
+impl Failure {
+    /// It failed again, at `now`. Returns how long to wait before the next try, if there is one.
+    pub fn count(&mut self, max_side: u32, now: Instant) -> Option<Duration> {
+        let delay = RETRY_DELAYS.get(self.tries).map(|&seconds| seconds * SECOND);
+        self.tries += 1;
+        self.max_side = max_side;
+        self.retry_at = delay.map(|delay| now + delay);
+        delay
+    }
+
+    pub fn will_retry(&self) -> bool {
+        self.retry_at.is_some()
+    }
+
+    fn is_due(&self) -> bool {
+        self.retry_at.is_some_and(|at| at <= Instant::now())
+    }
+}
+
+/// Why there's no picture to draw (yet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missing {
+    Loading,
+    Failed,
+    /// Data saver leaves it to the user to load it.
+    HeldBack,
+}
+
 struct Entry {
     decoded: Decoded,
     last_drawn: Cell<Instant>,
@@ -250,8 +282,11 @@ impl PictureStore {
         self.wanted.borrow_mut().entry(url.to_string()).or_insert(max_side);
     }
 
-    pub fn has_wanted(&self) -> bool {
-        !self.wanted.borrow().is_empty()
+    /// Asks for a picture that couldn't be loaded before, if it's time for another try.
+    pub fn want_again(&self, url: &str, failure: &Failure) {
+        if failure.is_due() {
+            self.want(url, failure.max_side);
+        }
     }
 
     /// Whether `url` was downloaded, even if it's been dropped from memory since.
@@ -294,11 +329,6 @@ impl PictureStore {
     /// Pictures asked for since the last call, and how big.
     pub fn take_wanted(&self) -> Vec<(String, u32)> {
         self.wanted.borrow_mut().drain().collect()
-    }
-
-    /// Whether any picture was dropped (so drawing may ask for it again).
-    pub fn has_dropped(&self) -> bool {
-        !self.dropped.is_empty()
     }
 
     /// Drops the least recently drawn pictures until the store is within [`BUDGET_BYTES`].
@@ -390,7 +420,7 @@ impl PictureStore {
 mod tests {
     use super::*;
     use image::codecs::gif::GifEncoder;
-    use image::{Delay, Rgba};
+    use image::{Delay, DynamicImage, Rgba};
 
     fn png(w: u32, h: u32) -> Vec<u8> {
         let mut img = RgbaImage::new(w, h);
@@ -449,6 +479,18 @@ mod tests {
     #[test]
     fn not_a_picture_decodes_to_nothing() {
         assert!(decode(b"<html>nope</html>", 720).is_none());
+        // Nor does an animation that says it's bigger than any screen.
+        let mut enormous = gif(2, 16);
+        enormous[6..10].fill(0xFF);
+        assert!(decode(&enormous, 720).is_none());
+    }
+
+    #[test]
+    fn photos_in_jpeg_xl_are_shown() {
+        let photo = decode(&image_file::samples::jpeg_as_jpeg_xl(), 720).unwrap();
+        assert_eq!(photo.source_size, (16, 8));
+        let preview = decode(&image_file::samples::sideways_jpeg_xl(), 8).unwrap();
+        assert_eq!((preview.source_size, preview.bytes), ((8, 16), 4 * 8 * 4));
     }
 
     #[test]
@@ -507,7 +549,7 @@ mod tests {
         let mut store = PictureStore::default();
         store.insert("a".into(), decoded(100));
         store.clear();
-        assert!(store.has_dropped());
+        assert!(store.known("a"));
         assert!(store.needs_fetch("a", MAX_SIDE));
 
         assert!(store.get("a").is_none());
@@ -515,8 +557,8 @@ mod tests {
         assert!(store.take_wanted().is_empty());
 
         store.insert("a".into(), decoded(100));
-        assert!(!store.has_dropped());
         assert!(store.get("a").is_some());
+        assert!(store.take_wanted().is_empty());
         assert!(!store.needs_fetch("a", MAX_SIDE));
     }
 

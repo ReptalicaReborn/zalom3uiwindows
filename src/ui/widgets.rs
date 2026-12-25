@@ -1140,6 +1140,10 @@ impl RenderOnce for M3Select {
             cx,
         );
         let toggle = open.clone();
+        let field_bounds = window.use_keyed_state(SharedString::from(format!("{id}-bounds")), cx, |_, _| {
+            Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()))
+        });
+        let field_bounds = field_bounds.read(cx).clone();
         let label = selected.clone().unwrap_or(placeholder);
         let label_color = if selected.is_some() { p.on_surface } else { p.on_surface_variant };
 
@@ -1170,12 +1174,25 @@ impl RenderOnce for M3Select {
                 if is_open { 0.5 } else { 0.0 },
             ));
 
-        let mut root = div().relative().w_full().child(field);
+        let measured = field_bounds.clone();
+        let measure = canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {}).absolute().inset_0();
+        let mut root = div().relative().w_full().child(field).child(measure);
         if menu.should_render() {
             let t = menu.progress;
+            let away = open.clone();
             let mut list = col()
                 .id(SharedString::from(format!("{id}-popup")))
                 .occlude()
+                .on_mouse_down_out(move |ev: &MouseDownEvent, _, cx| {
+                    // A click on the field closes it as well.
+                    if !field_bounds.get().contains(&ev.position) {
+                        cx.stop_propagation();
+                        away.update(cx, |o, cx| {
+                            *o = false;
+                            cx.notify();
+                        });
+                    }
+                })
                 .py(px(8.0))
                 .w_full()
                 .bg(p.surface_container)

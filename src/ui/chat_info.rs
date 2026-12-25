@@ -16,22 +16,24 @@ use gpui_kit::{
     Styled as _, Window,
 };
 
-use crate::models::{Attachment, ChatAccent, ThreadSummary};
-use crate::ui::chat::{clip_badges, open_media};
+use crate::models::{message_timer_label, Attachment, ChatAccent, ThreadSummary, MESSAGE_TIMERS};
+use crate::ui::chat::{clip_badges, missing_picture, open_media};
 use crate::ui::icons::{
     svg_icon, svg_icon_rotated, ICON_BACK, ICON_BLOCK, ICON_CHECK, ICON_COPY, ICON_DELETE,
     ICON_DRAFTS, ICON_EDIT, ICON_EXPAND_MORE, ICON_EXPORT, ICON_LABEL, ICON_LINK, ICON_LOGOUT,
-    ICON_MARK_UNREAD, ICON_MUTE, ICON_PALETTE, ICON_PERSON_REMOVE, ICON_PHOTO, ICON_PIN,
+    ICON_MARK_UNREAD, ICON_MUTE, ICON_PALETTE, ICON_PERSON_REMOVE, ICON_PIN,
     ICON_PIN_OUTLINED, ICON_REMINDER, ICON_SEARCH, ICON_STAR, ICON_TIMER, ICON_UNMUTE,
 };
 use crate::ui::motion::{self, Motion};
+use crate::ui::pictures::Picture;
 use crate::ui::theme::{accent_swatch_color, hex, lerp_color, Color, M3Palette, Radius};
+use crate::ui::thread_list::display_name;
 use crate::ui::typography::{self as ty, BOLD, MEDIUM, SEMIBOLD};
 use crate::ui::widgets::{
-    avatar, hscroll_area, icon_button, m3_switch, pill_chip, pressable, row, rounded_image,
-    scroll_area,
+    avatar, col, hscroll_area, icon_button, m3_switch, pill_chip, pressable, row, rounded_image,
+    scroll_area, Pressable,
 };
-use crate::ui::{InputOptions, Message, ThreadInfoState, ZaloApp};
+use crate::ui::{InputOptions, Message, Question, ThreadInfoState, ZaloApp};
 
 /// Sections that animate in on open (later ones are below the fold anyway).
 const STAGGER_SECTIONS: usize = 6;
@@ -40,6 +42,8 @@ const RISE_MS: f32 = 280.0;
 /// Members / notes shown before the "Show all" expander.
 const MEMBERS_PREVIEW: usize = 6;
 const NOTES_PREVIEW: usize = 3;
+/// How many it shows at most: each row takes time to draw, whether it's in view or not.
+const MEMBERS_LISTED: usize = 200;
 /// Also of the rows in a card: `overflow_hidden` clips to a rectangle, so the highlight of the first
 /// and last one would stick out at the card's corners.
 const CARD_RADIUS: f32 = 24.0;
@@ -75,20 +79,12 @@ pub fn view_chat_info(
     let mut sections: Vec<AnyElement> = Vec::new();
 
     // ---- Hero: 92px avatar, `headlineSmall` Bold name, presence / members.
-    let display_name = if app.settings.hide_names {
-        if is_group { "Group chat" } else { "Contact" }.to_string()
-    } else if thread.name.is_empty() {
-        thread.id.clone()
-    } else {
-        thread.name.clone()
-    };
+    let display_name = display_name(app, thread);
+    // The field to change it starts with the name, unless names are hidden.
+    let name_in_field = if app.settings.hide_names { "" } else { thread.name.as_str() };
     let subtitle = if is_group {
-        let count = info.map(|i| i.members.len()).unwrap_or(0);
-        Some(if count > 0 {
-            format!("{count} members")
-        } else {
-            "Group conversation".to_string()
-        })
+        let count = info.and_then(ThreadInfoState::member_count);
+        Some(count.map_or("Group conversation".to_string(), |count| format!("{count} members")))
     } else {
         info.and_then(|i| i.last_online)
             .filter(|&t| t > 0)
@@ -103,7 +99,7 @@ pub fn view_chat_info(
         .items_center()
         .child(avatar(
             &thread.name,
-            app.image(&thread.avatar),
+            app.avatar_image(&thread.avatar),
             &key,
             is_group,
             92.0,
@@ -224,7 +220,6 @@ pub fn view_chat_info(
         .filter(|m| !m.recalled)
         .filter_map(|m| m.attachment.as_ref())
         .filter(|att| matches!(att.kind.as_deref(), Some("photo" | "gif" | "video")) && att.display_image_url().is_some())
-        .take(20)
         .collect();
     let mut media_card = div().flex().flex_col().child(card_title(
         "Shared media",
@@ -240,7 +235,17 @@ pub fn view_chat_info(
         );
     } else {
         let mut strip = hscroll_area(rid("media-strip")).gap(px(8.0)).px(px(16.0)).pb(px(16.0));
-        for (idx, att) in media.into_iter().enumerate() {
+        for (idx, att) in media.into_iter().take(20).enumerate() {
+            let url = att.display_image_url().unwrap_or_default();
+            let (visual, to_load) = match app.image(url) {
+                Some(image) => (rounded_image(image, 88.0, 88.0, Radius::all(14.0)), None),
+                // A clip plays without its preview.
+                None if att.clip_url().is_some() => (div().into_any_element(), None),
+                None => {
+                    let (what, to_load) = missing_picture(app, url, &p);
+                    (what.into_any_element(), to_load)
+                }
+            };
             let tile = pressable(rid(&format!("media-{idx}")), p.on_surface)
                 .surface(p.surface_container_highest)
                 .radius(14.0)
@@ -253,11 +258,8 @@ pub fn view_chat_info(
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_click_msg(open_media(att), cx);
-            let tile = match app.image(att.display_image_url().unwrap_or_default()) {
-                Some(image) => tile.child(rounded_image(image, 88.0, 88.0, Radius::all(14.0))),
-                None => tile.child(svg_icon(ICON_PHOTO, 24.0, p.on_surface_variant)),
-            };
+                .on_click_msg(to_load.unwrap_or_else(|| open_media(att)), cx)
+                .child(visual);
             strip = strip.child(tile.children(clip_badges(att, 32.0)));
         }
         media_card = media_card.child(strip);
@@ -265,35 +267,29 @@ pub fn view_chat_info(
     sections.push(info_card(media_card, &p).into_any_element());
 
     // ---- Disappearing messages (shared by 1:1 and group cards).
-    let current_ttl = info.map(|i| i.ttl_ms).unwrap_or(0);
-    let ttl_label = match current_ttl {
-        0 => "Off",
-        86_400_000 => "1 day",
-        604_800_000 => "7 days",
-        2_592_000_000 => "30 days",
-        _ => "On",
-    };
-    let ttl_chips = |cx: &Context<ZaloApp>| {
-        let mut r = row().flex_wrap().gap(px(6.0)).pl(px(52.0)).pr(px(16.0)).pb(px(14.0));
-        for (lbl, ms) in [
-            ("Off", 0u64),
-            ("1 day", 86_400_000),
-            ("7 days", 604_800_000),
-            ("30 days", 2_592_000_000),
-        ] {
-            r = r.child(pill_chip(
-                rid(&format!("ttl-{ms}")),
-                lbl,
-                current_ttl == ms,
+    let timer = app.message_timer(&tref);
+    let timer_label = timer.map_or("Off", message_timer_label);
+    let timer_chips = |cx: &Context<ZaloApp>| {
+        let choices = MESSAGE_TIMERS.map(|(label, ms)| (label, Some(ms)));
+        let chips = [("Off", None)].into_iter().chain(choices).map(|(label, choice)| {
+            pill_chip(
+                rid(&format!("timer-{label}")),
+                label,
+                timer == choice,
                 &p,
-                Message::SetThreadTtl {
-                    tref: tref.clone(),
-                    ttl_ms: ms,
-                },
+                Message::SetMessageTimer { tref: tref.clone(), timer: choice },
                 cx,
-            ));
-        }
-        r
+            )
+        });
+        // The core has a timer for these only.
+        let applies_to = "For the texts, links and contacts you send from now on. Files and stickers stay.";
+        col()
+            .gap(px(10.0))
+            .pl(px(52.0))
+            .pr(px(16.0))
+            .pb(px(14.0))
+            .child(row().flex_wrap().gap(px(6.0)).children(chips))
+            .child(ty::body_small(applies_to).text_color(p.on_surface_variant))
     };
 
     if is_group {
@@ -370,7 +366,7 @@ pub fn view_chat_info(
 
         // ---- Members.
         if let Some(info) = info {
-            if !info.members.is_empty() {
+            if let Some(count) = info.member_count() {
                 let mut card = div().flex().flex_col().child(
                     row()
                         .w_full()
@@ -380,7 +376,7 @@ pub fn view_chat_info(
                         .pb(px(6.0))
                         .gap(px(8.0))
                         .child(
-                            ty::title_small(format!("{} members", info.members.len()))
+                            ty::title_small(format!("{count} members, you included"))
                                 .flex_1()
                                 .font_weight(SEMIBOLD)
                                 .text_color(p.on_surface),
@@ -400,10 +396,11 @@ pub fn view_chat_info(
                 let can_manage_deputies = info.can_manage_deputies();
                 let can_remove_members = info.can_remove_members();
                 let own_id = app.status.own_id.as_deref();
+                let shown = info.members.len().min(MEMBERS_LISTED);
                 let member_rows: Vec<AnyElement> = info
                     .members
                     .iter()
-                    .take(200)
+                    .take(shown)
                     .enumerate()
                     .map(|(idx, m)| {
                         let is_dep = info.deputies.contains(&m.id);
@@ -418,6 +415,7 @@ pub fn view_chat_info(
                             rid(&format!("member-{idx}")),
                             &m.id,
                             &m.name,
+                            app.person_image(&m.id),
                             is_dep,
                             is_creator,
                             can_manage_deputies && !is_self_user,
@@ -435,7 +433,10 @@ pub fn view_chat_info(
                     member_rows,
                     MEMBERS_PREVIEW,
                     MEMBER_ROW_H,
-                    "members",
+                    match info.members.len() {
+                        all if all > shown => format!("{shown} of {all} members"),
+                        all => format!("all {all} members"),
+                    },
                     &p,
                     motion,
                     window,
@@ -446,12 +447,18 @@ pub fn view_chat_info(
         }
     } else {
         // ---- Contact settings: nickname and disappearing messages.
+        let save = Message::SaveFriendAlias(thread.id.clone());
+        let (button, change) = match app.alias_input.as_deref().map(str::trim) {
+            Some("") => ("Reset", Some(Message::ResetFriendAlias(thread.id.clone()))),
+            Some(typed) if typed != name_in_field.trim() => ("Save", Some(save.clone())),
+            _ => ("Save", None),
+        };
         let alias_input = app.text_input(
             "alias",
-            &app.alias_input,
-            InputOptions::placeholder("Edit nickname"),
+            app.alias_input.as_deref().unwrap_or(name_in_field),
+            InputOptions::placeholder("Nickname"),
             Message::AliasInputChanged,
-            Some(Message::SaveFriendAlias(thread.id.clone())),
+            change.clone(),
             window,
             cx,
         );
@@ -470,14 +477,10 @@ pub fn view_chat_info(
                     .text_color(p.on_surface)
                     .child(crate::ui::widgets::bare_input(&alias_input)),
             )
-            .child(text_button(
-                rid("alias-save"),
-                "Save",
-                &p,
-                motion,
-                Message::SaveFriendAlias(thread.id.clone()),
-                cx,
-            ));
+            .child(
+                text_button(rid("alias-save"), button, &p, motion, change.clone().unwrap_or(save), cx)
+                    .disabled(change.is_none()),
+            );
         sections.push(
             info_card(
                 div()
@@ -489,14 +492,14 @@ pub fn view_chat_info(
                         None,
                         ICON_TIMER,
                         "Disappearing messages",
-                        Some(ttl_label.to_string()),
+                        Some(timer_label.to_string()),
                         false,
                         None,
                         &p,
                         motion,
                         cx,
                     ))
-                    .child(ttl_chips(cx)),
+                    .child(timer_chips(cx)),
                 &p,
             )
             .into_any_element(),
@@ -506,10 +509,11 @@ pub fn view_chat_info(
         if let Some(info) = info {
             let common_groups: Vec<&ThreadSummary> =
                 info.common_groups.iter().filter(|g| !app.out_of_sight(&g.key())).collect();
-            if !common_groups.is_empty() {
+            let common_group_count = common_groups.len();
+            if common_group_count > 0 {
                 let mut cg_card = div().flex().flex_col().child(card_title(
                     "Groups in common",
-                    Some(common_groups.len().to_string()),
+                    Some(common_group_count.to_string()),
                     &p,
                 ));
                 let cg_rows: Vec<AnyElement> = common_groups
@@ -534,7 +538,7 @@ pub fn view_chat_info(
                             .on_click_msg(Message::OpenChat(g.clone()), cx)
                             .child(avatar(
                                 &g_name,
-                                app.image(&g.avatar),
+                                app.avatar_image(&g.avatar),
                                 &g.key(),
                                 true,
                                 36.0,
@@ -556,7 +560,7 @@ pub fn view_chat_info(
                     cg_rows,
                     MEMBERS_PREVIEW,
                     MEMBER_ROW_H,
-                    "groups",
+                    format!("all {common_group_count} groups"),
                     &p,
                     motion,
                     window,
@@ -677,8 +681,9 @@ pub fn view_chat_info(
     sections.push(info_card(look, &p).into_any_element());
 
     if is_group {
-        // ---- Group settings: pinned notes, disappearing messages, rename, leave.
-        let board_notes = info.map(|i| i.board_notes.as_slice()).unwrap_or(&[]);
+        // ---- Group settings: the group's board, disappearing messages, rename, leave.
+        let mut board_notes: Vec<_> = info.map(|i| i.board_notes.iter().collect()).unwrap_or_default();
+        board_notes.sort_by_key(|note| !note.pinned);
         let note_count = board_notes.len();
         let can_pin_note = allowed(ThreadInfoState::can_pin_note);
         let can_rename = allowed(ThreadInfoState::can_rename_group);
@@ -713,8 +718,10 @@ pub fn view_chat_info(
                             .px(px(12.0))
                             .flex()
                             .items_center()
+                            .gap(px(8.0))
                             .rounded(px(12.0))
                             .bg(p.surface_container_high)
+                            .children(note.pinned.then(|| svg_icon(ICON_PIN, 16.0, p.primary)))
                             .child(
                                 ty::body_medium(note.title.clone())
                                     .truncate()
@@ -729,7 +736,7 @@ pub fn view_chat_info(
                 app,
                 "group-rename",
                 "New group name",
-                &app.group_rename_input,
+                app.group_rename_input.as_deref().unwrap_or(name_in_field),
                 Message::GroupRenameInputChanged,
                 Message::RenameGroup(thread.id.clone()),
                 "Rename",
@@ -746,7 +753,7 @@ pub fn view_chat_info(
             .child(info_row(
                 None,
                 ICON_PIN_OUTLINED,
-                "Pinned notes",
+                "Group board",
                 Some(match note_count {
                     0 => "None".to_string(),
                     n => n.to_string(),
@@ -759,12 +766,13 @@ pub fn view_chat_info(
             ))
             .children(note_input);
         if !note_rows.is_empty() {
+            let all = format!("all {} notes", note_rows.len());
             group_card = group_card.child(expandable(
                 rid("notes-more"),
                 note_rows,
                 NOTES_PREVIEW,
                 NOTE_ROW_H,
-                "notes",
+                all,
                 &p,
                 motion,
                 window,
@@ -777,51 +785,43 @@ pub fn view_chat_info(
                 None,
                 ICON_TIMER,
                 "Disappearing messages",
-                Some(ttl_label.to_string()),
+                Some(timer_label.to_string()),
                 false,
                 None,
                 &p,
                 motion,
                 cx,
             ))
-            .child(ttl_chips(cx));
+            .child(timer_chips(cx));
         if let Some(rename_input) = rename_input {
             group_card = group_card
                 .child(divider(&p))
                 .child(info_row(None, ICON_EDIT, "Rename group", None, false, None, &p, motion, cx))
                 .child(rename_input);
         }
-        group_card = group_card
-            .child(divider(&p))
-            .child(info_row(
-                Some(rid("leave")),
-                ICON_LOGOUT,
-                "Leave group",
-                None,
-                true,
-                Some(Message::LeaveGroup {
-                    group_id: thread.id.clone(),
-                    silent: false,
-                }),
-                &p,
-                motion,
-                cx,
-            ))
-            .child(divider(&p))
-            .child(info_row(
-                Some(rid("leave-silent")),
-                ICON_LOGOUT,
+        for (id, label, silent, text) in [
+            ("leave", "Leave group", false, "You won't get its messages any more, and the chat is removed here."),
+            (
+                "leave-silent",
                 "Leave silently",
+                true,
+                "You won't get its messages any more, and the chat is removed here. Only the group's owner \
+                 and deputies are told.",
+            ),
+        ] {
+            let leave = Message::LeaveGroup { group_id: thread.id.clone(), silent };
+            group_card = group_card.child(divider(&p)).child(info_row(
+                Some(rid(id)),
+                ICON_LOGOUT,
+                label,
                 None,
                 true,
-                Some(Message::LeaveGroup {
-                    group_id: thread.id.clone(),
-                    silent: true,
-                }),
+                Some(Message::ask(format!("Leave {display_name}?"), text, "Leave", leave)),
                 &p,
                 motion,
                 cx,
             ));
+        }
         sections.push(info_card(group_card, &p).into_any_element());
     }
 
@@ -869,21 +869,22 @@ pub fn view_chat_info(
     // ---- Danger zone.
     let mut danger = div().flex().flex_col();
     if !is_group {
+        let blocked = app.settings.blocked_users.contains(&thread.id);
+        let block = Message::BlockUser { user_id: thread.id.clone(), block: !blocked };
+        let (label, block) = if blocked {
+            ("Unblock user", block)
+        } else {
+            let text = "They won't be able to message or call you on Zalo until you unblock them.";
+            ("Block user", Message::ask(format!("Block {display_name}?"), text, "Block", block))
+        };
+        let unfriend = Message::ask(
+            format!("Unfriend {display_name}?"),
+            "You will be removed from each other's Zalo friends list.",
+            "Unfriend",
+            Message::RemoveFriend(thread.id.clone()),
+        );
         danger = danger
-            .child(info_row(
-                Some(rid("block")),
-                ICON_BLOCK,
-                "Block user",
-                None,
-                true,
-                Some(Message::BlockUser {
-                    user_id: thread.id.clone(),
-                    block: true,
-                }),
-                &p,
-                motion,
-                cx,
-            ))
+            .child(info_row(Some(rid("block")), ICON_BLOCK, label, None, !blocked, Some(block), &p, motion, cx))
             .child(divider(&p))
             .child(info_row(
                 Some(rid("unfriend")),
@@ -891,7 +892,7 @@ pub fn view_chat_info(
                 "Unfriend",
                 None,
                 true,
-                Some(Message::RemoveFriend(thread.id.clone())),
+                Some(unfriend),
                 &p,
                 motion,
                 cx,
@@ -904,7 +905,7 @@ pub fn view_chat_info(
         "Delete conversation",
         None,
         true,
-        Some(Message::OpenDeleteModal(tref.clone())),
+        Some(Message::Ask(Question::delete_chat(tref.clone()))),
         &p,
         motion,
         cx,
@@ -1071,7 +1072,7 @@ fn text_button(
     motion: Motion,
     msg: Message,
     cx: &Context<ZaloApp>,
-) -> AnyElement {
+) -> Pressable {
     pressable(id, p.primary)
         .radius(20.0)
         .motion(motion)
@@ -1082,7 +1083,6 @@ fn text_button(
         .items_center()
         .on_click_msg(msg, cx)
         .child(ty::label_large(label.to_string()).text_color(p.primary).whitespace_nowrap())
-        .into_any_element()
 }
 
 /// A text field with an action, indented under an `InfoActionRow`.
@@ -1276,6 +1276,7 @@ fn member_row(
     id: SharedString,
     user_id: &str,
     name: &str,
+    picture: Option<Picture>,
     is_deputy: bool,
     is_creator: bool,
     can_manage_deputies: bool,
@@ -1308,7 +1309,7 @@ fn member_row(
         .flex_row()
         .items_center()
         .gap(px(10.0))
-        .child(avatar(name, None, user_id, false, 36.0, hide_avatars, p))
+        .child(avatar(name, picture, &format!("user:{user_id}"), false, 36.0, hide_avatars, p))
         .child(name_col);
     if can_manage_deputies && !is_creator {
         r = r.child(text_button(
@@ -1331,11 +1332,12 @@ fn member_row(
                 ICON_PERSON_REMOVE,
                 p.error,
                 p,
-                Message::OpenRemoveMember {
-                    name: name.to_string(),
-                    group_id: group_id.to_string(),
-                    user_id: user_id.to_string(),
-                },
+                Message::ask(
+                    format!("Remove {name}?"),
+                    "They won't be in this group any more.",
+                    "Remove",
+                    Message::RemoveGroupMember { group_id: group_id.to_string(), user_id: user_id.to_string() },
+                ),
                 cx,
             )
             .motion(motion),
@@ -1345,14 +1347,14 @@ fn member_row(
 }
 
 /// Shows the first `preview` rows, and the rest in a block that grows open (presence + rotating
-/// chevron) behind a "Show all / Show less" row. `row_h` is the fixed height of every row.
+/// chevron) behind a "Show `every_row`" / "Show less" row. `row_h` is the fixed height of every row.
 #[allow(clippy::too_many_arguments)]
 fn expandable(
     id: SharedString,
     mut rows: Vec<AnyElement>,
     preview: usize,
     row_h: f32,
-    noun: &str,
+    every_row: String,
     p: &M3Palette,
     motion: Motion,
     window: &mut Window,
@@ -1366,7 +1368,6 @@ fn expandable(
     if rest.is_empty() {
         return out.into_any_element();
     }
-    let total = rest.len() + preview;
     let state = window.use_keyed_state(SharedString::from(format!("{id}-state")), cx, |_, _| false);
     let expanded = *state.read(cx);
     let sample = motion::presence(
@@ -1413,7 +1414,7 @@ fn expandable(
                 ty::label_large(if expanded {
                     "Show less".to_string()
                 } else {
-                    format!("Show all {total} {noun}")
+                    format!("Show {every_row}")
                 })
                 .flex_1()
                 .text_color(p.primary),

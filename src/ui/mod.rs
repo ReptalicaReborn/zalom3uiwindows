@@ -11,6 +11,8 @@ pub mod chat;
 pub mod chat_info;
 pub mod composer;
 pub mod demo;
+#[cfg(target_os = "linux")]
+mod emoji_font;
 #[cfg(test)]
 mod flow_tests;
 pub mod icons;
@@ -33,10 +35,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    div, px, size, AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context,
-    Entity, EntityInputHandler as _, ExternalPaths, FocusHandle, Global, InteractiveElement as _, IntoElement,
-    KeyDownEvent, Keystroke, ListAlignment, ListState, MouseMoveEvent, ParentElement as _, Render, SharedString,
-    Styled as _, Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions,
+    canvas, div, px, size, AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent, ClipboardItem,
+    Context, DispatchPhase, Entity, EntityInputHandler as _, ExternalPaths, FocusHandle, Global,
+    InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, ListAlignment, ListState, MouseDownEvent,
+    MouseEvent, MouseMoveEvent, ParentElement as _, Render, ScrollEvent, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TitlebarOptions, WeakEntity, Window, WindowAppearance, WindowBounds, WindowOptions,
 };
 
 use crate::backend::relay::RelayStatusDto;
@@ -103,8 +106,7 @@ pub enum ActiveModal {
     SavedMessages,
     Lightbox { url: String, title: String },
     MuteThread(ThreadRef),
-    DeleteThread(ThreadRef),
-    RemoveMember { group_id: String, user_id: String, name: String },
+    Question(Question),
     /// Asks for the PIN of the hidden chats, to open this one.
     HiddenChatPin(ThreadRef),
     ScheduleSend,
@@ -119,6 +121,33 @@ pub enum ActiveModal {
     },
 }
 
+/// Asked before something that can't be taken back.
+#[derive(Debug, Clone)]
+pub struct Question {
+    pub title: String,
+    pub text: &'static str,
+    /// The button that has it done.
+    pub yes: &'static str,
+    pub then: Box<Message>,
+}
+
+impl Question {
+    pub fn delete_chat(tref: ThreadRef) -> Self {
+        Self {
+            title: "Delete conversation?".to_string(),
+            text: "The chat history is deleted for you. Others in the chat still see it.",
+            yes: "Delete",
+            then: Box::new(Message::DeleteThread(tref)),
+        }
+    }
+}
+
+impl PartialEq for Question {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.title, self.yes) == (&other.title, other.yes)
+    }
+}
+
 /// What is in front of the chats, and has the keyboard instead of them.
 #[derive(Debug, Clone, PartialEq)]
 enum Front {
@@ -131,7 +160,6 @@ pub struct UploadProgressState {
     pub upload_id: String,
     pub sent: u64,
     pub total: u64,
-    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -143,11 +171,27 @@ pub struct ThreadInfoState {
     pub common_groups: Vec<ThreadSummary>,
     pub board_notes: Vec<BoardNoteItem>,
     pub group_link: Option<GroupLinkInfo>,
-    pub ttl_ms: u64,
     /// Your standing in this group (`ownRole` from the core); `None` until known.
     pub own_role: Option<GroupRole>,
     /// What this group's settings keep plain members from doing.
     pub locks: GroupLocks,
+}
+
+impl ThreadInfoState {
+    /// How many are in the group, once that's known. The core leaves the user out of the members.
+    pub fn member_count(&self) -> Option<usize> {
+        (!self.members.is_empty()).then(|| self.members.len() + 1)
+    }
+
+    /// What to show of the group's board over the chat, and how much there is of that: what is
+    /// pinned, or else the newest entry.
+    pub fn board_banner(&self) -> Option<(&BoardNoteItem, String)> {
+        let pinned: Vec<_> = self.board_notes.iter().filter(|note| note.pinned).collect();
+        match pinned.first() {
+            Some(top) => Some((top, format!("{} pinned", pinned.len()))),
+            None => Some((self.board_notes.first()?, format!("{} on the group board", self.board_notes.len()))),
+        }
+    }
 }
 
 /// What the core answered about a chat. The parts it couldn't tell are `None`: what is known of
@@ -273,8 +317,7 @@ pub enum Message {
     WindowCloseRequested,
     /// The window gained (`true`) or lost keyboard focus.
     WindowFocusChanged(bool),
-    /// Files dropped onto the window.
-    FileDropped(PathBuf),
+    FilesDropped(Vec<PathBuf>),
     /// A key pressed anywhere in the window (shortcuts, Escape). `key` is GPUI's key name
     /// (`"k"`, `"escape"`, `"enter"`…).
     KeyPressed { key: String, modifiers: Modifiers },
@@ -282,6 +325,9 @@ pub enum Message {
 
     // Auth / session
     StatusLoaded(Result<SessionStatus, String>),
+    /// What became of a change to the session that the user asked for.
+    SessionChanged(Result<SessionStatus, String>),
+    LoggedOut(Result<SessionStatus, String>),
     StartQrLogin,
     RetryConnection,
     /// Re-reads the session status quietly while it is settling.
@@ -345,8 +391,7 @@ pub enum Message {
     MuteThread { tref: ThreadRef, duration: Option<&'static str> },
     ToggleHideThread(String),
     MoveRequestToMain(String),
-    OpenDeleteModal(ThreadRef),
-    ConfirmDeleteThread(ThreadRef),
+    DeleteThread(ThreadRef),
     ToggleVipChat(String),
 
     // Messages & composer
@@ -389,8 +434,8 @@ pub enum Message {
     ToggleComposerPanel(ComposerPanel),
     SetComposerPanel(ComposerPanel),
     InsertEmoji(String),
-    PickAttachmentFile,
-    UploadFile { tref: ThreadRef, path: PathBuf },
+    PickAttachmentFiles,
+    UploadFiles { tref: ThreadRef, paths: Vec<PathBuf> },
     PasteClipboardImage,
     /// Starts recording a voice message for the open chat, or finishes and sends the running one.
     ToggleVoiceRecording,
@@ -491,10 +536,13 @@ pub enum Message {
     ClearChatWallpaper(Option<String>),
     UpdateChatNote { thread_key: String, note: String },
     ToggleThreadLabel { label_id: i64, thread: ThreadRef },
-    SetThreadTtl { tref: ThreadRef, ttl_ms: u64 },
+    /// Has the messages sent to a chat from now on disappear after this many ms, or stay.
+    SetMessageTimer { tref: ThreadRef, timer: Option<u64> },
     AliasInputChanged(String),
     SaveFriendAlias(String),
+    ResetFriendAlias(String),
     BlockUser { user_id: String, block: bool },
+    UserBlocked { user_id: String, block: bool, res: Result<&'static str, String> },
     RemoveFriend(String),
     GroupRenameInputChanged(String),
     RenameGroup(String),
@@ -512,8 +560,7 @@ pub enum Message {
     },
     ToggleAddGroupMember(String),
     ConfirmAddGroupMembers,
-    OpenRemoveMember { group_id: String, user_id: String, name: String },
-    ConfirmRemoveMember,
+    RemoveGroupMember { group_id: String, user_id: String },
     LeaveGroup { group_id: String, silent: bool },
     ExportChat {
         tref: ThreadRef,
@@ -523,12 +570,20 @@ pub enum Message {
 
     // Contacts, Friend Requests, Forward, Lightbox, History Sync, Schedule, Reminder
     CloseModal,
+    /// Asks before something that can't be taken back.
+    Ask(Question),
+    /// The answer to the question on screen.
+    SayYes,
     OpenContacts(ContactsTab),
     FriendsLoaded(Result<Vec<Person>, String>),
+    /// The requests to be friends, or `None` for those that couldn't be loaded.
     FriendRequestsLoaded {
-        received: Vec<FriendRequest>,
-        sent: Vec<FriendRequest>,
+        received: Option<Vec<FriendRequest>>,
+        sent: Option<Vec<FriendRequest>>,
     },
+    /// A friend was added, removed or renamed, or a request answered or taken back.
+    FriendsChanged { user_id: String, res: Result<&'static str, String> },
+    FriendRequestSent { user_id: String, res: Result<&'static str, String> },
     OpenUserThread { user_id: String, name: String },
     /// Opens a chat that may not be in the list yet.
     OpenChat(ThreadSummary),
@@ -709,16 +764,27 @@ pub enum Message {
     StorageBreakdownLoaded(StorageBreakdown),
     ClearMediaCache,
     MediaCacheCleared(Result<(u64, StorageBreakdown), String>),
-    ImageLoaded { url: String, picture: Result<pictures::Decoded, String> },
+    ImageLoaded {
+        url: String,
+        /// The link that was tried: another one of the same picture, if `url` didn't work.
+        link: String,
+        max_side: u32,
+        picture: Result<pictures::Decoded, String>,
+    },
+    /// It's time to try a picture again. Drawing asks for it, if it's still on screen.
+    ImageRetryDue,
     ActionResult(Result<String, String>),
 
     // 2-process daemon synchronization
     DaemonBootstrapLoaded(Result<crate::backend::daemon_ipc::DaemonBootstrapDto, String>),
-    ThreadDeleted { tref: ThreadRef, res: Result<(), String> },
+    /// A chat was deleted or a group left, which `res` says in words, or why it wasn't.
+    ThreadGone { tref: ThreadRef, res: Result<&'static str, String> },
     /// The scheduled list after adding `text` to it, or why it couldn't be added.
     MessageScheduled {
         tref: ThreadRef,
         text: String,
+        mentions: Vec<(String, String)>,
+        reply: Option<ChatMessage>,
         mins: i64,
         res: Result<serde_json::Value, String>,
     },
@@ -739,6 +805,8 @@ pub enum Message {
         tref: ThreadRef,
         res: Result<Option<(String, PathBuf)>, String>,
     },
+    /// What was in hand when the window was closed is done.
+    WorkFinished,
     FinishQuit,
 }
 
@@ -850,6 +918,8 @@ pub struct ZaloApp {
     pub active_thread: Option<ThreadRef>,
     pub messages_by_thread: HashMap<String, Vec<ChatMessage>>,
     pub loading_older_threads: HashSet<String>,
+    /// Chats that show no messages because they couldn't be loaded.
+    pub chats_not_loaded: HashSet<String>,
     pub no_more_history_threads: HashSet<String>,
     pub polls: HashMap<i64, PollDetail>,
     pub poll_new_option: HashMap<i64, String>,
@@ -860,7 +930,6 @@ pub struct ZaloApp {
     pub composer_text: String,
     /// `(uid, name)` pairs chosen from the `@mention` picker so `SendMessage` computes UTF-16
     /// offsets and sends real Zalo mentions.
-    pub composer_mentions: Vec<(String, String)>,
     pub drafts_dirty: bool,
     pub reply_to: Option<ChatMessage>,
     pub composer_panel: ComposerPanel,
@@ -885,9 +954,11 @@ pub struct ZaloApp {
 
     pub chat_info_open: bool,
     pub thread_info: HashMap<String, ThreadInfoState>,
-    pub group_rename_input: String,
+    /// What was typed over the open group's name, if anything.
+    pub group_rename_input: Option<String>,
     pub group_note_input: String,
-    pub alias_input: String,
+    /// What was typed over the name of who the open chat is with, if anything.
+    pub alias_input: Option<String>,
 
     pub active_modal: Option<ActiveModal>,
     pub friends: Vec<Person>,
@@ -932,15 +1003,15 @@ pub struct ZaloApp {
     pub image_inflight: HashSet<String>,
     /// Attachment links being downloaded to open, so a double click downloads once.
     pub attachments_opening: HashSet<String>,
-    /// Pictures whose last download or decode failed (shown as an error, not a spinner).
-    pub image_failed: HashSet<String>,
+    /// Pictures that couldn't be loaded so far. Those on screen are tried again a few times.
+    pub image_failed: HashMap<String, pictures::Failure>,
     pub lightbox_gallery: Vec<(String, String)>,
     pub lightbox_index: usize,
     pub lightbox_zoom: f32,
     pub toast: Option<(String, i64)>,
     pub frame_count: u64,
-    /// In 2-process daemon mode, close-during-active-call defers GUI exit until the call ends.
-    pub exit_after_call: bool,
+    /// The window was closed, and the process ends with the call or what is still being sent.
+    pub leaving: bool,
     /// True while the GUI's `/daemon/ws` connection to the background daemon is reconnecting.
     pub daemon_disconnected: bool,
     /// The daemon's snapshot was loaded before, so another one means that we were cut off from it.
@@ -966,6 +1037,11 @@ pub struct ZaloApp {
     /// Set when older messages were prepended to the active thread so `chat_list` splices at `0..0`
     /// and shifts the scroll anchor instead of jumping back to row 0.
     pub chat_list_prepended: std::cell::Cell<bool>,
+    /// The suggestions shown over the message box: the text there that they are for, and what Enter
+    /// picks of them.
+    pub suggested: std::cell::RefCell<Option<(String, Option<Message>)>>,
+    /// The text in the message box for which the user closed them.
+    pub suggestions_closed_for: Option<String>,
     /// True while the active chat's timeline is scrolled away from the newest message
     /// (drives the floating "scroll to bottom" button).
     pub chat_scrolled_up: bool,
@@ -1162,6 +1238,7 @@ impl ZaloApp {
             active_thread: None,
             messages_by_thread: HashMap::new(),
             loading_older_threads: HashSet::new(),
+            chats_not_loaded: HashSet::new(),
             no_more_history_threads: HashSet::new(),
             polls: HashMap::new(),
             poll_new_option: HashMap::new(),
@@ -1169,7 +1246,6 @@ impl ZaloApp {
             typing_by_thread: HashMap::new(),
             upload_progress_by_thread: HashMap::new(),
             composer_text: String::new(),
-            composer_mentions: Vec::new(),
             drafts_dirty: false,
             reply_to: None,
             composer_panel: ComposerPanel::None,
@@ -1190,9 +1266,9 @@ impl ZaloApp {
             sticker_results: Vec::new(),
             chat_info_open: false,
             thread_info: HashMap::new(),
-            group_rename_input: String::new(),
+            group_rename_input: None,
             group_note_input: String::new(),
-            alias_input: String::new(),
+            alias_input: None,
             active_modal: None,
             friends: Vec::new(),
             friend_requests: Vec::new(),
@@ -1230,13 +1306,13 @@ impl ZaloApp {
             pictures: pictures::PictureStore::default(),
             image_inflight: HashSet::new(),
             attachments_opening: HashSet::new(),
-            image_failed: HashSet::new(),
+            image_failed: HashMap::new(),
             lightbox_gallery: Vec::new(),
             lightbox_index: 0,
             lightbox_zoom: 1.0,
             toast: None,
             frame_count: 0,
-            exit_after_call: false,
+            leaving: false,
             daemon_disconnected: false,
             daemon_bootstrapped: false,
             settings_outbox: Default::default(),
@@ -1246,6 +1322,8 @@ impl ZaloApp {
             chat_list,
             chat_list_rows: std::cell::Cell::new((usize::MAX, 0, 0)),
             chat_list_prepended: std::cell::Cell::new(false),
+            suggested: Default::default(),
+            suggestions_closed_for: None,
             chat_scrolled_up: false,
             chat_unread_below: 0,
             chat_layout_rev: 1,
@@ -1499,13 +1577,13 @@ impl ZaloApp {
                 }
             }
             Effect::ScrollChatToRow(row) => self.chat_list.scroll_to_reveal_item(row),
-            Effect::ScrollChatToBottom => self.chat_list.scroll_to_end(),
             Effect::CopyText(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             Effect::HideToTray => {
                 if let Some(handle) = self.window.take() {
                     self.window_subscriptions.clear();
                     self.inputs.clear();
                     self.front = None;
+                    self.last_title.clear();
                     App::defer(cx, move |cx| {
                         let _ = handle.update(cx, |_, window, _| window.remove_window());
                     });
@@ -1533,9 +1611,41 @@ impl ZaloApp {
     }
 
     /// A downloaded picture ready for `img(ImageSource::Render(..))`, if it's in memory. A picture
-    /// dropped to save memory returns `None` and is fetched again after this frame.
+    /// dropped to save memory returns `None` and is fetched again after this frame, and so is one
+    /// that is due for another try.
     pub fn image(&self, url: &str) -> Option<pictures::Picture> {
-        self.pictures.get(url)
+        let picture = self.pictures.get(url);
+        if picture.is_none() {
+            if let Some(failure) = self.image_failed.get(url) {
+                self.pictures.want_again(url, failure);
+            }
+        }
+        picture
+    }
+
+    /// The profile picture at `url`. Those of the chat list are loaded beforehand, others by this.
+    pub fn avatar_image(&self, url: &str) -> Option<pictures::Picture> {
+        if url.is_empty() || self.settings.hide_avatars {
+            return None;
+        }
+        self.image_or_load(url, pictures::MAX_SIDE)
+    }
+
+    /// The profile picture of someone in a group. The core doesn't tell that of a stranger.
+    pub fn person_image(&self, user_id: &str) -> Option<pictures::Picture> {
+        let friend = self.friends.iter().find(|f| f.id == user_id).map(|f| f.avatar.as_str());
+        let url = friend.filter(|url| !url.is_empty());
+        self.avatar_image(url.or_else(|| Some(&self.thread("user", user_id)?.avatar))?)
+    }
+
+    /// Why [`Self::image`] has nothing.
+    pub fn missing_image(&self, url: &str) -> pictures::Missing {
+        match self.image_failed.get(url) {
+            _ if self.image_inflight.contains(url) => pictures::Missing::Loading,
+            Some(failure) if !failure.will_retry() => pictures::Missing::Failed,
+            None if !self.pictures.known(url) => pictures::Missing::HeldBack,
+            _ => pictures::Missing::Loading,
+        }
     }
 
     /// Whether the picture was downloaded, even if it's been dropped from memory since. Use this,
@@ -1551,8 +1661,8 @@ impl ZaloApp {
 
     /// The picture for `url` (or in a file the user picked), which is loaded for this if need be.
     pub fn image_or_load(&self, url: &str, max_side: u32) -> Option<pictures::Picture> {
-        let picture = self.pictures.get(url);
-        if picture.is_none() && !self.image_failed.contains(url) {
+        let picture = self.image(url);
+        if picture.is_none() && !self.image_failed.contains_key(url) {
             self.pictures.want(url, max_side);
         }
         picture
@@ -1639,6 +1749,13 @@ fn apply_motion_preference(reduced: bool, cx: &mut App) {
 }
 
 /// Tells the root of the window from what else a key press goes through.
+impl Message {
+    /// Asks `title` before doing `then`, which the button `yes` stands for.
+    pub fn ask(title: impl Into<String>, text: &'static str, yes: &'static str, then: Message) -> Self {
+        Self::Ask(Question { title: title.into(), text, yes, then: Box::new(then) })
+    }
+}
+
 const KEY_CONTEXT: &str = "Zalo";
 
 fn key_pressed(keystroke: &Keystroke) -> Message {
@@ -1797,19 +1914,14 @@ impl Render for ZaloApp {
         self.inputs.apply_focus_requests(window, cx);
 
         // ---- Pictures: stay within the memory budget, free the GPU textures of dropped pictures,
-        // and after this frame fetch again the dropped ones it drew.
+        // and fetch those this frame lacks once it is drawn. (The messages are drawn after this
+        // function returns, so it can't tell whether there are any.)
         self.pictures.enforce_budget();
         self.pictures.release_textures(window);
-        let fetch_wanted = |window: &mut Window, cx: &mut Context<Self>| {
-            let this = cx.weak_entity();
-            window.on_next_frame(move |_, cx| {
-                let _ = this.update(cx, |app, cx| app.fetch_wanted_pictures(cx));
-            });
-        };
-        let has_dropped = self.pictures.has_dropped();
-        if has_dropped {
-            fetch_wanted(window, cx);
-        }
+        let this = cx.weak_entity();
+        App::defer(cx, move |cx| {
+            let _ = this.update(cx, |app, cx| app.fetch_wanted_pictures(cx));
+        });
 
         // ---- Windows Hello: prompts are parented to this window.
         self.hwnd = native_window_handle(window);
@@ -1862,9 +1974,6 @@ impl Render for ZaloApp {
         } else {
             root_layers(app, &p, active_thread_summary.as_ref(), window, cx)
         };
-        if !has_dropped && self.pictures.has_wanted() {
-            fetch_wanted(window, cx);
-        }
         // Linux compositors without server-side decorations (GNOME): draw our own title bar.
         let window_title = self.last_title.clone();
         let content = titlebar::wrap(content, &window_title, &p, window, cx);
@@ -1881,17 +1990,32 @@ impl Render for ZaloApp {
             .capture_key_down(cx.listener(|app, ev: &KeyDownEvent, _, cx| {
                 app.dispatch(key_pressed(&ev.keystroke), cx);
             }))
-            // Activity for the app-lock timer. No redraw: moving the mouse costs nothing.
-            .on_mouse_move(cx.listener(|app, _: &MouseMoveEvent, _, _| {
-                app.last_activity_ms = now_ms();
-            }))
             .on_drop(cx.listener(|app, paths: &ExternalPaths, _, cx| {
-                for path in paths.paths() {
-                    app.dispatch(Message::FileDropped(path.clone()), cx);
-                }
+                app.dispatch(Message::FilesDropped(paths.paths().to_vec()), cx);
             }))
+            .child(note_mouse_use(cx.weak_entity()))
             .child(content)
     }
+}
+
+/// Notes every use of the mouse for the app-lock timer. It listens to the window, because what lies
+/// on top (a dialog, a picture) keeps mouse events from the elements below. Nothing is redrawn for
+/// it: moving the mouse costs nothing.
+fn note_mouse_use(app: WeakEntity<ZaloApp>) -> impl IntoElement {
+    fn note<E: MouseEvent>(app: &WeakEntity<ZaloApp>, window: &mut Window) {
+        let app = app.clone();
+        window.on_mouse_event(move |_: &E, phase, _, cx| {
+            if phase == DispatchPhase::Capture {
+                let _ = app.update(cx, |app, _| app.last_activity_ms = now_ms());
+            }
+        });
+    }
+    let listen = move |_, (), window: &mut Window, _: &mut App| {
+        note::<MouseMoveEvent>(&app, window);
+        note::<MouseDownEvent>(&app, window);
+        note::<ScrollEvent>(&app, window);
+    };
+    canvas(|_, _, _| (), listen).absolute()
 }
 
 /// Everything under the app lock: the screen (login / chat workspace / settings) plus overlay
@@ -2015,6 +2139,17 @@ fn root_layers(
     root.into_any_element()
 }
 
+/// Covers the chat while a menu of the chat list is open: a click beside it only closes it.
+fn menu_dismisser(app: &ZaloApp, cx: &Context<ZaloApp>) -> Option<impl IntoElement> {
+    let close = match &app.thread_menu_open {
+        Some(key) => Message::ToggleThreadMenu(key.clone()),
+        None if app.list_menu_open => Message::ToggleListMenu,
+        None => return None,
+    };
+    let cover = div().id("list-menu-dismiss").occlude().absolute().inset_0();
+    Some(cover.on_click(ZaloApp::on_click(close, cx)))
+}
+
 /// The signed-in workspace: the adaptive split view (`list | chat | info`) on wide windows, or
 /// one pane at a time on narrow ones with Android-style push transitions between them.
 fn workspace(
@@ -2025,7 +2160,7 @@ fn workspace(
     cx: &mut Context<ZaloApp>,
 ) -> AnyElement {
     let motion = app.motion();
-    let narrow = app.window_width < 700.0;
+    let narrow = app.window_width < chat::NARROW_WIDTH;
     let chat_palette = |t: &ThreadSummary| app.chat_palette(p, &t.key());
 
     if narrow {
@@ -2113,7 +2248,16 @@ fn workspace(
                 .child(thread_list::view_thread_list(app, p, false, window, cx)),
         )
         .child(divider())
-        .child(div().flex_1().h_full().min_w(px(0.0)).overflow_hidden().child(center));
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .h_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .child(center)
+                .children(menu_dismisser(app, cx)),
+        );
     if drawer.should_render() {
         if let Some(t) = active_thread.or(app.last_open_thread.as_ref()) {
             let cp = chat_palette(t);

@@ -4,7 +4,7 @@
 //! Broadcasts raw JSON events via `tokio::sync::broadcast::Sender<BackendEvent>`,
 //! maintains active presence and unread counts, enforces notification rules
 //! (quiet hours, VIPs, keyword and mention alerts, hidden chats, official accounts),
-//! extracts OTP codes, fires native desktop notifications via `notify-rust`,
+//! extracts OTP codes, shows notifications,
 //! and emits wake events on incoming calls.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -23,11 +23,12 @@ use tokio_tungstenite::tungstenite::http::{header, HeaderValue};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use zalo_server::embedded::EventPoll;
 
-use crate::backend::concealed_chats;
 use crate::backend::core_manager::CoreManager;
 use crate::backend::settings_store::NotificationRules;
-use crate::backend::BackendEvent;
-use crate::models::{ConcealedChats, IncomingCall, ServerSettings, SessionStatus, CALL_RINGS_FOR};
+use crate::backend::{concealed_chats, notifications, BackendEvent};
+use crate::models::{
+    ChatMessage, ConcealedChats, IncomingCall, ServerSettings, SessionStatus, ThreadRef, CALL_RINGS_FOR,
+};
 use crate::utils::fold_for_search;
 
 /// Extracts a 4–8 digit verification / OTP code from message text using the exact
@@ -637,7 +638,7 @@ static LAST_CHIME_MS: AtomicU64 = AtomicU64::new(0);
 fn should_play_chime_at(now_ms: u64, last: &AtomicU64) -> bool {
     let mut prev = last.load(Ordering::Relaxed);
     loop {
-        if prev != 0 && now_ms.saturating_sub(prev) < CHIME_DEBOUNCE_MS {
+        if prev != 0 && now_ms.abs_diff(prev) < CHIME_DEBOUNCE_MS {
             return false;
         }
         match last.compare_exchange_weak(
@@ -836,63 +837,6 @@ pub fn play_notification_chime() {
         });
 }
 
-/// Fires a native OS notification via `notify-rust`, gracefully ignoring errors
-/// on headless Linux / CI environments where no DBus notification daemon exists.
-#[cfg(not(test))]
-pub fn show_desktop_notification(title: &str, body: &str) {
-    let title = title.to_string();
-    let body = body.to_string();
-    // Spawn blocking so a slow or absent DBus daemon never stalls the Tokio event loop.
-    let _ = tokio::task::spawn_blocking(move || {
-        let mut notification = notify_rust::Notification::new();
-        notification.appname("Zalỏ").summary(&title).body(&body);
-        #[cfg(windows)]
-        if let Some(app_id) = notification_app_id() {
-            notification.app_id(app_id);
-        }
-        let _ = notification.show();
-    });
-}
-
-/// The id under which Windows knows the name and picture to put on this app's notifications. For an
-/// app without one, notify-rust takes that of PowerShell.
-#[cfg(all(windows, not(test)))]
-fn notification_app_id() -> Option<&'static str> {
-    const APP_ID: &str = "com.zalom3ui.windows";
-    static REGISTERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let register = || -> std::io::Result<()> {
-        let path = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
-        let current_user = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-        let (key, _) = current_user.create_subkey(path)?;
-        key.set_value("DisplayName", &"Zalỏ")?;
-        // It works without the picture, too.
-        let picture = crate::backend::settings_store::resolve_app_root_dir().join("notification.png");
-        if std::fs::write(&picture, include_bytes!("../../icons/icon.png")).is_ok() {
-            key.set_value("IconUri", &picture.as_os_str())?;
-        }
-        Ok(())
-    };
-    let registered = REGISTERED.get_or_init(|| match register() {
-        Ok(()) => true,
-        Err(err) => {
-            tracing::warn!("Couldn't register the app's name for notifications: {err}");
-            false
-        }
-    });
-    registered.then_some(APP_ID)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Title and text of the notifications a test would have shown.
-    pub static SHOWN_NOTIFICATIONS: std::cell::RefCell<Vec<(String, String)>> = Default::default();
-}
-
-#[cfg(test)]
-pub fn show_desktop_notification(title: &str, body: &str) {
-    SHOWN_NOTIFICATIONS.with_borrow_mut(|shown| shown.push((title.to_string(), body.to_string())));
-}
-
 /// Spawns the resident Tokio task that follows the events of the core the settings name, in this
 /// process or on a remote server, broadcasts them to subscribers, maintains presence/unread
 /// counts, fires native notifications, and emits wake events on incoming calls.
@@ -1008,6 +952,8 @@ impl EventSink {
             }
         };
         let mut wait = RECONNECT_AFTER;
+        // The windows may have loaded something in the time before a connection that didn't come
+        // about at once.
         let mut missed_events = false;
         loop {
             let connect = tokio_tungstenite::connect_async(request.clone());
@@ -1018,12 +964,12 @@ impl EventSink {
                     }
                     self.pass_on_events_of(socket).await;
                     self.server_is_gone();
-                    missed_events = true;
                     wait = RECONNECT_AFTER;
                 }
                 Ok(Err(err)) => tracing::debug!("Can't connect to {}: {err}", request.uri()),
                 Err(_) => tracing::debug!("Can't connect to {}: no answer", request.uri()),
             }
+            missed_events = true;
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(RECONNECT_AFTER_MAX);
         }
@@ -1190,7 +1136,7 @@ impl EventSink {
     }
 
     fn notify_about_message(&self, payload: &Value, official: bool) {
-        handle_message_event(&self.core_mgr, &self.presence, payload, official);
+        handle_message_event(&self.core_mgr, &self.presence, &self.event_tx, payload, official);
     }
 }
 
@@ -1270,6 +1216,7 @@ fn unread_update_for(val: &Value) -> UnreadUpdate<'_> {
 fn handle_message_event(
     core_mgr: &CoreManager,
     presence: &PresenceState,
+    event_tx: &broadcast::Sender<BackendEvent>,
     payload: &Value,
     is_oa: bool,
 ) {
@@ -1327,12 +1274,14 @@ fn handle_message_event(
         return;
     }
 
-    let (title, body) = if presence.conceals(&thread_key(thread_kind, thread_id)) {
-        ("Zalỏ", "You have a new message".to_string())
+    let chat = ThreadRef::new(thread_kind, thread_id);
+    if presence.conceals(&chat.key()) {
+        notifications::show("Zalỏ", "You have a new message", None, event_tx);
     } else {
-        message_notification(payload, msg, core_mgr.settings().hide_notification_previews())
-    };
-    show_desktop_notification(title, &body);
+        let hide_preview = core_mgr.settings().hide_notification_previews();
+        let (title, body) = message_notification(payload, msg, hide_preview);
+        notifications::show(title, &body, Some(chat), event_tx);
+    }
 
     if core_mgr.settings().notification_sound() {
         play_notification_chime();
@@ -1355,19 +1304,16 @@ fn message_notification<'a>(
         return (title, "New message".to_string());
     }
 
-    let text = msg.get("text").and_then(Value::as_str).unwrap_or("").trim();
-    let mut body = if !text.is_empty() {
-        text.to_string()
-    } else if let Some(kind) = msg.pointer("/attachment/kind").and_then(Value::as_str) {
-        format!("[{kind}]")
-    } else {
-        "Sent a message".to_string()
-    };
+    let message = ChatMessage::from_core(msg);
+    let mut body = message.in_words().trim().to_string();
+    if body.is_empty() {
+        body = "Sent a message".to_string();
+    }
     if let Some(code) = message_otp_code(msg) {
         body = format!("OTP: {code} — {body}");
     }
     let in_group = msg.get("threadKind").and_then(Value::as_str) == Some("group");
-    if let (true, Some(_), Some(sender)) = (in_group, chat, sender) {
+    if let (true, None, Some(_), Some(sender)) = (in_group, message.notice(), chat, sender) {
         body = format!("{sender}: {body}");
     }
     (title, body)
@@ -1392,7 +1338,7 @@ fn handle_call_event(
     }
     if core_mgr.settings().notification_rules_cached().notify_on_calls {
         let (title, body) = call_notification(&call);
-        show_desktop_notification(&title, body);
+        notifications::show(&title, body, None, event_tx);
     }
 }
 
@@ -1713,6 +1659,8 @@ mod tests {
         assert!(!should_play_chime_at(11_199, &last));
         assert!(should_play_chime_at(11_200, &last));
         assert!(!should_play_chime_at(12_000, &last));
+        // The clock was set back.
+        assert!(should_play_chime_at(5_000, &last));
     }
 
     #[test]
@@ -1906,9 +1854,10 @@ mod tests {
                 },
             });
             sink.handle(&message.to_string());
-            SHOWN_NOTIFICATIONS.take()
+            notifications::SHOWN.take()
         };
-        let notice = [("Zalỏ".to_string(), "You have a new message".to_string())];
+        // Nor by what a click on the notification opens.
+        let notice = [("Zalỏ".to_string(), "You have a new message".to_string(), None)];
         sink.presence.set_window_focused(false);
 
         // As long as it isn't known which chats are hidden, it may be any.
@@ -1917,7 +1866,8 @@ mod tests {
         let list = ConcealedList { chats: ["group:g1".to_string()].into(), ..Default::default() };
         sink.presence.set_concealed(ConcealedChats::Known(list));
         assert_eq!(shown("g1"), notice);
-        assert_eq!(shown("g2")[0].0, "Surprise party");
+        let (title, _, chat) = shown("g2").remove(0);
+        assert_eq!((title.as_str(), chat), ("Surprise party", Some(ThreadRef::new("group", "g2"))));
 
         sink.presence.set_concealed(ConcealedChats::Unavailable);
         assert_eq!(shown("g1")[0].0, "Surprise party");
@@ -2011,8 +1961,14 @@ mod tests {
         assert_eq!(told("group", "Family", hi(), true), is("Family", "New message"));
         assert_eq!(told("group", "", hi(), false), is("Lan", "Đi ăn không?"));
         assert_eq!(told("user", "Lan Trần", hi(), false), is("Lan Trần", "Đi ăn không?"));
-        let photo = json!({ "text": "", "attachment": { "kind": "photo" } });
-        assert_eq!(told("group", "Family", photo, false), is("Family", "Lan: [photo]"));
+        for text in ["", "[Photo]"] {
+            let photo = json!({ "text": text, "attachment": { "kind": "photo" } });
+            assert_eq!(told("group", "Family", photo, false), is("Family", "Lan: 📷 Photo"));
+        }
+        let vote = json!({ "attachment": { "kind": "poll", "poll": { "pollId": 7, "question": "Lunch?", "event": "vote" } } });
+        assert_eq!(told("group", "Family", vote, false), is("Family", "Lan updated the poll: Lunch?"));
+        let call = json!({ "attachment": { "kind": "call", "call": { "video": true, "missed": true } } });
+        assert_eq!(told("user", "Lan", call, false), is("Lan", "📞 Missed video call"));
         let code = json!({ "text": "Your code is 123456" });
         assert_eq!(told("user", "Bank", code, false), is("Bank", "OTP: 123456 — Your code is 123456"));
     }
@@ -2081,6 +2037,22 @@ mod tests {
         hear(&mut events, "caught up", |event| matches!(event, BackendEvent::Resync).then_some(())).await;
         assert!(!presence.call_is_on(), "it ended in the meantime");
         eventually("connected again", || server.listeners() == 1).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn what_was_loaded_before_the_first_connection_is_checked() {
+        let server = StandInCore::start().await;
+        server.reply("GET /ws", 503, Value::Null);
+        let (sink, mut events, dir) = sink("late-events", server.settings());
+        let _loop = AbortOnDrop(
+            spawn_event_loop(Arc::clone(&sink.core_mgr), Arc::clone(&sink.presence), sink.event_tx.clone())
+                .abort_handle(),
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        server.reply("GET /ws", 101, Value::Null);
+        hear(&mut events, "caught up", |event| matches!(event, BackendEvent::Resync).then_some(())).await;
+        eventually("connected", || server.listeners() == 1).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

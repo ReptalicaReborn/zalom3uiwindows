@@ -43,7 +43,7 @@ use crate::ui::widgets::{
     dropdown_menu, empty_state, fab, filter_chip, hscroll_area, icon_button, pressable, row,
     loading_indicator, section_header, sheet_action_row, spacer, ButtonKind,
 };
-use crate::ui::{ContactsTab, Message, ThreadFilter, ZaloApp};
+use crate::ui::{ContactsTab, Message, Question, ThreadFilter, ZaloApp};
 use crate::utils::{fold_for_search, format_thread_time, now_ms};
 
 /// Widget id of the search field, focused when search opens.
@@ -125,10 +125,15 @@ struct Env {
     q_folded: Rc<String>,
 }
 
-fn is_request_thread(app: &ZaloApp, t: &ThreadSummary, key: &str, friend_ids: &HashSet<&str>) -> bool {
+/// Whether a chat is a message request: a stranger's, that the user neither answered nor pinned.
+/// While the friends aren't known, nobody is taken for a stranger.
+pub(super) fn is_request_thread(app: &ZaloApp, t: &ThreadSummary, key: &str, friend_ids: &HashSet<&str>) -> bool {
     app.settings.message_requests_enabled
         && t.kind == "user"
         && !t.is_official_account
+        && !t.pinned
+        && !t.last_message.as_ref().is_some_and(|m| m.is_self)
+        && app.status.own_id.as_deref() != Some(t.id.as_str())
         && !friend_ids.is_empty()
         && !friend_ids.contains(t.id.as_str())
         && !app.settings.moved_to_main.contains(key)
@@ -573,7 +578,7 @@ pub fn view_thread_list(
 /// `MediumFlexibleTopAppBar` (expanded): a 64px action row, then the headline title.
 fn medium_top_bar(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> Div {
     let own_name = app.status.own_name.as_deref().unwrap_or("Me");
-    let own_avatar = app.status.own_avatar.as_deref().and_then(|u| app.image(u));
+    let own_avatar = app.status.own_avatar.as_deref().and_then(|u| app.avatar_image(u));
     let own_key = app.status.own_id.clone().unwrap_or_else(|| "me".to_string());
     let motion = app.motion();
 
@@ -984,7 +989,7 @@ fn switch_row(
         .into_any_element()
 }
 
-fn display_name(app: &ZaloApp, thread: &ThreadSummary) -> String {
+pub(super) fn display_name(app: &ZaloApp, thread: &ThreadSummary) -> String {
     let name = if thread.name.is_empty() { &thread.id } else { &thread.name };
     shown_name(app, &thread.kind, name)
 }
@@ -1107,29 +1112,9 @@ fn thread_row(
             )
             .into_any_element()
     } else if let Some(msg) = &thread.last_message {
-        let body = if msg.recalled {
-            "Message recalled".to_string()
-        } else if !msg.text.trim().is_empty() {
-            msg.text.split_whitespace().collect::<Vec<_>>().join(" ")
-        } else if let Some(att) = &msg.attachment {
-            match att.kind.as_deref() {
-                Some("photo") => "📷 Photo".to_string(),
-                Some("video") => "🎬 Video".to_string(),
-                Some("gif") => "GIF".to_string(),
-                Some("sticker") => "Sticker".to_string(),
-                Some("voice") => "🎤 Voice message".to_string(),
-                Some("call") => "📞 Call".to_string(),
-                Some("poll") => "📊 Poll".to_string(),
-                _ => format!(
-                    "📎 {}",
-                    att.title.as_deref().filter(|s| !s.is_empty()).unwrap_or("Attachment")
-                ),
-            }
-        } else {
-            String::new()
-        };
+        let body = msg.preview();
         // Android prefixes the sender only in groups.
-        let line = if !is_group || msg.recalled {
+        let line = if !is_group || msg.recalled || msg.notice().is_some() {
             body
         } else if msg.is_self {
             format!("You: {body}")
@@ -1184,7 +1169,7 @@ fn thread_row(
 
     let avatar_el = avatar(
         &thread.name,
-        app.image(&thread.avatar),
+        app.avatar_image(&thread.avatar),
         &key,
         is_group,
         46.0,
@@ -1280,7 +1265,7 @@ fn contact_row(
         .on_click_msg(Message::OpenUserThread { user_id: id.clone(), name: name.clone() }, cx)
         .child(avatar(
             &name,
-            app.image(&avatar_url),
+            app.avatar_image(&avatar_url),
             &format!("user:{id}"),
             false,
             40.0,
@@ -1315,7 +1300,7 @@ fn hit_row(
         hit.thread_id.clone()
     };
     let title = shown_name(app, &hit.thread_kind, &title);
-    let avatar_img = thread.and_then(|t| app.image(&t.avatar));
+    let avatar_img = thread.and_then(|t| app.avatar_image(&t.avatar));
     let snippet: AnyElement = if app.settings.hide_previews {
         ty::body_medium("Message hidden")
             .truncate()
@@ -1485,7 +1470,7 @@ fn thread_actions_sheet(
         .gap(px(14.0))
         .child(avatar(
             &thread.name,
-            app.image(&thread.avatar),
+            app.avatar_image(&thread.avatar),
             &key,
             is_group,
             44.0,
@@ -1596,7 +1581,7 @@ fn thread_actions_sheet(
         "Delete",
         true,
         p,
-        Message::OpenDeleteModal(tref),
+        Message::Ask(Question::delete_chat(tref)),
         cx,
     ));
 

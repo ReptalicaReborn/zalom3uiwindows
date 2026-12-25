@@ -356,7 +356,7 @@ fn view_top_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) -> Any
 
     if app.status.is_logged_in() {
         let name = app.status.own_name.clone().unwrap_or_else(|| "Zalo account".to_string());
-        let image = app.status.own_avatar.as_deref().and_then(|u| app.image(u));
+        let image = app.status.own_avatar.as_deref().and_then(|u| app.avatar_image(u));
         let key = app.status.own_id.clone().unwrap_or_else(|| "me".to_string());
         out.push(
             row()
@@ -1012,7 +1012,7 @@ fn view_extras_page(
     sections.push(header("Quick replies", p));
     sections.push(group(
         vec![
-            toggle("qr", "Quick replies (/shortcut)", "Type / in any chat to insert reusable templates", s.quick_replies_enabled, Message::SetQuickRepliesEnabled),
+            toggle("qr", "Quick replies (/shortcut)", "Type / in a chat to insert one. {name}, {me}, {date} and {time} in it are filled in", s.quick_replies_enabled, Message::SetQuickRepliesEnabled),
             Item::Body(
                 body(12.0)
                     .child(
@@ -1517,6 +1517,12 @@ fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) ->
 
     let name = app.status.own_name.clone().unwrap_or_else(|| "Not signed in".to_string());
     let id = app.status.own_id.clone().unwrap_or_else(|| "—".to_string());
+    let log_out = Message::ask(
+        "Log out?",
+        "You'll need to scan a QR code with the Zalo app to log in again.",
+        "Log out",
+        Message::Logout,
+    );
     let items = vec![
         Item::Body(
             body(14.0)
@@ -1543,7 +1549,7 @@ fn view_account_page(app: &ZaloApp, p: &M3Palette, cx: &mut Context<ZaloApp>) ->
             "Log out",
             "Clear session credentials and return to QR login",
             p.error,
-            small_button("settings-logout", None, "Log out", ButtonKind::Danger, p, app, Message::Logout, cx),
+            small_button("settings-logout", None, "Log out", ButtonKind::Danger, p, app, log_out, cx),
             p,
         ),
     ];

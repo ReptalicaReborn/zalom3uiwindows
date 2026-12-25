@@ -2,7 +2,7 @@
 //! - Contacts & Friend Requests (Friends, Received, Sent, Find by phone, New Group, Join Group Link)
 //! - Forward picker, Create Poll, History Sync, Saved Messages
 //! - Fullscreen media lightbox
-//! - Mute duration picker, Delete conversation confirmation
+//! - Mute duration picker, questions before something that can't be taken back
 //! - Schedule Send & Set Reminder
 //! - App Lock PIN screen
 
@@ -21,6 +21,7 @@ use crate::ui::icons::{
 };
 use crate::ui::motion::{self, Enter};
 use crate::ui::theme::{Color, M3Palette};
+use crate::ui::thread_list::display_name;
 use crate::ui::typography as ty;
 use crate::ui::widgets::{
     self, avatar, button, button_with_icon, col, dialog, divider, icon_button, pressable, row,
@@ -353,18 +354,17 @@ pub fn view_modal(
         ActiveModal::SavedMessages => (saved_messages(app, p, cx), 540.0),
         ActiveModal::Lightbox { url, title } => return lightbox(app, url, title, p, progress, cx),
         ActiveModal::MuteThread(tref) => (mute(app, tref, p, cx), 360.0),
-        ActiveModal::RemoveMember { name, .. } => (
+        ActiveModal::Question(question) => (
             dialog_body()
-                .child(headline("Remove group member?", p))
-                .child(muted(format!("Remove {name} from this group?"), p))
+                .child(headline(question.title.clone(), p))
+                .child(muted(question.text, p))
                 .child(actions(vec![
-                    text_button("member-cancel", "Cancel", p.primary, Message::CloseModal, app, cx),
-                    text_button("member-remove", "Remove", p.error, Message::ConfirmRemoveMember, app, cx),
+                    text_button("question-no", "Cancel", p.primary, Message::CloseModal, app, cx),
+                    text_button("question-yes", question.yes, p.error, Message::SayYes, app, cx),
                 ]))
                 .into_any_element(),
             400.0,
         ),
-        ActiveModal::DeleteThread(tref) => (delete(app, tref, p, cx), 400.0),
         ActiveModal::HiddenChatPin(_) => (hidden_chat_pin(app, p, window, cx), 360.0),
         ActiveModal::ScheduleSend => (schedule(app, p, window, cx), 420.0),
         ActiveModal::SetReminder {
@@ -460,7 +460,7 @@ fn contacts(
                             },
                             &*cx,
                         )
-                        .child(avatar(&f.name, app.image(&f.avatar), &format!("user:{}", f.id), false, 40.0, hide, p))
+                        .child(avatar(&f.name, app.avatar_image(&f.avatar), &format!("user:{}", f.id), false, 40.0, hide, p))
                         .child(
                             ty::body_large(f.name.clone())
                                 .text_color(p.on_surface)
@@ -482,7 +482,7 @@ fn contacts(
                 list = list.child(
                     list_card(p)
                         .flex_none()
-                        .child(avatar(&req.name, app.image(&req.avatar), &format!("user:{}", req.id), false, 40.0, hide, p))
+                        .child(avatar(&req.name, app.avatar_image(&req.avatar), &format!("user:{}", req.id), false, 40.0, hide, p))
                         .child(
                             col()
                                 .flex_1()
@@ -521,7 +521,7 @@ fn contacts(
                 list = list.child(
                     list_card(p)
                         .flex_none()
-                        .child(avatar(&req.name, app.image(&req.avatar), &format!("user:{}", req.id), false, 40.0, hide, p))
+                        .child(avatar(&req.name, app.avatar_image(&req.avatar), &format!("user:{}", req.id), false, 40.0, hide, p))
                         .child(ty::body_large(req.name.clone()).text_color(p.on_surface).flex_1().min_w(px(0.0)).truncate())
                         .child(small_button(
                             sid(format!("cancel-{}", req.id)),
@@ -571,7 +571,7 @@ fn contacts(
                     .gap(px(12.0))
                     .rounded(px(20.0))
                     .bg(p.surface_container)
-                    .child(avatar(&u.name, app.image(&u.avatar), &format!("user:{}", u.id), false, 48.0, hide, p))
+                    .child(avatar(&u.name, app.avatar_image(&u.avatar), &format!("user:{}", u.id), false, 48.0, hide, p))
                     .child(
                         col()
                             .flex_1()
@@ -633,7 +633,7 @@ fn contacts(
                         .gap(px(12.0))
                         .on_click_msg(Message::ToggleNewGroupMember(f.id.clone()), &*cx)
                         .child(check_box(checked, p))
-                        .child(avatar(&f.name, app.image(&f.avatar), &format!("user:{}", f.id), false, 32.0, hide, p))
+                        .child(avatar(&f.name, app.avatar_image(&f.avatar), &format!("user:{}", f.id), false, 32.0, hide, p))
                         .child(ty::body_medium(f.name.clone()).text_color(p.on_surface).flex_1().min_w(px(0.0)).truncate()),
                 );
             }
@@ -746,8 +746,8 @@ fn forward(app: &ZaloApp, count: usize, p: &M3Palette, cx: &Context<ZaloApp>) ->
                 .gap(px(12.0))
                 .on_click_msg(Message::ToggleForwardTarget(key.clone()), cx)
                 .child(check_box(selected, p))
-                .child(avatar(&t.name, app.image(&t.avatar), &key, t.kind == "group", 36.0, app.settings.hide_avatars, p))
-                .child(ty::body_large(t.name.clone()).text_color(p.on_surface).flex_1().min_w(px(0.0)).truncate()),
+                .child(avatar(&t.name, app.avatar_image(&t.avatar), &key, t.kind == "group", 36.0, app.settings.hide_avatars, p))
+                .child(ty::body_large(display_name(app, t)).text_color(p.on_surface).flex_1().min_w(px(0.0)).truncate()),
         );
     }
     dialog_body()
@@ -953,7 +953,7 @@ fn add_group_members(
                 .child(check_box(selected, p))
                 .child(avatar(
                     &f.name,
-                    app.image(&f.avatar),
+                    app.avatar_image(&f.avatar),
                     &f.id,
                     false,
                     36.0,
@@ -1199,10 +1199,10 @@ fn lightbox(
             }
         }
         // A failed (or unfetchable) picture shows a static error with Retry instead of an endless
-        // spinner, which would otherwise redraw every frame until the viewer is closed.
-        None if !app.image_inflight.contains(url)
-            && (app.image_failed.contains(url)
-                || !(url.starts_with("http://") || url.starts_with("https://"))) =>
+        // spinner, which would otherwise redraw every frame until the viewer is closed. It stays
+        // while the app tries again by itself.
+        None if app.image_failed.contains_key(url)
+            || !(url.starts_with("http://") || url.starts_with("https://")) =>
         {
             col()
                 .size_full()
@@ -1466,7 +1466,7 @@ fn lightbox_outline_palette(p: &M3Palette) -> M3Palette {
 }
 
 // ============================================================================
-// Mute / Delete
+// Mute
 // ============================================================================
 
 fn mute(app: &ZaloApp, tref: &crate::models::ThreadRef, p: &M3Palette, cx: &Context<ZaloApp>) -> AnyElement {
@@ -1494,17 +1494,6 @@ fn mute(app: &ZaloApp, tref: &crate::models::ThreadRef, p: &M3Palette, cx: &Cont
     }
     c.child(div().h(px(8.0)))
         .child(actions(vec![text_button("mute-cancel", "Cancel", p.primary, Message::CloseModal, app, cx)]))
-        .into_any_element()
-}
-
-fn delete(app: &ZaloApp, tref: &crate::models::ThreadRef, p: &M3Palette, cx: &Context<ZaloApp>) -> AnyElement {
-    dialog_body()
-        .child(headline("Delete conversation?", p))
-        .child(muted("The chat history is deleted for you. Others in the chat still see it.", p))
-        .child(actions(vec![
-            text_button("delete-cancel", "Cancel", p.primary, Message::CloseModal, app, cx),
-            text_button("delete-confirm", "Delete", p.error, Message::ConfirmDeleteThread(tref.clone()), app, cx),
-        ]))
         .into_any_element()
 }
 

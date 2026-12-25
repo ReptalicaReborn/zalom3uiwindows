@@ -12,7 +12,7 @@ use axum::http::{header, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 const TOKEN: &str = "the access token";
 
@@ -24,11 +24,17 @@ pub(crate) struct Call {
     pub body: Value,
 }
 
+/// What it answers to what it is asked for: the HTTP status and the body.
+type Answers<T> = Arc<Mutex<HashMap<String, (u16, T)>>>;
+
 #[derive(Clone)]
 pub(crate) struct StandInCore {
     url: String,
     calls: Arc<Mutex<Vec<Call>>>,
-    replies: Arc<Mutex<HashMap<String, (u16, Value)>>>,
+    replies: Answers<Value>,
+    files: Answers<Vec<u8>>,
+    /// Routes that aren't answered before their sender is gone.
+    held: Arc<Mutex<HashMap<String, watch::Receiver<()>>>>,
     /// For everyone on `/ws`. `None` ends the connections.
     events: broadcast::Sender<Option<String>>,
 }
@@ -40,6 +46,8 @@ impl StandInCore {
             url: format!("http://{}", listener.local_addr().unwrap()),
             calls: Default::default(),
             replies: Default::default(),
+            files: Default::default(),
+            held: Default::default(),
             events: broadcast::Sender::new(64),
         };
         for list in ["threads", "friends", "friend-requests", "friend-requests/sent"] {
@@ -50,6 +58,7 @@ impl StandInCore {
             .route("/ws/call-audio", axum::routing::get(Self::stay_on_the_line))
             .fallback(Self::answer)
             .layer(middleware::from_fn(Self::check_token))
+            .route("/files/{name}", axum::routing::get(Self::send_file))
             .with_state(core.clone());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         core
@@ -75,6 +84,10 @@ impl StandInCore {
             query: uri.query().unwrap_or("").to_string(),
             body: serde_json::from_slice(&body).unwrap_or(Value::Null),
         });
+        let held = core.held.lock().unwrap().get(&route).cloned();
+        if let Some(mut held) = held {
+            let _ = held.changed().await;
+        }
         match core.replies.lock().unwrap().get(&route) {
             Some((status, Value::Null)) => (StatusCode::from_u16(*status).unwrap(), String::new()),
             Some((status, body)) => (StatusCode::from_u16(*status).unwrap(), body.to_string()),
@@ -85,7 +98,24 @@ impl StandInCore {
         }
     }
 
+    async fn send_file(State(core): State<Self>, uri: Uri) -> (StatusCode, Vec<u8>) {
+        core.calls.lock().unwrap().push(Call {
+            route: format!("GET {}", uri.path()),
+            query: String::new(),
+            body: Value::Null,
+        });
+        let files = core.files.lock().unwrap();
+        match files.get(uri.path().trim_start_matches("/files/")) {
+            Some((status, content)) => (StatusCode::from_u16(*status).unwrap(), content.clone()),
+            None => (StatusCode::NOT_FOUND, Vec::new()),
+        }
+    }
+
     async fn send_events(State(core): State<Self>, ws: WebSocketUpgrade) -> Response {
+        let told = core.replies.lock().unwrap().get("GET /ws").map(|(status, _)| *status);
+        if let Some(refused) = told.filter(|status| *status != 101) {
+            return StatusCode::from_u16(refused).unwrap().into_response();
+        }
         let mut events = core.events.subscribe();
         ws.on_upgrade(async move |mut socket: WebSocket| {
             loop {
@@ -112,6 +142,19 @@ impl StandInCore {
     /// From now on `route` (without its query) is answered with this. `null` is an empty body.
     pub fn reply(&self, route: &str, status: u16, body: Value) {
         self.replies.lock().unwrap().insert(route.to_string(), (status, body));
+    }
+
+    /// From now on anyone gets this from the link it returns, as from Zalo's servers for pictures.
+    pub fn serve(&self, name: &str, status: u16, content: &[u8]) -> String {
+        self.files.lock().unwrap().insert(name.to_string(), (status, content.to_vec()));
+        format!("{}/files/{name}", self.url)
+    }
+
+    /// `route` isn't answered as long as what this returns is there.
+    pub fn hold(&self, route: &str) -> watch::Sender<()> {
+        let (holding, held) = watch::channel(());
+        self.held.lock().unwrap().insert(route.to_string(), held);
+        holding
     }
 
     /// `route` fails the way the core reports errors.

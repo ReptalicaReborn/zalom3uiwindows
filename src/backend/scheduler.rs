@@ -12,9 +12,9 @@ use serde_json::{json, Map, Value};
 use tokio::sync::{broadcast, Notify};
 
 use crate::backend::core_manager::CoreManager;
-use crate::backend::events::{show_desktop_notification, PresenceState};
+use crate::backend::events::PresenceState;
 use crate::backend::settings_store::atomic_write_bytes;
-use crate::backend::BackendEvent;
+use crate::backend::{notifications, BackendEvent};
 use crate::models::ThreadRef;
 
 fn now_ms() -> i64 {
@@ -114,8 +114,8 @@ impl ItemList {
         due
     }
 
-    fn next_due_ms(&self, done: fn(&Value) -> bool) -> Option<i64> {
-        self.lock().iter().filter(|item| !done(item)).filter_map(extract_due_ms).min()
+    fn next_due_after(&self, ms: i64, done: fn(&Value) -> bool) -> Option<i64> {
+        self.lock().iter().filter(|item| !done(item)).filter_map(extract_due_ms).filter(|due| *due > ms).min()
     }
 }
 
@@ -216,8 +216,13 @@ impl SchedulerStore {
     /// Earliest due timestamp (epoch ms) across scheduled messages and reminders that are still
     /// to be sent or fired.
     pub fn next_due_ms(&self) -> Option<i64> {
-        let message = self.scheduled.next_due_ms(has_failed);
-        let reminder = self.reminders.next_due_ms(has_fired);
+        self.next_due_after(i64::MIN)
+    }
+
+    /// The same, leaving out what was due by `ms`.
+    fn next_due_after(&self, ms: i64) -> Option<i64> {
+        let message = self.scheduled.next_due_after(ms, has_failed);
+        let reminder = self.reminders.next_due_after(ms, has_fired);
         message.into_iter().chain(reminder).min()
     }
 
@@ -305,9 +310,14 @@ pub async fn process_scheduled_due(
     delivery
 }
 
+/// A text of a scheduled message or a reminder, if it has that.
+fn field<'a>(item: &'a Value, name: &str) -> Option<&'a str> {
+    item.get(name).and_then(Value::as_str).filter(|text| !text.is_empty())
+}
+
 /// The chat that a scheduled message is for.
 fn chat_of(item: &Value) -> ThreadRef {
-    let field = |name: &str| item.get(name).and_then(Value::as_str).unwrap_or("");
+    let field = |name: &str| field(item, name).unwrap_or("");
     let kind = match (field("threadKind"), field("kind")) {
         ("", "") => "user",
         ("", kind) | (kind, _) => kind,
@@ -322,7 +332,24 @@ async fn send_message(core_mgr: &CoreManager, item: &Value) -> Attempt {
         return Attempt::Refused { reason: "It has no chat or no text.".to_string(), for_good: true };
     }
     let path = format!("/api/threads/{kind}/{id}/messages");
-    let (status, body) = match core_mgr.api("POST", &path, Some(json!({ "text": text }))).await {
+    let mut message = json!({ "text": text });
+    for more in ["mentions", "quoteId", "ttl"] {
+        if let Some(more_of_it) = item.get(more) {
+            message[more] = more_of_it.clone();
+        }
+    }
+    match post_message(core_mgr, &path, &message).await {
+        // What it replies to may be gone by now.
+        Attempt::Refused { for_good: true, .. } if message.get("quoteId").is_some() => {
+            message["quoteId"] = Value::Null;
+            post_message(core_mgr, &path, &message).await
+        }
+        attempt => attempt,
+    }
+}
+
+async fn post_message(core_mgr: &CoreManager, path: &str, message: &Value) -> Attempt {
+    let (status, body) = match core_mgr.api("POST", path, Some(message.clone())).await {
         Ok((200..300, _)) => return Attempt::Sent,
         Ok(refused) => refused,
         Err(_) => return Attempt::Offline,
@@ -347,23 +374,29 @@ fn fire_due_reminders(
     current_ms: i64,
 ) {
     for rem in store.due_reminders(current_ms) {
-        let (title, body) = reminder_notice(&rem, presence);
+        let (title, body, chat) = reminder_notice(&rem, presence);
         // Before the toast, which makes a window fetch the list again.
         let _ = store.reminders_remove(item_id(&rem));
-        show_desktop_notification(title, body);
+        notifications::show(title, body, chat, event_tx);
         let _ = event_tx.send(BackendEvent::Toast(format!("Reminder: {title} — {body}")));
     }
 }
 
-/// Title and text of a reminder. One of a chat that is hidden in Zalo doesn't tell which.
-fn reminder_notice<'a>(reminder: &'a Value, presence: &PresenceState) -> (&'a str, &'a str) {
-    let field = |name: &str| reminder.get(name).and_then(Value::as_str).filter(|s| !s.is_empty());
-    if field("threadKey").is_some_and(|chat| presence.conceals(chat)) {
-        return ("Zalỏ Reminder", "You set this reminder in a hidden chat");
+/// Title and text of a reminder, and its chat. One of a chat that is hidden in Zalo doesn't tell
+/// which.
+fn reminder_notice<'a>(
+    reminder: &'a Value,
+    presence: &PresenceState,
+) -> (&'a str, &'a str, Option<ThreadRef>) {
+    let field = |name: &str| field(reminder, name);
+    let chat = field("threadKey").and_then(ThreadRef::from_key);
+    if chat.as_ref().is_some_and(|chat| presence.conceals(&chat.key())) {
+        return ("Zalỏ Reminder", "You set this reminder in a hidden chat", None);
     }
     (
         field("title").or(field("threadName")).unwrap_or("Zalỏ Reminder"),
         field("text").or(field("body")).or(field("note")).unwrap_or("Scheduled reminder"),
+        chat,
     )
 }
 
@@ -373,19 +406,23 @@ fn announce_given_up(
     presence: &PresenceState,
     event_tx: &broadcast::Sender<BackendEvent>,
 ) {
-    let title = given_up_notice(message, presence);
-    let reason = message.get("lastError").and_then(Value::as_str).unwrap_or("").trim();
-    show_desktop_notification(&title, reason);
+    let (title, chat) = given_up_notice(message, presence);
+    let reason = field(message, "lastError").unwrap_or("").trim();
+    notifications::show(&title, reason, chat, event_tx);
     let _ = event_tx.send(BackendEvent::Toast(format!("{title}: {reason}")));
 }
 
-fn given_up_notice(message: &Value, presence: &PresenceState) -> String {
-    let to = match message.get("threadName").and_then(Value::as_str).unwrap_or("").trim() {
-        _ if presence.conceals(&chat_of(message).key()) => " to a hidden chat".to_string(),
+/// What to say, and about which chat. A hidden one isn't told.
+fn given_up_notice(message: &Value, presence: &PresenceState) -> (String, Option<ThreadRef>) {
+    let chat = chat_of(message);
+    let hidden = presence.conceals(&chat.key());
+    let to = match field(message, "threadName").unwrap_or("").trim() {
+        _ if hidden => " to a hidden chat".to_string(),
         "" => String::new(),
         name => format!(" to {name}"),
     };
-    format!("Your scheduled message{to} wasn't sent")
+    let known = !hidden && !chat.id.is_empty();
+    (format!("Your scheduled message{to} wasn't sent"), known.then_some(chat))
 }
 
 /// Longest single sleep: bounds the damage of wall-clock jumps (suspend/resume, NTP steps).
@@ -405,18 +442,21 @@ enum Wait {
 }
 
 /// Pure wake-up planning. `after_tick` is true right after a tick ran; an item that is still due
-/// then failed transiently, so it is retried after `retry` instead of spinning.
-fn plan_wait(next_due: Option<i64>, now: i64, after_tick: bool, retry: Duration) -> Wait {
+/// then failed transiently, so it is retried after `retry` instead of spinning. `upcoming`, the
+/// first one due later than `now`, doesn't wait for that.
+fn plan_wait(
+    next_due: Option<i64>,
+    upcoming: Option<i64>,
+    now: i64,
+    after_tick: bool,
+    retry: Duration,
+) -> Wait {
+    let until = |due: i64| Duration::from_millis((due - now).min(MAX_SLEEP_MS) as u64);
     match next_due {
         None => Wait::Park,
-        Some(d) if d <= now => {
-            if after_tick {
-                Wait::Sleep(retry)
-            } else {
-                Wait::Now
-            }
-        }
-        Some(d) => Wait::Sleep(Duration::from_millis((d - now).min(MAX_SLEEP_MS) as u64)),
+        Some(due) if due > now => Wait::Sleep(until(due)),
+        Some(_) if after_tick => Wait::Sleep(upcoming.map_or(retry, |due| retry.min(until(due)))),
+        Some(_) => Wait::Now,
     }
 }
 
@@ -435,10 +475,13 @@ where
     F: FnMut(i64) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    const FIRST_RETRY: Duration = Duration::from_millis(RETRY_BASE_MS);
     let mut after_tick = false;
-    let mut retry = Duration::from_millis(RETRY_BASE_MS);
+    let mut retry = FIRST_RETRY;
     loop {
-        match plan_wait(store.next_due_ms(), now_ms(), after_tick, retry) {
+        let now = now_ms();
+        let due = store.next_due_ms();
+        match plan_wait(due, store.next_due_after(now), now, after_tick, retry) {
             Wait::Now => {
                 tick(now_ms()).await;
                 // Drop the permit left by the tick's own removals so it neither causes a spurious
@@ -450,19 +493,19 @@ where
             }
             Wait::Park => {
                 store.notify.notified().await;
-                retry = Duration::from_millis(RETRY_BASE_MS);
+                retry = FIRST_RETRY;
             }
             Wait::Sleep(d) => {
-                let backing_off = after_tick && store.next_due_ms().is_some_and(|due| due <= now_ms());
+                let backing_off = due.is_some_and(|due| due <= now);
                 tokio::select! {
                     _ = tokio::time::sleep(d) => {
-                        if backing_off {
+                        if !backing_off {
+                            retry = FIRST_RETRY;
+                        } else if d == retry {
                             retry = next_retry(retry);
                         }
                     }
-                    _ = store.notify.notified() => {
-                        retry = Duration::from_millis(RETRY_BASE_MS);
-                    }
+                    _ = store.notify.notified() => retry = FIRST_RETRY,
                 }
             }
         }
@@ -489,6 +532,10 @@ pub fn spawn_scheduler_loop(
             let presence = Arc::clone(&presence);
             let event_tx = event_tx.clone();
             async move {
+                // First, as sending can take a while.
+                if core_mgr.settings().desktop_settings().notes_reminders_enabled {
+                    fire_due_reminders(&store, &presence, &event_tx, now);
+                }
                 let Delivery { sent, given_up } = process_scheduled_due(&store, &core_mgr, now).await;
                 match sent {
                     0 => {}
@@ -497,9 +544,6 @@ pub fn spawn_scheduler_loop(
                 }
                 for message in &given_up {
                     announce_given_up(message, &presence, &event_tx);
-                }
-                if core_mgr.settings().desktop_settings().notes_reminders_enabled {
-                    fire_due_reminders(&store, &presence, &event_tx, now);
                 }
             }
         })
@@ -510,7 +554,6 @@ pub fn spawn_scheduler_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::events::SHOWN_NOTIFICATIONS;
     use crate::backend::settings_store::SettingsStore;
     use crate::backend::stand_in_core::StandInCore;
     use crate::models::{ConcealedChats, ConcealedList};
@@ -602,16 +645,16 @@ mod tests {
             announce_given_up(&message, &presence, &event_tx);
         }
 
+        let open = Some(ThreadRef::new("user", "2"));
         let expected = [
-            ("Zalỏ Reminder", "You set this reminder in a hidden chat"),
-            ("Minh", "the ring"),
-            ("Your scheduled message to a hidden chat wasn't sent", "Blocked"),
-            ("Your scheduled message to Lan wasn't sent", "Blocked"),
+            ("Zalỏ Reminder", "You set this reminder in a hidden chat", None),
+            ("Minh", "the ring", open.clone()),
+            ("Your scheduled message to a hidden chat wasn't sent", "Blocked", None),
+            ("Your scheduled message to Lan wasn't sent", "Blocked", open),
         ];
-        let shown = SHOWN_NOTIFICATIONS.take();
-        let shown: Vec<_> = shown.iter().map(|(title, body)| (title.as_str(), body.as_str())).collect();
-        assert_eq!(shown, expected);
-        for (title, body) in expected {
+        let expected = expected.map(|(title, body, chat)| (title.to_string(), body.to_string(), chat));
+        assert_eq!(notifications::SHOWN.take(), expected);
+        for (title, body, _) in &expected {
             let Ok(BackendEvent::Toast(text)) = event_rx.try_recv() else { panic!("no toast") };
             assert!(text.contains(title) && text.contains(body), "{text}");
         }
@@ -687,6 +730,27 @@ mod tests {
         let kept = SchedulerStore::open(&dir).scheduled_list();
         assert_eq!(kept[0]["lastError"], "You can't write to this group");
         assert_eq!((&kept[1]["lastError"], &kept[1]["text"]), (&json!("No such chat"), &json!("gone")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_reply_is_sent_even_if_what_it_replies_to_is_gone() {
+        let (dir, store, core_mgr, server) = with_server("zalo-sched-reply").await;
+        let mentions = json!([{ "uid": "5", "pos": 0, "len": 3 }]);
+        let mut reply = message("@An yes", "9", 100);
+        for (what, value) in [("mentions", &mentions), ("quoteId", &json!("m3")), ("ttl", &json!(60_000))] {
+            reply[what] = value.clone();
+        }
+        store.scheduled_add(reply).unwrap();
+        let route = "POST /api/threads/group/9/messages";
+        server.reply(route, 404, json!({ "error": "message not found" }));
+        let Delivery { sent, given_up } = process_scheduled_due(&store, &core_mgr, 500).await;
+        assert_eq!((sent, given_up.len()), (0, 1), "without the reply it was refused as well");
+        let sent = server.sent(route);
+        let whole = json!({ "text": "@An yes", "mentions": mentions, "quoteId": "m3", "ttl": 60_000 });
+        assert_eq!(sent[0], whole);
+        assert_eq!(sent[1], json!({ "text": "@An yes", "mentions": mentions, "quoteId": null, "ttl": 60_000 }));
+        assert_eq!(sent.len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -772,21 +836,20 @@ mod tests {
     #[test]
     fn plan_wait_parks_when_idle_sleeps_until_due_and_backs_off_after_failed_tick() {
         let retry = Duration::from_secs(5);
-        assert_eq!(plan_wait(None, 1_000, false, retry), Wait::Park);
-        assert_eq!(plan_wait(None, 1_000, true, retry), Wait::Park);
-        assert_eq!(plan_wait(Some(1_000), 1_000, false, retry), Wait::Now);
-        assert_eq!(plan_wait(Some(500), 1_000, false, retry), Wait::Now);
+        let plan = |due: Option<i64>, upcoming, after_tick| plan_wait(due, upcoming, 1_000, after_tick, retry);
+        assert_eq!(plan(None, None, false), Wait::Park);
+        assert_eq!(plan(None, None, true), Wait::Park);
+        assert_eq!(plan(Some(1_000), None, false), Wait::Now);
+        assert_eq!(plan(Some(500), Some(1_250), false), Wait::Now);
         // Still due right after a tick -> transient failure -> retry delay, never a busy loop.
-        assert_eq!(plan_wait(Some(500), 1_000, true, retry), Wait::Sleep(retry));
-        assert_eq!(
-            plan_wait(Some(1_250), 1_000, false, retry),
-            Wait::Sleep(Duration::from_millis(250))
-        );
+        assert_eq!(plan(Some(500), None, true), Wait::Sleep(retry));
+        // Unless something else is due before that.
+        assert_eq!(plan(Some(500), Some(9_000), true), Wait::Sleep(retry));
+        assert_eq!(plan(Some(500), Some(1_250), true), Wait::Sleep(Duration::from_millis(250)));
+        assert_eq!(plan(Some(1_250), Some(1_250), false), Wait::Sleep(Duration::from_millis(250)));
         // Far-future items are capped so wall-clock jumps are noticed within a minute.
-        assert_eq!(
-            plan_wait(Some(1_000 + 3_600_000), 1_000, false, retry),
-            Wait::Sleep(Duration::from_secs(60))
-        );
+        let far = Some(1_000 + 3_600_000);
+        assert_eq!(plan(far, far, false), Wait::Sleep(Duration::from_secs(60)));
 
         let mut r = Duration::from_millis(RETRY_BASE_MS);
         let mut seen = Vec::new();
@@ -872,6 +935,28 @@ mod tests {
         assert_eq!(ids, ["r-early"]);
         assert!(t1.elapsed() < Duration::from_secs(2));
         assert!(store.next_due_ms().is_some());
+
+        handle.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_reminder_is_on_time_while_a_message_cannot_be_sent() {
+        use tokio::time::{timeout, Instant};
+
+        let dir = temp_dir("zalo-sched-stuck");
+        let store = Arc::new(SchedulerStore::open(&dir));
+        let started = Instant::now();
+        store.reminders_add(json!({ "id": "r", "remindAt": now_ms() + 700 })).unwrap();
+        // The ticks here don't do anything about messages, as if there was no connection.
+        store.scheduled_add(message("stuck", "9", now_ms() + 100)).unwrap();
+        let (handle, mut rx) = spawn_test_loop(&store);
+        for expected in [vec![], vec!["r".to_string()]] {
+            assert_eq!(timeout(Duration::from_secs(4), rx.recv()).await.unwrap().unwrap(), expected);
+        }
+        assert!(started.elapsed() >= Duration::from_millis(650), "too early: {:?}", started.elapsed());
+        // From here on there is only the retry to wait for.
+        assert!(timeout(Duration::from_millis(500), rx.recv()).await.is_err());
 
         handle.abort();
         let _ = fs::remove_dir_all(&dir);

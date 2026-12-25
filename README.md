@@ -101,7 +101,7 @@ Wayland or X11. The platform features work like this:
 | System tray + unread badge | `ksni` StatusNotifierItem over D-Bus (no GTK / libappindicator). KDE, XFCE, Cinnamon, etc. show it as-is; **GNOME needs the AppIndicator extension** (`gnome-shell-extension-appindicator` on Fedora, `gnome-shell-extension-appindicator` / "AppIndicator and KStatusNotifierItem Support" elsewhere). Without a tray host the app runs normally, just without the icon. |
 | Start at login | `~/.config/autostart/zalom3ui.desktop` |
 | System accent color | XDG Desktop Portal `org.freedesktop.appearance accent-color`, falling back to GNOME's `accent-color` |
-| Notifications | freedesktop notifications (`notify-rust`) |
+| Notifications | freedesktop notifications over D-Bus (`zbus`); a click opens the chat |
 | File dialogs | XDG Desktop Portal (`rfd`) |
 | App lock | PIN only (Windows Hello isn't available) |
 | Data folder | `~/.local/share/Zalom3UI` (or `data/` beside the binary with `portable.flag`) |

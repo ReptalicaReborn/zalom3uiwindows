@@ -27,23 +27,24 @@ use gpui_kit::{
 };
 
 use crate::models::{
-    Attachment, ChatMessage, DeliveryState, Mention, PollDetail, ThreadSummary, QUICK_REACTIONS,
+    effective_attachment_body_text, effective_media_caption, shown_text, Attachment, ChatMessage,
+    DeliveryState, Mention, PollDetail, ThreadSummary, QUICK_REACTIONS,
 };
 use crate::ui::composer;
 use crate::ui::icons::{
-    delivery_icon_svg, svg_icon, svg_raw, ICON_BACK, ICON_BOOKMARK, ICON_CALL, ICON_CHECK_CIRCLE,
-    ICON_CLOSE, ICON_COPY, ICON_DELETE, ICON_EXPAND_MORE, ICON_FORWARD, ICON_LINK, ICON_MORE_VERT, ICON_PAUSE,
+    delivery_icon_svg, svg_icon, svg_raw, ICON_BACK, ICON_BOOKMARK, ICON_BROKEN_IMAGE, ICON_CALL,
+    ICON_CHECK_CIRCLE, ICON_CLOSE, ICON_COPY, ICON_DELETE, ICON_DOWNLOAD, ICON_EXPAND_MORE, ICON_FORWARD, ICON_INFO, ICON_LINK, ICON_MORE_VERT, ICON_PAUSE,
     ICON_PHOTO, ICON_PIN_OUTLINED, ICON_PLAY, ICON_POLL, ICON_RADIO_UNCHECKED, ICON_RECORD,
     ICON_REMINDER, ICON_REPLY, ICON_SEARCH, ICON_SEND, ICON_TRANSLATE, ICON_UNDO, ICON_VIDEOCAM,
 };
 use crate::ui::motion::{self, Motion};
-use crate::ui::pictures::WALLPAPER_MAX_SIDE;
+use crate::ui::pictures::{Missing, WALLPAPER_MAX_SIDE};
 use crate::ui::runtime::InputOptions;
 use crate::ui::theme::{
     elevation_shadow, grouped_bubble_radius, hex, sender_name_color, with_alpha, Color, M3Palette,
     Radius,
 };
-use crate::ui::thread_list::list_pane_width;
+use crate::ui::thread_list::{display_name, list_pane_width};
 use crate::ui::typography::{self as ty, BOLD, MEDIUM, SEMIBOLD};
 use crate::ui::widgets::{
     avatar, bare_input, button, col, filled_icon_button, hscroll_area, icon_button, pressable,
@@ -80,11 +81,13 @@ const ICON_ARROW_DOWN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBo
 /// Width of the chat info drawer (`chat_info.rs`).
 const INFO_DRAWER_WIDTH: f32 = 320.0;
 
+/// In a window narrower than this, the open chat takes the place of the chat list.
+pub(super) const NARROW_WIDTH: f32 = 700.0;
+
 /// Reserve room for the composer and message column after both dividers.
 pub(super) fn can_dock_info(width: f32) -> bool {
     width - list_pane_width(width) - INFO_DRAWER_WIDTH - 2.0 >= 440.0
 }
-
 
 /// A logical row in the chat timeline: either a single message or a multi-photo album grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,77 +96,13 @@ pub enum MessageDisplayItem {
     Album(Vec<usize>),
 }
 
-/// Returns the user-authored caption for a frameless photo/GIF/video message, stripping synthetic
-/// `zalo-server` placeholders like `"[Photo]"`, `"[Video]"`, `"[GIF]"`, or local device URIs.
-pub fn effective_media_caption(msg: &ChatMessage) -> Option<String> {
-    if let Some(clean) = zalo_server::types::sanitize_caption(&msg.text) {
-        if !clean.starts_with("[Photo] ")
-            && !clean.starts_with("[Video] ")
-            && !clean.starts_with("[GIF] ")
-        {
-            return Some(clean);
-        }
-    }
-    msg.attachment
-        .as_ref()
-        .filter(|a| matches!(a.kind.as_deref(), Some("photo" | "gif" | "video")))
-        .and_then(|a| a.title.as_deref())
-        .and_then(zalo_server::types::sanitize_caption)
-}
-
-/// Returns the body text to render below a regular (non-frameless) attachment card, suppressing
-/// synthetic `zalo-server` preview labels (`"[Voice message]"`, `"[File]"`, `"[Poll] ..."`,
-/// `"[Link] ..."`, `"[Call] ..."`, etc.) when the rich card itself is already displayed.
-pub fn effective_attachment_body_text(msg: &ChatMessage) -> Option<String> {
-    let trimmed = msg.text.trim_end();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let Some(att) = msg.attachment.as_ref() else {
-        return Some(trimmed.to_string());
+/// What "Copy" copies: the text, or the address of a link without one.
+fn text_to_copy(msg: &ChatMessage) -> Option<String> {
+    let link = || {
+        let link = msg.attachment.as_ref().filter(|a| matches!(a.kind.as_deref(), Some("link" | "embed")))?;
+        link.href.clone().filter(|href| !href.trim().is_empty())
     };
-    let kind = att.kind.as_deref().unwrap_or("");
-    let is_rich_card = matches!(
-        kind,
-        "photo"
-            | "gif"
-            | "video"
-            | "sticker"
-            | "voice"
-            | "file"
-            | "link"
-            | "embed"
-            | "contact"
-            | "location"
-            | "call"
-            | "poll"
-    );
-    if !is_rich_card {
-        return Some(trimmed.to_string());
-    }
-    let clean = zalo_server::types::sanitize_caption(trimmed)?;
-    let synthetic_prefix = match kind {
-        "poll" => clean.starts_with("[Poll] "),
-        "link" | "embed" => clean.starts_with("[Link] "),
-        "file" => clean.starts_with("[File] "),
-        "call" => clean.starts_with("[Call] "),
-        "voice" => clean.starts_with("[Voice"),
-        "location" => clean.starts_with("[Location] "),
-        "contact" => clean.starts_with("[Contact] "),
-        "photo" => clean.starts_with("[Photo] "),
-        "video" => clean.starts_with("[Video] "),
-        "gif" => clean.starts_with("[GIF] "),
-        _ => false,
-    };
-    if synthetic_prefix {
-        return None;
-    }
-    if att.title.as_deref().is_some_and(|t| t.trim() == clean)
-        || att.href.as_deref().is_some_and(|h| h.trim() == clean)
-    {
-        return None;
-    }
-    Some(clean)
+    shown_text(msg).or_else(link)
 }
 
 /// Inserts zero-width break opportunities (`U+200B`) inside long unbroken tokens (URLs, hashes,
@@ -476,24 +415,9 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn chat_display_name(app: &ZaloApp, thread: &ThreadSummary) -> String {
-    if app.settings.hide_names {
-        if thread.kind == "group" {
-            "Group chat".to_string()
-        } else {
-            "Contact".to_string()
-        }
-    } else if thread.name.is_empty() {
-        thread.id.clone()
-    } else {
-        thread.name.clone()
-    }
-}
-
 fn default_subtitle(is_group: bool, info: Option<&ThreadInfoState>, now: i64) -> Option<String> {
     if is_group {
-        let count = info.map(|i| i.members.len()).unwrap_or(0);
-        (count > 0).then(|| format!("{count} members"))
+        info?.member_count().map(|count| format!("{count} members"))
     } else {
         info.and_then(|i| i.last_online)
             .filter(|&t| t > 0)
@@ -809,23 +733,33 @@ pub fn view_chat_pane(
 
     // ---- Pinned group board notes banner
     if let Some(info) = info {
-        if is_group && !info.board_notes.is_empty() {
-            top_section = top_section.child(pinned_banner(info, &p, motion, cx));
+        if is_group {
+            top_section = top_section.children(pinned_banner(info, &p, motion, cx));
         }
     }
 
     // ---- Virtualized timeline body
     let timeline: AnyElement = if total_rows == 0 {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(px(40.0))
-            .child(
-                ty::body_medium("No messages yet. Say hello!").text_color(p.on_surface_variant),
-            )
-            .into_any_element()
+        let note = |text: &'static str| ty::body_medium(text).text_color(p.on_surface_variant);
+        let empty = col().size_full().items_center().justify_center().gap(px(16.0)).p(px(40.0));
+        if app.messages_by_thread.contains_key(&key) {
+            empty.child(note("No messages yet. Say hello!"))
+        } else if app.chats_not_loaded.contains(&key) {
+            let again = Message::SelectThread(thread.thread_ref());
+            empty
+                .child(note("The messages couldn't be loaded."))
+                .child(button("chat-load-again", "Try again", ButtonKind::Tonal, &p, again, cx))
+        } else {
+            // Not at once: most chats are there before anyone could see it.
+            let indicator = crate::ui::widgets::loading_indicator("chat-loading", 48.0, &p);
+            let delay = Animation::new(std::time::Duration::from_millis(600));
+            empty.child(div().child(indicator).with_animation(
+                ("chat-loading-delay", key_hash),
+                delay,
+                |el, t| el.opacity((2.0 * t - 1.0).max(0.0)),
+            ))
+        }
+        .into_any_element()
     } else {
         let env = Rc::new(ChatEnv {
             thread: thread.clone(),
@@ -1032,7 +966,7 @@ fn chat_top_bar(
 
     let subtitle: Option<(String, Color)> = match typing {
         Some(who) => Some((
-            if is_group && !who.is_empty() {
+            if is_group && !who.is_empty() && !app.settings.hide_names {
                 format!("{who} is typing…")
             } else {
                 "typing…".to_string()
@@ -1043,7 +977,7 @@ fn chat_top_bar(
     };
 
     let mut title_col = col().flex_1().min_w(px(0.0)).child(
-        ty::title_medium(chat_display_name(app, thread))
+        ty::title_medium(display_name(app, thread))
             .text_color(p.on_surface)
             .truncate(),
     );
@@ -1065,7 +999,7 @@ fn chat_top_bar(
         .on_click_msg(Message::ToggleChatInfo, cx)
         .child(avatar(
             &thread.name,
-            app.image(&thread.avatar),
+            app.avatar_image(&thread.avatar),
             &thread.key(),
             is_group,
             36.0,
@@ -1082,7 +1016,7 @@ fn chat_top_bar(
         .bg(p.chat.chat_bg)
         .border_b_1()
         .border_color(p.outline_variant);
-    if app.window_width < 700.0 {
+    if app.window_width < NARROW_WIDTH {
         bar = bar.child(
             icon_button("chat-back", ICON_BACK, p.on_surface, p, Message::CloseActiveThread, cx)
                 .motion(motion),
@@ -1315,15 +1249,14 @@ fn in_chat_search_bar(
         .into_any_element()
 }
 
-/// `PinnedMessageBanner`: pin in a `primaryContainer` circle and the newest note.
+/// `PinnedMessageBanner`: pin in a `primaryContainer` circle and what is pinned.
 fn pinned_banner(
     info: &ThreadInfoState,
     p: &M3Palette,
     motion: Motion,
     cx: &Context<ZaloApp>,
-) -> AnyElement {
-    let top = info.board_notes.iter().find(|n| n.pinned).unwrap_or(&info.board_notes[0]);
-    let count = info.board_notes.len();
+) -> Option<AnyElement> {
+    let (top, count) = info.board_banner()?;
     let first_line = top
         .title
         .lines()
@@ -1336,13 +1269,11 @@ fn pinned_banner(
         .flex_1()
         .min_w(px(0.0))
         .child(ty::body_medium(line).text_color(p.on_surface).truncate());
-    if count > 1 {
-        texts = texts.child(
-            ty::body_small(format!("{count} pinned notes")).text_color(p.on_surface_variant),
-        );
+    if !count.starts_with("1 ") {
+        texts = texts.child(ty::body_small(count).text_color(p.on_surface_variant));
     }
 
-    pressable("chat-pinned-banner", p.on_surface)
+    let banner = pressable("chat-pinned-banner", p.on_surface)
         .surface(p.surface_container_high)
         .motion(motion)
         .w_full()
@@ -1364,8 +1295,8 @@ fn pinned_banner(
                 .justify_center()
                 .child(svg_icon(ICON_PIN_OUTLINED, 16.0, p.on_primary_container)),
         )
-        .child(texts)
-        .into_any_element()
+        .child(texts);
+    Some(banner.into_any_element())
 }
 
 // ============================================================================
@@ -1774,7 +1705,9 @@ fn view_message_item(
     }
 
     let mut line = div().flex().flex_row().items_end().w_full();
-    if is_self {
+    if msg.notice().is_some() {
+        line = line.justify_center().child(bubble_col);
+    } else if is_self {
         line = line.child(spacer()).child(bubble_col);
     } else {
         if is_group {
@@ -1782,8 +1715,8 @@ fn view_message_item(
             if last_of_run {
                 slot = slot.child(avatar(
                     &msg.from_name,
-                    None,
-                    &msg.from_id,
+                    app.person_image(&msg.from_id),
+                    &format!("user:{}", msg.from_id),
                     false,
                     28.0,
                     app.settings.hide_avatars,
@@ -1926,10 +1859,11 @@ fn view_album_item(
                 },
             };
 
-            let tile_visual: AnyElement = match app.image(url) {
-                Some(image) => rounded_image(image, tile_w, tile_h, tile_radius),
-                None => with_radius(
-                    div()
+            let (tile_visual, to_load) = match app.image(url) {
+                Some(image) => (rounded_image(image, tile_w, tile_h, tile_radius), None),
+                None => {
+                    let (what, to_load) = missing_picture(app, url, p);
+                    let tile = div()
                         .w(px(tile_w))
                         .h(px(tile_h))
                         .flex_none()
@@ -1937,22 +1871,16 @@ fn view_album_item(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(svg_icon(ICON_PHOTO, 24.0, p.on_surface_variant)),
-                    tile_radius,
-                )
-                .into_any_element(),
+                        .child(what);
+                    (with_radius(tile, tile_radius).into_any_element(), to_load)
+                }
             };
+            let on_click = to_load.unwrap_or(Message::OpenLightbox { url: full_url, title });
 
             let clickable_tile = div()
                 .id(SharedString::from(format!("album-tile-{}", msg.id)))
                 .cursor_pointer()
-                .on_click(ZaloApp::on_click(
-                    Message::OpenLightbox {
-                        url: full_url,
-                        title,
-                    },
-                    cx,
-                ))
+                .on_click(ZaloApp::on_click(on_click, cx))
                 .on_mouse_down(
                     MouseButton::Right,
                     ZaloApp::on_event::<MouseDownEvent>(
@@ -2022,8 +1950,8 @@ fn view_album_item(
             if last_of_run {
                 slot = slot.child(avatar(
                     &first_msg.from_name,
-                    None,
-                    &first_msg.from_id,
+                    app.person_image(&first_msg.from_id),
+                    &format!("user:{}", first_msg.from_id),
                     false,
                     28.0,
                     app.settings.hide_avatars,
@@ -2243,6 +2171,24 @@ fn bubble(
         .into_any_element();
     }
 
+    if let Some(notice) = msg.notice() {
+        let of_poll = msg.attachment.as_ref().is_some_and(|att| att.poll.is_some());
+        let line = row()
+            .max_w(px(max_bubble))
+            .min_w(px(0.0))
+            .gap(px(6.0))
+            .px(px(12.0))
+            .py(px(5.0))
+            .child(svg_icon(if of_poll { ICON_POLL } else { ICON_INFO }, 14.0, p.on_surface_variant).flex_none())
+            .child(
+                ty::label_medium(format!("{notice} · {}", format_clock(msg.ts)))
+                    .min_w(px(0.0))
+                    .text_color(p.on_surface_variant),
+            );
+        let bg = with_alpha(p.surface_container_high, 0.92);
+        return apply_bubble_card(line, bg, Radius::all(14.0), match_state, p).into_any_element();
+    }
+
     // Stickers stand alone, with the time under them.
     if is_sticker(app, msg) {
         let att = msg.attachment.as_ref().expect("sticker attachment");
@@ -2318,6 +2264,7 @@ fn bubble(
             bottom_left: if has_caption { 0.0 } else { radius.bottom_left },
         };
 
+        let mut on_click = open_media(att);
         let media_el: AnyElement = {
             let visual = match app.image(url) {
                 Some(image) => {
@@ -2340,22 +2287,26 @@ fn bubble(
                         img_el
                     }
                 }
-                // Loading or dropped to save memory: hold the exact media box with a photo icon.
-                None => with_radius(
-                    div()
+                // Loading, failed, or dropped to save memory: hold the exact media box.
+                None => {
+                    let mut place = div()
                         .w(px(bubble_w))
                         .h(px(draw_h))
                         .flex_none()
                         .bg(p.surface_container_high)
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .child(svg_icon(ICON_PHOTO, 28.0, p.on_surface_variant)),
-                    img_radius,
-                )
-                .into_any_element(),
+                        .justify_center();
+                    // A clip plays without its preview.
+                    if att.clip_url().is_none() {
+                        let (what, to_load) = missing_picture(app, url, p);
+                        place = place.child(what);
+                        on_click = to_load.unwrap_or(on_click);
+                    }
+                    with_radius(place, img_radius).into_any_element()
+                }
             };
-            let picture = media_button(&msg.id, att, visual, cx);
+            let picture = media_button(&msg.id, att, visual, on_click, cx);
             if has_caption {
                 picture.into_any_element()
             } else {
@@ -2861,13 +2812,13 @@ fn focused_message_overlay(
             motion,
             cx,
         ));
-        if !msg.text.trim().is_empty() && msg.attachment.is_none() {
+        if let Some(text) = text_to_copy(msg) {
             items.push(toolbar_item(
                 "tb-copy",
                 ICON_COPY,
                 "Copy",
                 false,
-                Message::CopyText(msg.text.clone()),
+                Message::CopyText(text),
                 p,
                 motion,
                 cx,
@@ -2883,7 +2834,8 @@ fn focused_message_overlay(
             motion,
             cx,
         ));
-        if app.settings.translation_enabled && !msg.text.trim().is_empty() {
+        let text = shown_text(msg).filter(|text| !text.trim().is_empty());
+        if let Some(text) = text.clone().filter(|_| app.settings.translation_enabled) {
             items.push(toolbar_item(
                 "tb-translate",
                 ICON_TRANSLATE,
@@ -2891,7 +2843,7 @@ fn focused_message_overlay(
                 false,
                 Message::TranslateMessage {
                     msg_id: msg.id.clone(),
-                    text: msg.text.clone(),
+                    text,
                 },
                 p,
                 motion,
@@ -2907,7 +2859,7 @@ fn focused_message_overlay(
                 Message::OpenReminderModal {
                     thread_key: thread.key(),
                     thread_name: thread.name.clone(),
-                    text: msg.text.clone(),
+                    text: msg.in_words(),
                 },
                 p,
                 motion,
@@ -2934,7 +2886,7 @@ fn focused_message_overlay(
             .thread_info
             .get(&thread.key())
             .is_none_or(crate::ui::ThreadInfoState::can_pin_note);
-        if is_group && can_pin_note && !msg.text.trim().is_empty() {
+        if let Some(text) = text.filter(|_| is_group && can_pin_note) {
             items.push(toolbar_item(
                 "tb-pin",
                 ICON_PIN_OUTLINED,
@@ -2942,7 +2894,7 @@ fn focused_message_overlay(
                 false,
                 Message::PinMessageAsNote {
                     group_id: thread.id.clone(),
-                    text: msg.text.clone(),
+                    text,
                 },
                 p,
                 motion,
@@ -2966,10 +2918,12 @@ fn focused_message_overlay(
             ICON_UNDO,
             "Recall",
             true,
-            Message::RecallMessage {
-                tref: thread.thread_ref(),
-                msg_id: msg.id.clone(),
-            },
+            Message::ask(
+                "Recall this message?",
+                "It is removed for everyone in the chat.",
+                "Recall",
+                Message::RecallMessage { tref: thread.thread_ref(), msg_id: msg.id.clone() },
+            ),
             p,
             motion,
             cx,
@@ -2980,10 +2934,12 @@ fn focused_message_overlay(
         ICON_DELETE,
         "Delete for me",
         true,
-        Message::DeleteMessage {
-            tref: thread.thread_ref(),
-            msg_id: msg.id.clone(),
-        },
+        Message::ask(
+            "Delete this message?",
+            "It is removed only for you.",
+            "Delete",
+            Message::DeleteMessage { tref: thread.thread_ref(), msg_id: msg.id.clone() },
+        ),
         p,
         motion,
         cx,
@@ -3127,14 +3083,36 @@ pub(super) fn clip_badges(att: &Attachment, size: f32) -> Vec<Div> {
     badges
 }
 
-/// The picture of a photo, GIF or video, which opens it.
-fn media_button(msg_id: &str, att: &Attachment, picture: AnyElement, cx: &Context<ZaloApp>) -> Div {
+/// What to show in the place of a picture that isn't there (yet), and what a click on it does if
+/// that is to load it.
+pub(super) fn missing_picture(app: &ZaloApp, url: &str, p: &M3Palette) -> (Div, Option<Message>) {
+    let (icon, action) = match app.missing_image(url) {
+        Missing::Loading => (ICON_PHOTO, None),
+        Missing::Failed => (ICON_BROKEN_IMAGE, Some("Try again")),
+        Missing::HeldBack => (ICON_DOWNLOAD, Some("Load")),
+    };
+    let what = col()
+        .items_center()
+        .gap(px(4.0))
+        .child(svg_icon(icon, 26.0, p.on_surface_variant))
+        .children(action.map(|action| ty::label_small(action).text_color(p.on_surface_variant)));
+    (what, action.map(|_| Message::LoadMedia(url.to_string())))
+}
+
+/// The picture of a photo, GIF or video, which opens it (or loads it, by `on_click`).
+fn media_button(
+    msg_id: &str,
+    att: &Attachment,
+    picture: AnyElement,
+    on_click: Message,
+    cx: &Context<ZaloApp>,
+) -> Div {
     stop_bubble_click(
         div()
             .id(SharedString::from(format!("media-img-{msg_id}")))
             .relative()
             .cursor_pointer()
-            .on_click(ZaloApp::on_click(open_media(att), cx))
+            .on_click(ZaloApp::on_click(on_click, cx))
             .child(picture)
             .children(clip_badges(att, 48.0)),
     )
@@ -3167,19 +3145,18 @@ fn view_attachment(
                     .map(|(w, h)| compute_media_draw_size(w, h, 240.0, 240.0))
                     .unwrap_or((240.0, 180.0));
                 let visual = rounded_image_contain(image, w, h, Radius::all(14.0));
-                return media_button(&msg.id, att, visual, cx).into_any_element();
+                return media_button(&msg.id, att, visual, open_media(att), cx).into_any_element();
             }
             let is_clip = att.clip_url().is_some();
             let (icon, label, on_click) = match picture_url {
                 _ if is_clip => (ICON_PLAY, "Play video", Some(open_media(att))),
-                Some(url) if app.image_inflight.contains(url) => (ICON_PHOTO, "Loading media…", None),
                 Some(url) => {
-                    let label = if app.image_failed.contains(url) {
-                        "Couldn't load media. Click to try again."
-                    } else {
-                        "Media not loaded. Click to load."
-                    };
-                    (ICON_PHOTO, label, Some(Message::LoadMedia(url.to_string())))
+                    let load = Some(Message::LoadMedia(url.to_string()));
+                    match app.missing_image(url) {
+                        Missing::Loading => (ICON_PHOTO, "Loading media…", None),
+                        Missing::Failed => (ICON_BROKEN_IMAGE, "Couldn't load media. Click to try again.", load),
+                        Missing::HeldBack => (ICON_DOWNLOAD, "Media not loaded. Click to load.", load),
+                    }
                 }
                 None => (ICON_PHOTO, "Media unavailable", None),
             };
@@ -3493,7 +3470,7 @@ fn view_attachment(
                 .gap(px(10.0))
                 .child(avatar(
                     name,
-                    None,
+                    app.person_image(&uid),
                     &format!("user:{uid}"),
                     false,
                     40.0,
@@ -3564,15 +3541,7 @@ fn view_attachment(
             let call = att.call.as_ref();
             let video = call.is_some_and(|c| c.video);
             let missed = call.is_some_and(|c| c.missed);
-            let outgoing = call.map_or(msg.is_self, |c| c.outgoing || msg.is_self);
-            let label = match (video, missed, outgoing) {
-                (true, true, _) => "Missed video call",
-                (false, true, _) => "Missed voice call",
-                (true, false, true) => "Outgoing video call",
-                (true, false, false) => "Incoming video call",
-                (false, false, true) => "Outgoing voice call",
-                (false, false, false) => "Incoming voice call",
-            };
+            let label = att.call_label(msg.is_self);
             let tint = if missed { p.error } else { fg };
             let call_icon = if video { ICON_VIDEOCAM } else { ICON_CALL };
 
@@ -3639,18 +3608,6 @@ fn view_attachment(
 
         "poll" => {
             if let Some(pref) = &att.poll {
-                if pref.event.is_some() {
-                    // Somebody voted or closed it. The poll itself is further up.
-                    return row()
-                        .gap(px(6.0))
-                        .child(svg_icon(ICON_POLL, 18.0, fg))
-                        .child(
-                            ty::body_medium(format!("Poll updated: {}", pref.question))
-                                .min_w(px(0.0))
-                                .text_color(fg),
-                        )
-                        .into_any_element();
-                }
                 if let Some(detail) = app.polls.get(&pref.poll_id) {
                     return view_poll_card(app, detail, fg, p, motion, window, cx);
                 }
@@ -3851,6 +3808,12 @@ fn view_poll_card(
     }
 
     if poll.can_close && !poll.closed {
+        let close = Message::ask(
+            "Close this poll?",
+            "Nobody can vote after it is closed. Results stay visible.",
+            "Close poll",
+            Message::LockPoll(poll.poll_id),
+        );
         c = c.child(stop_bubble_click(
             pressable(
                 SharedString::from(format!("poll-close-{}", poll.poll_id)),
@@ -3860,7 +3823,7 @@ fn view_poll_card(
             .motion(motion)
             .px(px(12.0))
             .py(px(8.0))
-            .on_click_msg(Message::LockPoll(poll.poll_id), cx)
+            .on_click_msg(close, cx)
             .child(ty::label_large("Close poll").text_color(fg)),
         ));
     }
@@ -4084,6 +4047,9 @@ mod tests {
         assert_eq!(effective_media_caption(&p2), None);
         assert_eq!(effective_media_caption(&p3).as_deref(), Some("Real caption"));
 
+        assert_eq!(text_to_copy(&p1), None);
+        assert_eq!(text_to_copy(&p3).as_deref(), Some("Real caption"));
+
         let msgs = vec![p1, p2, p3];
         let flags = compute_bubble_grouping(&msgs);
         let items = group_messages_for_display(&msgs, &flags, true);
@@ -4094,6 +4060,21 @@ mod tests {
                 MessageDisplayItem::Single(2),
             ]
         );
+    }
+
+    #[test]
+    fn copying_a_message_with_a_link_card_gives_what_was_written_or_the_address() {
+        let mut link = photo_msg("l1", "u1", false, 1_000);
+        let card = link.attachment.as_mut().unwrap();
+        (card.kind, card.href) = (Some("link".to_string()), Some("https://example.com/a".to_string()));
+        for (text, copied) in [
+            ("", "https://example.com/a"),
+            ("https://example.com/a", "https://example.com/a"),
+            ("Look at https://example.com/a", "Look at https://example.com/a"),
+        ] {
+            link.text = text.to_string();
+            assert_eq!(text_to_copy(&link).as_deref(), Some(copied), "{text}");
+        }
     }
 
     #[test]

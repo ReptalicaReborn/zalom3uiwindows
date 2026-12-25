@@ -12,9 +12,12 @@ use zip::{CompressionMethod, ZipWriter};
 
 use crate::backend::core_manager::{sanitize_filename, CoreManager};
 use crate::backend::settings_store::atomic_write_bytes;
+use crate::models::{shown_text, ChatMessage};
 
 const PAGE_LIMIT: usize = 200;
 const MAX_PAGES: usize = 100;
+/// A picture bigger than this is left out of a `.zip`.
+const MAX_PICTURE_BYTES: usize = 25 * 1024 * 1024;
 
 /// Fetches all the messages that the core has of `(kind, id)`, each one once and the oldest first.
 pub async fn fetch_all_thread_messages(
@@ -99,6 +102,9 @@ pub fn format_utc_timestamp(ts_ms: i64) -> String {
 
 /// Who wrote a message.
 fn sender_of(msg: &Value) -> &str {
+    if ChatMessage::from_core(msg).notice().is_some() {
+        return "Zalo";
+    }
     if msg.get("isSelf").and_then(Value::as_bool).unwrap_or(false) {
         return "You";
     }
@@ -108,11 +114,16 @@ fn sender_of(msg: &Value) -> &str {
 
 /// What a message says. `media_files` has the names of the exported files by message.
 fn content_of(msg: &Value, media_files: &HashMap<String, String>) -> String {
-    if msg.get("recalled").and_then(Value::as_bool).unwrap_or(false) {
+    let message = ChatMessage::from_core(msg);
+    if message.recalled {
         return "[Message recalled]".to_string();
     }
+    if let Some(notice) = message.notice() {
+        return notice;
+    }
     let mut parts: Vec<String> = Vec::new();
-    let text = msg.get("text").and_then(Value::as_str).unwrap_or("").trim();
+    let text = shown_text(&message).unwrap_or_default();
+    let text = text.trim();
     if !text.is_empty() {
         parts.push(text.to_string());
     }
@@ -120,7 +131,8 @@ fn content_of(msg: &Value, media_files: &HashMap<String, String>) -> String {
         let field = |name: &str| att.get(name).and_then(Value::as_str).filter(|s| !s.is_empty());
         let kind = field("kind").unwrap_or("attachment");
         let file = msg.get("id").and_then(Value::as_str).and_then(|id| media_files.get(id));
-        parts.push(match file.map(String::as_str).or(field("title")) {
+        let title = field("title").filter(|title| title.trim() != text);
+        parts.push(match file.map(String::as_str).or(title) {
             Some(name) => format!("[{kind}: {name}]"),
             None => format!("[{kind}]"),
         });
@@ -199,25 +211,31 @@ pub fn build_export_zip(
     Ok(cursor.into_inner())
 }
 
-/// Where the picture of an attachment can be downloaded, in the best quality there is.
-fn picture_url(att: &Value) -> Option<&str> {
+/// Where the picture of an attachment can be downloaded, the best quality first.
+fn picture_urls(att: &Value) -> impl Iterator<Item = &str> {
     ["href", "remoteHref", "thumb"]
         .into_iter()
         .filter_map(|field| att.get(field)?.as_str())
-        .find(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
 }
 
-fn extension_for_content_type(ct: &str) -> &'static str {
-    let lower = ct.to_ascii_lowercase();
-    if lower.contains("png") {
-        "png"
-    } else if lower.contains("webp") {
-        "webp"
-    } else if lower.contains("gif") {
-        "gif"
-    } else {
-        "jpg"
+/// Downloads a picture as a file to keep, with the extension that goes with it.
+async fn download_picture(client: &reqwest::Client, url: &str) -> Option<(Vec<u8>, String)> {
+    let resp = client.get(url).send().await.ok()?.error_for_status().ok()?;
+    let content_type = resp.headers().get(reqwest::header::CONTENT_TYPE);
+    // What this app can't show may still be a picture.
+    let subtype = content_type
+        .and_then(|value| value.to_str().ok()?.trim().strip_prefix("image/"))
+        .map(|rest| rest.chars().take_while(char::is_ascii_alphanumeric).collect::<String>())
+        .filter(|subtype| !subtype.is_empty());
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() > MAX_PICTURE_BYTES {
+        return None;
     }
+    let (file, extension) =
+        tokio::task::spawn_blocking(move || crate::image_file::for_keeping(bytes.to_vec())).await.ok()?;
+    let extension = extension.map(str::to_string).or(subtype)?;
+    (!file.is_empty()).then_some((file, extension))
 }
 
 fn escape_html(s: &str) -> String {
@@ -305,8 +323,10 @@ pub async fn export_chat(
             Ok(dest_path.to_string_lossy().to_string())
         }
         "zip" => {
+            // No limit to how long it takes in all: a big photo may take a slow connection minutes.
             let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(10))
                 .build()
                 .map_err(|e| format!("Failed to create HTTP client for media export: {e}"))?;
 
@@ -321,31 +341,13 @@ pub async fn export_chat(
                 if !matches!(att_kind, "photo" | "image" | "gif") {
                     continue;
                 }
-                let Some(url) = picture_url(att) else {
-                    continue;
-                };
-                if let Ok(resp) = client.get(url).send().await {
-                    if resp.status().is_success() {
-                        let ct = resp
-                            .headers()
-                            .get(reqwest::header::CONTENT_TYPE)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("image/jpeg")
-                            .to_string();
-                        if let Ok(bytes) = resp.bytes().await {
-                            if !bytes.is_empty() && bytes.len() <= 20 * 1024 * 1024 {
-                                idx += 1;
-                                let msg_id = msg
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("msg")
-                                    .to_string();
-                                let ext = extension_for_content_type(&ct);
-                                let safe_id = sanitize_filename(&msg_id);
-                                let rel = format!("media/{idx:04}-{safe_id}.{ext}");
-                                media_blobs.push((msg_id, rel, bytes.to_vec()));
-                            }
-                        }
+                for url in picture_urls(att) {
+                    if let Some((file, ext)) = download_picture(&client, url).await {
+                        idx += 1;
+                        let msg_id = msg.get("id").and_then(Value::as_str).unwrap_or("msg").to_string();
+                        let safe_id = sanitize_filename(&msg_id);
+                        media_blobs.push((msg_id, format!("media/{idx:04}-{safe_id}.{ext}"), file));
+                        break;
                     }
                 }
             }
@@ -450,14 +452,39 @@ mod tests {
     }
 
     #[test]
+    fn a_transcript_names_an_attachment_once() {
+        let photo = |id: &str, title: Value| {
+            json!({ "id": id, "fromName": "Lan", "text": "[Photo]", "attachment": { "kind": "photo", "title": title } })
+        };
+        let messages = [
+            json!({ "id": "1", "fromName": "Lan", "text": "[File] a.pdf", "attachment": { "kind": "file", "title": "a.pdf" } }),
+            photo("2", Value::Null),
+            photo("3", json!("At the lake")),
+            json!({ "id": "4", "fromName": "Lan", "text": "", "msgType": "chat.call.feedback" }),
+        ];
+        let lines = |files: &HashMap<String, String>| {
+            let transcript = format_transcript_txt("Lan", "user", "1", &messages, files);
+            transcript.lines().filter_map(|line| Some(line.split_once("UTC] ")?.1.to_string())).collect::<Vec<_>>()
+        };
+        let mut files = HashMap::new();
+        assert_eq!(
+            lines(&files),
+            ["Lan: [file: a.pdf]", "Lan: [photo]", "Lan: At the lake [photo]", "Zalo: Call audio issue?"]
+        );
+        files.insert("3".to_string(), "media/0001-3.jpg".to_string());
+        assert_eq!(lines(&files)[2], "Lan: At the lake [photo: media/0001-3.jpg]");
+    }
+
+    #[test]
     fn a_picture_without_a_link_to_the_original_is_saved_from_its_preview() {
         let preview = json!({ "href": null, "thumb": "https://cdn.example/small.jpg" });
-        assert_eq!(picture_url(&preview), Some("https://cdn.example/small.jpg"));
+        let urls = |att: &Value| picture_urls(att).map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(urls(&preview), ["https://cdn.example/small.jpg"]);
         let uploading = json!({ "href": "C:\\photo.jpg", "thumb": "https://cdn.example/small.jpg" });
-        assert_eq!(picture_url(&uploading), Some("https://cdn.example/small.jpg"));
+        assert_eq!(urls(&uploading), ["https://cdn.example/small.jpg"]);
         let both = json!({ "href": "https://cdn.example/big.jpg", "thumb": "https://cdn.example/small.jpg" });
-        assert_eq!(picture_url(&both), Some("https://cdn.example/big.jpg"));
-        assert_eq!(picture_url(&json!({ "href": "photo.jpg" })), None);
+        assert_eq!(urls(&both), ["https://cdn.example/big.jpg", "https://cdn.example/small.jpg"]);
+        assert!(urls(&json!({ "href": "photo.jpg" })).is_empty());
     }
 
     #[tokio::test]
@@ -497,6 +524,37 @@ mod tests {
         export_chat(&core_mgr, "user", "1", "Lan", "json", &path).await.unwrap();
         let exported: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(exported["messages"].as_array().unwrap().len(), PAGE_LIMIT);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn exported_photos_open_in_other_programs() {
+        use crate::image_file::samples;
+
+        let dir = temp_dir("zalo-export-photos");
+        let server = StandInCore::start().await;
+        let settings = SettingsStore::open(&dir);
+        settings.save(server.settings()).unwrap();
+        let core_mgr = CoreManager::new(dir.clone(), Arc::new(settings));
+        let jpeg_xl = server.serve("jpeg-xl", 200, &samples::jpeg_as_jpeg_xl());
+        let gone = server.serve("gone", 404, b"");
+        let preview = server.serve("preview", 200, &samples::jpeg());
+        let web_page = server.serve("web-page", 200, b"<html></html>");
+        let photo = |id: &str, href: &str, thumb: &str| {
+            json!({ "id": id, "ts": 1, "attachment": { "kind": "photo", "href": href, "thumb": thumb } })
+        };
+        let messages = [photo("a", &jpeg_xl, &gone), photo("b", &gone, &preview), photo("c", &web_page, &gone)];
+        server.reply("GET /api/threads/user/1/messages", 200, json!({ "messages": messages }));
+        let path = dir.join("chat.zip");
+        export_chat(&core_mgr, "user", "1", "Lan", "zip", &path).await.unwrap();
+
+        let mut archive = ZipArchive::new(Cursor::new(fs::read(&path).unwrap())).unwrap();
+        for name in ["media/0001-a.jpg", "media/0002-b.jpg"] {
+            let mut file = Vec::new();
+            archive.by_name(name).unwrap().read_to_end(&mut file).unwrap();
+            assert_eq!(file, samples::jpeg(), "{name}");
+        }
+        assert_eq!(archive.len(), 4);
         let _ = fs::remove_dir_all(&dir);
     }
 

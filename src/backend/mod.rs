@@ -16,6 +16,7 @@ pub mod downloads;
 pub mod events;
 pub mod export;
 pub mod media_cache;
+pub mod notifications;
 pub mod relay;
 pub mod scheduler;
 pub mod settings_store;
@@ -25,6 +26,7 @@ pub mod tray;
 pub mod updater;
 pub mod voice_player;
 pub mod windows_hello;
+pub mod work;
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -69,6 +71,10 @@ pub enum BackendEvent {
     CallCameraFailed(String),
     TrayAction(tray::TrayCommand),
     Toast(String),
+    /// A notification was clicked, about `chat` unless that is hidden.
+    NotificationClicked {
+        chat: Option<ThreadRef>,
+    },
     /// Daemon asked this GUI window to raise/focus itself (optionally waking an incoming call).
     ActivateWindow {
         wake_call_id: Option<String>,
@@ -114,6 +120,7 @@ pub struct DesktopBackend {
     pub voice_player: Arc<voice_player::VoicePlayer>,
     pub media_cache: Arc<media_cache::MediaCache>,
     pub downloads: Arc<downloads::Downloads>,
+    pub work: work::WorkInHand,
     daemon: Option<Arc<daemon_client::DaemonClient>>,
     http_client: reqwest::Client,
     event_tx: broadcast::Sender<BackendEvent>,
@@ -195,6 +202,7 @@ impl DesktopBackend {
             voice_player,
             media_cache,
             downloads,
+            work: Default::default(),
             daemon: Some(client),
             http_client,
             event_tx,
@@ -240,6 +248,7 @@ impl DesktopBackend {
             voice_player,
             media_cache,
             downloads,
+            work: Default::default(),
             daemon: None,
             http_client,
             event_tx,
@@ -337,6 +346,7 @@ impl DesktopBackend {
         path_and_query: &str,
         body: Option<Value>,
     ) -> Result<(u16, Vec<u8>), String> {
+        let _work = (method != "GET").then(|| self.work.begin());
         if let Some(daemon) = &self.daemon {
             return daemon.request_raw(method, path_and_query, body).await;
         }
@@ -405,13 +415,14 @@ impl DesktopBackend {
         content_type: &str,
         file_path: &Path,
     ) -> Result<Value, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             return daemon
                 .upload_local_file(path_and_query, content_type, file_path)
                 .await;
         }
         let effective_path =
-            maybe_append_image_dimensions(path_and_query, content_type, file_path);
+            maybe_append_image_dimensions(path_and_query, content_type, file_path).await;
 
         let (status, bytes) = if server.on_device {
             if self.core.current().is_none() {
@@ -535,6 +546,19 @@ impl DesktopBackend {
         }
     }
 
+    /// Shows a notification. A click on it opens the window, on `chat` if there is one.
+    pub fn notify(&self, title: &str, body: &str, chat: Option<ThreadRef>) {
+        match &self.daemon {
+            // It is still there for the click when this window's process is not.
+            Some(daemon) => daemon.send_gui_push(daemon_ipc::GuiPush::Notify {
+                title: title.to_string(),
+                body: body.to_string(),
+                chat,
+            }),
+            None => notifications::show(title, body, chat, &self.event_tx),
+        }
+    }
+
     /// Notifies the daemon whether a native voice/video call is active in this GUI process.
     pub fn set_call_active(&self, active: bool) {
         if let Some(daemon) = &self.daemon {
@@ -619,6 +643,7 @@ impl DesktopBackend {
 
     /// Adds a scheduled message and returns the updated scheduled list.
     pub async fn scheduled_add_async(&self, item: Value) -> Result<Value, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             daemon.scheduled_add(item).await?;
             return daemon.scheduled_list().await;
@@ -629,6 +654,7 @@ impl DesktopBackend {
 
     /// Removes a scheduled message and returns the updated scheduled list.
     pub async fn scheduled_remove_async(&self, id: &str) -> Result<Value, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             daemon.scheduled_remove(id).await?;
             return daemon.scheduled_list().await;
@@ -647,6 +673,7 @@ impl DesktopBackend {
 
     /// Adds a reminder and returns the updated reminders list.
     pub async fn reminders_add_async(&self, item: Value) -> Result<Value, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             daemon.reminders_add(item).await?;
             return daemon.reminders_list().await;
@@ -657,6 +684,7 @@ impl DesktopBackend {
 
     /// Removes a reminder and returns the updated reminders list.
     pub async fn reminders_remove_async(&self, id: &str) -> Result<Value, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             daemon.reminders_remove(id).await?;
             return daemon.reminders_list().await;
@@ -682,6 +710,7 @@ impl DesktopBackend {
         custom_url: Option<String>,
         regenerate_token: Option<bool>,
     ) -> Result<relay::RelayStatusDto, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             return daemon
                 .relay_configure(enabled, host, port, custom_url, regenerate_token)
@@ -706,6 +735,7 @@ impl DesktopBackend {
         password: String,
         dest_path: std::path::PathBuf,
     ) -> Result<String, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             return daemon.export_backup(&password, &dest_path).await;
         }
@@ -721,6 +751,7 @@ impl DesktopBackend {
         password: String,
         src_path: std::path::PathBuf,
     ) -> Result<(), String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             return daemon.restore_backup(&password, &src_path).await;
         }
@@ -744,6 +775,7 @@ impl DesktopBackend {
         format: String,
         dest_path: std::path::PathBuf,
     ) -> Result<String, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             return daemon
                 .export_chat(&kind, &id, &thread_name, &format, &dest_path)
@@ -831,15 +863,17 @@ pub(crate) fn apply_xdg_autostart(
         .map_err(|e| format!("Failed to write autostart entry {}: {e}", path.display()))
 }
 
-/// Builds the XDG `.desktop` autostart entry, quoting `Exec` per the Desktop Entry spec.
+/// Builds the XDG `.desktop` autostart entry, quoting `Exec` per the Desktop Entry spec: a character
+/// is escaped inside the quotes with a backslash, and every backslash in the file with another one.
 pub fn format_xdg_autostart_entry(exe: &Path, start_minimized: bool) -> String {
     let raw = exe.display().to_string();
     let mut quoted = String::with_capacity(raw.len() + 2);
     quoted.push('"');
     for ch in raw.chars() {
         match ch {
-            '"' | '`' | '$' | '\\' => {
-                quoted.push('\\');
+            '\\' => quoted.push_str(r"\\\\"),
+            '"' | '`' | '$' => {
+                quoted.push_str(r"\\");
                 quoted.push(ch);
             }
             '%' => quoted.push_str("%%"),
@@ -920,7 +954,7 @@ pub fn format_autostart_command(exe_path: &Path, start_minimized: bool) -> Strin
     }
 }
 
-pub(crate) fn maybe_append_image_dimensions(
+pub(crate) async fn maybe_append_image_dimensions(
     path_and_query: &str,
     content_type: &str,
     file_path: &Path,
@@ -934,7 +968,13 @@ pub(crate) fn maybe_append_image_dimensions(
         && !path_and_query.contains("width=")
         && !path_and_query.contains("height=")
     {
-        if let Some((w, h)) = crate::utils::read_image_dimensions_from_file(file_path) {
+        let file_path = file_path.to_path_buf();
+        let read_size = move || {
+            // What can't be decoded here may still be a photo to Zalo.
+            crate::image_file::shown_size(&file_path)
+                .or_else(|| crate::utils::read_image_dimensions_from_file(&file_path))
+        };
+        if let Ok(Some((w, h))) = tokio::task::spawn_blocking(read_size).await {
             let sep = if path_and_query.contains('?') { '&' } else { '?' };
             return format!("{path_and_query}{sep}width={w}&height={h}");
         }
@@ -995,8 +1035,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn maybe_append_image_dimensions_appends_only_when_appropriate() {
+    #[tokio::test]
+    async fn maybe_append_image_dimensions_appends_only_when_appropriate() {
         let dir = temp_dir("zalo-upload-dims");
         let png_path = dir.join("sample.png");
         let mut png = Vec::new();
@@ -1014,7 +1054,8 @@ mod tests {
                 "/api/threads/user/123/attachments?name=sample.png",
                 "image/png",
                 &png_path
-            ),
+            )
+            .await,
             "/api/threads/user/123/attachments?name=sample.png&width=640&height=480"
         );
         // Without query string
@@ -1023,7 +1064,8 @@ mod tests {
                 "/api/threads/user/123/attachments",
                 "image/png",
                 &png_path
-            ),
+            )
+            .await,
             "/api/threads/user/123/attachments?width=640&height=480"
         );
         // Already has width/height -> unchanged
@@ -1032,7 +1074,8 @@ mod tests {
                 "/api/threads/user/123/attachments?width=10&height=20",
                 "image/png",
                 &png_path
-            ),
+            )
+            .await,
             "/api/threads/user/123/attachments?width=10&height=20"
         );
         // Non-image content-type -> unchanged
@@ -1041,12 +1084,13 @@ mod tests {
                 "/api/threads/user/123/attachments?name=sample.png",
                 "application/octet-stream",
                 &png_path
-            ),
+            )
+            .await,
             "/api/threads/user/123/attachments?name=sample.png"
         );
         // Non-attachments endpoint -> unchanged
         assert_eq!(
-            maybe_append_image_dimensions("/api/profile/avatar", "image/png", &png_path),
+            maybe_append_image_dimensions("/api/profile/avatar", "image/png", &png_path).await,
             "/api/profile/avatar"
         );
 
@@ -1139,13 +1183,13 @@ mod tests {
     fn xdg_autostart_entry_quotes_exec_and_toggles_file() {
         let exe = Path::new("/opt/My Apps/zalo$1%x");
         let entry = format_xdg_autostart_entry(exe, true);
-        assert!(entry.contains("Exec=\"/opt/My Apps/zalo\\$1%%x\" --minimized\n"), "{entry}");
+        assert!(entry.contains(r#"Exec="/opt/My Apps/zalo\\$1%%x" --minimized"#), "{entry}");
         assert!(entry.starts_with("[Desktop Entry]\n"));
 
         let dir = temp_dir("zalo-xdg-autostart");
         apply_xdg_autostart(&dir, exe, true, false).unwrap();
         let written = std::fs::read_to_string(dir.join(XDG_AUTOSTART_FILE)).unwrap();
-        assert!(written.contains("Exec=\"/opt/My Apps/zalo\\$1%%x\"\n"), "{written}");
+        assert!(written.contains("Exec=\"/opt/My Apps/zalo\\\\$1%%x\"\n"), "{written}");
         apply_xdg_autostart(&dir, exe, false, false).unwrap();
         assert!(!dir.join(XDG_AUTOSTART_FILE).exists());
         apply_xdg_autostart(&dir, exe, false, false).unwrap();

@@ -4,8 +4,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::utils::now_ms;
+use crate::utils::{fold_for_search, now_ms};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,6 +67,12 @@ impl ThreadRef {
 
     pub fn key(&self) -> String {
         format!("{}:{}", self.kind, self.id)
+    }
+
+    /// The chat with this [`Self::key`].
+    pub fn from_key(key: &str) -> Option<Self> {
+        let (kind, id) = key.split_once(':')?;
+        Some(Self::new(kind, id))
     }
 }
 
@@ -292,6 +299,39 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    /// Which call this is the record of. `is_self`: the user sent it.
+    pub fn call_label(&self, is_self: bool) -> &'static str {
+        let call = self.call.clone().unwrap_or_default();
+        match (call.video, call.missed, call.outgoing || is_self) {
+            (true, true, _) => "Missed video call",
+            (false, true, _) => "Missed voice call",
+            (true, false, true) => "Outgoing video call",
+            (false, false, true) => "Outgoing voice call",
+            (true, false, false) => "Incoming video call",
+            (false, false, false) => "Incoming voice call",
+        }
+    }
+
+    /// Stands for the attachment where that isn't shown: in the chat list, in a notification.
+    /// `is_self`: the user sent it.
+    pub fn label(&self, is_self: bool) -> String {
+        let title = self.title.as_deref().map(str::trim).filter(|title| !title.is_empty());
+        match self.kind.as_deref() {
+            Some("photo") => "📷 Photo".to_string(),
+            Some("video") => "🎬 Video".to_string(),
+            Some("gif") => "GIF".to_string(),
+            Some("sticker") => "Sticker".to_string(),
+            Some("voice") => "🎤 Voice message".to_string(),
+            Some("call") => format!("📞 {}", self.call_label(is_self)),
+            Some("poll") => format!("📊 {}", title.unwrap_or("Poll")),
+            Some("contact") => format!("👤 {}", title.unwrap_or("Contact")),
+            Some("location") => format!("📍 {}", title.unwrap_or("Location")),
+            Some("link" | "embed") => format!("🔗 {}", title.unwrap_or("Link")),
+            Some("file") => format!("📎 {}", title.unwrap_or("File")),
+            _ => format!("📎 {}", title.unwrap_or("Attachment")),
+        }
+    }
+
     pub fn remote_thumb(&self) -> Option<&str> {
         self.thumb
             .as_deref()
@@ -304,14 +344,27 @@ impl Attachment {
             .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
     }
 
-    pub fn display_image_url(&self) -> Option<&str> {
+    /// The links its picture can be had from, starting with the one to draw in a chat.
+    fn picture_links(&self) -> [Option<&str>; 2] {
+        let preview = self.remote_thumb();
+        let file = self.remote_href().filter(|_| self.clip_url().is_none());
         match self.kind.as_deref() {
-            Some("sticker") => self.remote_thumb(),
-            Some("photo" | "gif" | "video") => self
-                .remote_thumb()
-                .or_else(|| self.remote_href().filter(|_| self.clip_url().is_none())),
-            _ => None,
+            Some("sticker") => [preview, None],
+            // The preview of a GIF stands still.
+            Some("gif") => [file, preview],
+            Some("photo" | "video") => [preview, file],
+            _ => [None, None],
         }
+    }
+
+    pub fn display_image_url(&self) -> Option<&str> {
+        self.picture_links().into_iter().flatten().next()
+    }
+
+    /// Another link to the picture at `url`, if that is one of its links.
+    pub fn other_picture_url(&self, url: &str) -> Option<&str> {
+        let links = self.picture_links();
+        links.contains(&Some(url)).then(|| links.into_iter().flatten().find(|link| *link != url))?
     }
 
     /// The file behind a video, or behind a GIF that Zalo delivers as one. It takes a video player:
@@ -403,10 +456,13 @@ impl ReactionSummary {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub cli_msg_id: String,
+    #[serde(default)]
     pub thread_id: String,
+    #[serde(default)]
     pub thread_kind: String,
     #[serde(default)]
     pub from_id: String,
@@ -445,6 +501,16 @@ pub struct ChatMessage {
 }
 
 impl ChatMessage {
+    /// The message that the core sent as `value`. At least its text, if there is something in it
+    /// that this app doesn't know.
+    pub fn from_core(value: &Value) -> Self {
+        Self::deserialize(value).unwrap_or_else(|_| Self {
+            text: value.get("text").and_then(Value::as_str).unwrap_or_default().to_string(),
+            recalled: value.get("recalled").and_then(Value::as_bool).unwrap_or_default(),
+            ..Default::default()
+        })
+    }
+
     pub fn thread_key(&self) -> String {
         format!("{}:{}", self.thread_kind, self.thread_id)
     }
@@ -473,8 +539,172 @@ impl ChatMessage {
 
     /// Whether a double-click may react to it. One still being sent has no id to react to.
     pub fn takes_reactions(&self) -> bool {
-        let is_call = self.attachment.as_ref().is_some_and(|a| a.kind.as_deref() == Some("call"));
-        !self.recalled && !is_call && !self.id.starts_with("pending-")
+        !self.recalled && !self.is_call() && !self.id.starts_with("pending-")
+    }
+
+    fn is_call(&self) -> bool {
+        self.attachment.as_ref().is_some_and(|a| a.kind.as_deref() == Some("call"))
+    }
+
+    /// What Zalo itself says in the chat. It comes as a message of somebody in there, but nobody
+    /// wrote it.
+    pub fn notice(&self) -> Option<String> {
+        if self.recalled || self.is_call() {
+            return None;
+        }
+        let poll = self.attachment.as_ref().and_then(|a| a.poll.as_ref());
+        if let Some(poll) = poll.filter(|poll| poll.event.is_some()) {
+            // Somebody voted, or closed it. The poll itself is further up.
+            let who = if self.is_self { "You" } else { self.from_name.trim() };
+            return Some(match (who, one_line(&poll.question).as_str()) {
+                ("", "") => "Poll updated".to_string(),
+                ("", question) => format!("Poll updated: {question}"),
+                (who, "") => format!("{who} updated a poll"),
+                (who, question) => format!("{who} updated the poll: {question}"),
+            });
+        }
+        if self.msg_type == "chat.call.feedback" {
+            return Some("Call audio issue?".to_string());
+        }
+        let from_zalo = matches!(self.msg_type.as_str(), "chat.system" | "chat.notice" | "group.event");
+        if !from_zalo && self.text.len() > 200 {
+            return None;
+        }
+        let text = one_line(&self.text);
+        let known = zalo_notice_in_english(&text, from_zalo);
+        known.or_else(|| (from_zalo && !text.is_empty()).then_some(text))
+    }
+
+    /// Stands for the message where that isn't shown itself: in a notification, as a quote.
+    pub fn in_words(&self) -> String {
+        if self.recalled {
+            return "Message recalled".to_string();
+        }
+        if let Some(notice) = self.notice() {
+            return notice;
+        }
+        let attachment = self.attachment.as_ref();
+        match (shown_text(self), attachment.and_then(|att| att.kind.as_deref())) {
+            (Some(caption), Some("photo")) => format!("📷 {caption}"),
+            (Some(caption), Some("video")) => format!("🎬 {caption}"),
+            (Some(text), _) => text,
+            (None, _) => attachment.map(|att| att.label(self.is_self)).unwrap_or_default(),
+        }
+    }
+
+    /// [`Self::in_words`] in one line, as the chat list shows it.
+    pub fn preview(&self) -> String {
+        one_line(&self.in_words())
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What Zalo writes into a chat by itself, in English. `from_zalo`: nobody else can have written it.
+fn zalo_notice_in_english(text: &str, from_zalo: bool) -> Option<String> {
+    let name = |name: &str| name.trim().to_string();
+    if from_zalo {
+        if let Some(who) = text.strip_suffix(" đã tham gia nhóm") {
+            return Some(format!("{} joined the group", name(who)));
+        }
+        if let Some(who) = text.strip_suffix(" đã rời khỏi nhóm").filter(|who| fold_for_search(who) != "ban") {
+            return Some(format!("{} left the group", name(who)));
+        }
+    }
+    if let Some(who) = text.strip_prefix("Bạn vừa kết bạn với ").filter(|who| !who.ends_with('?')) {
+        return Some(format!("You are now connected with {}", name(who)));
+    }
+    let english = match fold_for_search(text).as_str() {
+        "am thanh cuoc goi co van de" | "am thanh cuoc goi co van de?" => "Call audio issue?",
+        "dang nhap zalo tren may tinh thanh cong" => "Logged in to Zalo on PC",
+        "ban tro thanh thanh vien cua cong dong" => "You joined the community",
+        "cac ban da tro thanh ban be" | "cac ban da ket ban tren zalo" => "You are now connected on Zalo",
+        "ban da roi khoi nhom" => "You left the group",
+        _ => return None,
+    };
+    Some(english.to_string())
+}
+
+/// Returns the user-authored caption for a frameless photo/GIF/video message, stripping synthetic
+/// `zalo-server` placeholders like `"[Photo]"`, `"[Video]"`, `"[GIF]"`, or local device URIs.
+pub fn effective_media_caption(msg: &ChatMessage) -> Option<String> {
+    if let Some(clean) = zalo_server::types::sanitize_caption(&msg.text) {
+        if !clean.starts_with("[Photo] ")
+            && !clean.starts_with("[Video] ")
+            && !clean.starts_with("[GIF] ")
+        {
+            return Some(clean);
+        }
+    }
+    msg.attachment
+        .as_ref()
+        .filter(|a| matches!(a.kind.as_deref(), Some("photo" | "gif" | "video")))
+        .and_then(|a| a.title.as_deref())
+        .and_then(zalo_server::types::sanitize_caption)
+}
+
+/// Returns the body text to render below a regular (non-frameless) attachment card, suppressing
+/// synthetic `zalo-server` preview labels (`"[Voice message]"`, `"[File]"`, `"[Poll] ..."`,
+/// `"[Link] ..."`, `"[Call] ..."`, etc.) when the rich card itself is already displayed.
+pub fn effective_attachment_body_text(msg: &ChatMessage) -> Option<String> {
+    let trimmed = msg.text.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Some(att) = msg.attachment.as_ref() else {
+        return Some(trimmed.to_string());
+    };
+    let kind = att.kind.as_deref().unwrap_or("");
+    let is_rich_card = matches!(
+        kind,
+        "photo"
+            | "gif"
+            | "video"
+            | "sticker"
+            | "voice"
+            | "file"
+            | "link"
+            | "embed"
+            | "contact"
+            | "location"
+            | "call"
+            | "poll"
+    );
+    if !is_rich_card {
+        return Some(trimmed.to_string());
+    }
+    let clean = zalo_server::types::sanitize_caption(trimmed)?;
+    let synthetic_prefix = match kind {
+        "poll" => clean.starts_with("[Poll] "),
+        "link" | "embed" => clean.starts_with("[Link] "),
+        "file" => clean.starts_with("[File] "),
+        "call" => clean.starts_with("[Call] "),
+        "voice" => clean.starts_with("[Voice"),
+        "location" => clean.starts_with("[Location] "),
+        "contact" => clean.starts_with("[Contact] "),
+        "photo" => clean.starts_with("[Photo] "),
+        "video" => clean.starts_with("[Video] "),
+        "gif" => clean.starts_with("[GIF] "),
+        _ => false,
+    };
+    if synthetic_prefix {
+        return None;
+    }
+    if att.title.as_deref().is_some_and(|t| t.trim() == clean)
+        || att.href.as_deref().is_some_and(|h| h.trim() == clean)
+    {
+        return None;
+    }
+    Some(clean)
+}
+
+/// The text that the bubble of `msg` shows, next to what is attached.
+pub fn shown_text(msg: &ChatMessage) -> Option<String> {
+    match msg.attachment.as_ref().and_then(|a| a.kind.as_deref()) {
+        Some("photo" | "gif" | "video") => effective_media_caption(msg),
+        _ => effective_attachment_body_text(msg),
     }
 }
 
@@ -1112,6 +1342,12 @@ pub struct DesktopSettings {
     pub chat_accents: HashMap<String, ChatAccent>,
     #[serde(default)]
     pub drafts: HashMap<String, String>,
+    /// Who was picked to be mentioned in them, as `(uid, name)`.
+    #[serde(default)]
+    pub draft_mentions: HashMap<String, Vec<(String, String)>>,
+    /// How long the messages sent to a chat are to stay there, in ms, where they are to disappear.
+    #[serde(default)]
+    pub message_timers: HashMap<String, u64>,
     #[serde(default)]
     pub hidden_chats: HashSet<String>,
     /// The user knows that the chats they hid in Zalo aren't hidden here.
@@ -1186,8 +1422,12 @@ pub struct DesktopSettings {
     pub quiet_end_min: u32,
     #[serde(default)]
     pub vip_chats: HashSet<String>,
+    /// Ids of the people blocked from here. The core can't tell who is.
+    #[serde(default)]
+    pub blocked_users: HashSet<String>,
     #[serde(default)]
     pub message_requests_enabled: bool,
+    /// Chats that are no message requests: the user wrote in them, or moved them to the main list.
     #[serde(default)]
     pub moved_to_main: HashSet<String>,
     #[serde(default)]
@@ -1250,6 +1490,8 @@ impl Default for DesktopSettings {
             appearance: AppearanceSettings::default(),
             chat_accents: HashMap::new(),
             drafts: HashMap::new(),
+            draft_mentions: HashMap::new(),
+            message_timers: HashMap::new(),
             hidden_chats: HashSet::new(),
             hidden_chats_notice_read: false,
             hide_official_accounts: false,
@@ -1284,6 +1526,7 @@ impl Default for DesktopSettings {
             quiet_start_min: 22 * 60,
             quiet_end_min: 7 * 60,
             vip_chats: HashSet::new(),
+            blocked_users: HashSet::new(),
             message_requests_enabled: false,
             moved_to_main: HashSet::new(),
             sticker_extras_enabled: false,
@@ -1348,6 +1591,20 @@ pub const MUTE_OPTIONS: [(&str, Option<&str>); 5] = [
     ("Until I turn it back on", Some("forever")),
     ("Unmute", None),
 ];
+
+/// How long the messages sent to a chat can be made to stay there: in words, and in ms.
+pub const MESSAGE_TIMERS: [(&str, u64); 5] = [
+    ("1 minute", 60_000),
+    ("1 hour", 3_600_000),
+    ("1 day", 86_400_000),
+    ("7 days", 604_800_000),
+    ("30 days", 2_592_000_000),
+];
+
+/// One of [`MESSAGE_TIMERS`] in words.
+pub fn message_timer_label(ms: u64) -> &'static str {
+    MESSAGE_TIMERS.iter().find(|(_, timer)| *timer == ms).map_or("a while", |(label, _)| label)
+}
 
 /// Whether `key` names one of Zalo's own reactions, as opposed to typed text or an emoji.
 pub fn is_standard_reaction(key: &str) -> bool {
@@ -1579,6 +1836,22 @@ mod core_contract_tests {
     }
 
     #[test]
+    fn a_picture_can_be_had_from_two_links() {
+        let [small, big] = ["https://p.example/small", "https://p.example/big.gif"];
+        // A photo is drawn from its preview. That of a GIF stands still.
+        for (kind, first, other) in [("photo", small, big), ("gif", big, small)] {
+            let picture = Attachment { thumb: Some(small.into()), ..attachment(kind, big) };
+            assert_eq!(picture.display_image_url(), Some(first), "{kind}");
+            assert_eq!(picture.other_picture_url(first), Some(other), "{kind}");
+            assert_eq!(picture.other_picture_url(other), Some(first), "{kind}");
+            assert_eq!(picture.other_picture_url("https://p.example/another"), None);
+        }
+        let clip = Attachment { thumb: Some(small.into()), ..attachment("video", big) };
+        assert_eq!((clip.display_image_url(), clip.other_picture_url(small)), (Some(small), None));
+        assert_eq!(attachment("photo", big).other_picture_url(big), None);
+    }
+
+    #[test]
     fn a_recalled_message_shows_what_the_core_kept_of_it() {
         let recalled = json!({
             "id": "m1", "threadId": "1", "threadKind": "user", "fromId": "1", "ts": 1,
@@ -1611,5 +1884,96 @@ mod core_contract_tests {
 
         poll.results_hidden = true;
         assert_eq!((poll.votes_label().as_str(), poll.share(&poll.options[0])), ("Vote to see results", 0.0));
+    }
+
+    #[test]
+    fn what_zalo_itself_says_is_told_from_what_people_write() {
+        let notice = |msg_type: &str, text: &str| {
+            let message = ChatMessage { msg_type: msg_type.into(), text: text.into(), ..Default::default() };
+            message.notice()
+        };
+        for (msg_type, text, english) in [
+            ("chat.call.feedback", "", "Call audio issue?"),
+            ("webchat", "  Âm   thanh cuộc gọi có vấn đề?  ", "Call audio issue?"),
+            ("webchat", "Đăng nhập Zalo trên máy tính thành công", "Logged in to Zalo on PC"),
+            ("webchat", "Bạn trở thành thành viên của cộng đồng", "You joined the community"),
+            ("webchat", "Các bạn đã trở thành bạn bè", "You are now connected on Zalo"),
+            ("webchat", "Bạn đã rời khỏi nhóm", "You left the group"),
+            ("webchat", "Bạn vừa kết bạn với   Minh ", "You are now connected with Minh"),
+            ("chat.system", "An đã tham gia nhóm", "An joined the group"),
+            ("group.event", "Bình đã rời khỏi nhóm", "Bình left the group"),
+            ("group.event", "Bạn đã rời khỏi nhóm", "You left the group"),
+            ("chat.notice", " Server\nnotice ", "Server notice"),
+        ] {
+            assert_eq!(notice(msg_type, text).as_deref(), Some(english), "{msg_type}: {text}");
+        }
+        for (msg_type, text) in [
+            ("webchat", ""),
+            ("chat.system", "   "),
+            ("webchat", "Hello there!"),
+            ("webchat", "Bạn ơi tối nay rảnh không qua nhà mình chơi nhé"),
+            ("webchat", "Bạn vừa kết bạn với ai thế?"),
+            ("webchat", "Hôm qua An đã rời khỏi nhóm"),
+            ("webchat", "Âm thanh cuộc gọi có vấn đề, gọi lại nhé"),
+            ("chat.photo", "[Photo]"),
+            ("chat.list.action", "Xác nhận đơn hàng"),
+        ] {
+            assert_eq!(notice(msg_type, text), None, "{msg_type}: {text}");
+        }
+
+        let feedback = || ChatMessage { msg_type: "chat.call.feedback".into(), ..Default::default() };
+        assert_eq!(ChatMessage { recalled: true, ..feedback() }.notice(), None);
+        let call = Some(Attachment { kind: Some("call".into()), ..Default::default() });
+        assert_eq!(ChatMessage { attachment: call, ..feedback() }.notice(), None);
+    }
+
+    #[test]
+    fn a_vote_is_a_notice_and_the_poll_is_not() {
+        let poll = |event: Option<&str>, is_self: bool, from: &str| {
+            let message = json!({
+                "isSelf": is_self, "fromName": from, "text": "[Poll] Lunch   where?",
+                "attachment": { "kind": "poll", "title": "Lunch where?",
+                                "poll": { "pollId": 7, "question": " Lunch   where? ", "event": event } },
+            });
+            read::<ChatMessage>(message)
+        };
+        assert_eq!(poll(Some("vote"), true, "Me").preview(), "You updated the poll: Lunch where?");
+        assert_eq!(poll(Some("vote"), false, "An").preview(), "An updated the poll: Lunch where?");
+        assert_eq!(poll(Some("close"), false, "").preview(), "Poll updated: Lunch where?");
+        assert_eq!(poll(None, false, "An").notice(), None);
+        assert_eq!(poll(None, false, "An").preview(), "📊 Lunch where?");
+    }
+
+    #[test]
+    fn what_is_attached_has_a_name_in_the_chat_list() {
+        let preview = |text: &str, attachment: Value| {
+            read::<ChatMessage>(json!({ "text": text, "attachment": attachment })).preview()
+        };
+        for (text, attachment, shown) in [
+            ("[Photo]", json!({ "kind": "photo" }), "📷 Photo"),
+            ("[Photo]", json!({ "kind": "photo", "title": "At the\nlake" }), "📷 At the lake"),
+            ("[Video]", json!({ "kind": "video" }), "🎬 Video"),
+            ("[Sticker]", json!({ "kind": "sticker" }), "Sticker"),
+            ("[Voice message]", json!({ "kind": "voice" }), "🎤 Voice message"),
+            ("[File] a.pdf", json!({ "kind": "file", "title": "a.pdf" }), "📎 a.pdf"),
+            ("[Location]", json!({ "kind": "location" }), "📍 Location"),
+            ("[Contact]", json!({ "kind": "contact" }), "👤 Contact"),
+            ("[Link] News", json!({ "kind": "link", "title": "News" }), "🔗 News"),
+            ("Look at https://a.example", json!({ "kind": "link", "title": "News" }), "Look at https://a.example"),
+            ("[Missed video call]", json!({ "kind": "call", "call": { "video": true, "missed": true } }), "📞 Missed video call"),
+            ("[Drawing]", json!({ "kind": "other" }), "[Drawing]"),
+            ("Hi\nthere", Value::Null, "Hi there"),
+            ("", Value::Null, ""),
+        ] {
+            assert_eq!(preview(text, attachment), shown);
+        }
+    }
+
+    #[test]
+    fn the_text_of_a_message_survives_what_this_app_does_not_know() {
+        let message = ChatMessage::from_core(&json!({ "id": "1", "text": "Hi", "reactions": "new kind", "ts": 1 }));
+        assert_eq!(message.preview(), "Hi");
+        let message = ChatMessage::from_core(&json!({ "text": "Gone", "reactions": 1, "recalled": true }));
+        assert_eq!(message.preview(), "Message recalled");
     }
 }
