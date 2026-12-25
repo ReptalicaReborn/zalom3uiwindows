@@ -38,7 +38,7 @@ use crate::backend::scheduler::SchedulerStore;
 use crate::backend::settings_store::{atomic_write_bytes, SettingsStore};
 use crate::backend::{
     apply_autostart, backup, compute_storage_breakdown, export,
-    maybe_append_image_dimensions, BackendEvent, StorageBreakdown,
+    maybe_append_image_dimensions, notifications, BackendEvent, StorageBreakdown,
 };
 use crate::models::{ConcealedChats, DesktopSettings, ServerSettings, ThreadRef};
 use crate::utils::now_ms;
@@ -143,6 +143,12 @@ pub enum GuiPush {
     },
     CallActive {
         active: bool,
+    },
+    /// Something to tell the user, whose window is closed. A click opens it, on `chat` if there is one.
+    Notify {
+        title: String,
+        body: String,
+        chat: Option<ThreadRef>,
     },
     /// The window is closing for good.
     Leaving,
@@ -861,6 +867,9 @@ fn handle_gui_push(state: &DaemonIpcState, connection: u64, msg: GuiPush) {
         }
         GuiPush::CallActive { active } => {
             state.has_active_call.store(active, Ordering::Release);
+        }
+        GuiPush::Notify { title, body, chat } => {
+            notifications::show(&title, &body, chat, &state.event_tx);
         }
     }
 }

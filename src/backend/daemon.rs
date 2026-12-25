@@ -687,7 +687,8 @@ pub fn run_daemon_main(root_dir: Option<PathBuf>) -> Result<(), String> {
         spawn_exit_watchdog(Duration::from_secs(10));
         if ipc_state_sup.attached_gui_pid().is_some() {
             ipc_state_sup.push_to_gui(DaemonPush::Quit);
-            for _ in 0..25 {
+            // It may wait a moment for what it is still sending.
+            for _ in 0..40 {
                 if ipc_state_sup.attached_gui_pid().is_none() {
                     break;
                 }

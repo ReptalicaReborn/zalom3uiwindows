@@ -38,6 +38,9 @@ const TRAY_QUIT_DEADLINE: Duration = Duration::from_secs(10);
 /// Force-ends the process after `delay` if it is still running by then, so a stuck shutdown
 /// can never leave a windowless `zalom3ui-windows.exe` behind.
 pub fn spawn_exit_watchdog(delay: Duration) {
+    if cfg!(test) {
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("zalo-exit-watchdog".to_string())
         .spawn(move || {

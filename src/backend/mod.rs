@@ -26,6 +26,7 @@ pub mod tray;
 pub mod updater;
 pub mod voice_player;
 pub mod windows_hello;
+pub mod work;
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -119,6 +120,7 @@ pub struct DesktopBackend {
     pub voice_player: Arc<voice_player::VoicePlayer>,
     pub media_cache: Arc<media_cache::MediaCache>,
     pub downloads: Arc<downloads::Downloads>,
+    pub work: work::WorkInHand,
     daemon: Option<Arc<daemon_client::DaemonClient>>,
     http_client: reqwest::Client,
     event_tx: broadcast::Sender<BackendEvent>,
@@ -200,6 +202,7 @@ impl DesktopBackend {
             voice_player,
             media_cache,
             downloads,
+            work: Default::default(),
             daemon: Some(client),
             http_client,
             event_tx,
@@ -245,6 +248,7 @@ impl DesktopBackend {
             voice_player,
             media_cache,
             downloads,
+            work: Default::default(),
             daemon: None,
             http_client,
             event_tx,
@@ -342,6 +346,7 @@ impl DesktopBackend {
         path_and_query: &str,
         body: Option<Value>,
     ) -> Result<(u16, Vec<u8>), String> {
+        let _work = (method != "GET").then(|| self.work.begin());
         if let Some(daemon) = &self.daemon {
             return daemon.request_raw(method, path_and_query, body).await;
         }
@@ -410,6 +415,7 @@ impl DesktopBackend {
         content_type: &str,
         file_path: &Path,
     ) -> Result<Value, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             return daemon
                 .upload_local_file(path_and_query, content_type, file_path)
@@ -540,6 +546,19 @@ impl DesktopBackend {
         }
     }
 
+    /// Shows a notification. A click on it opens the window, on `chat` if there is one.
+    pub fn notify(&self, title: &str, body: &str, chat: Option<ThreadRef>) {
+        match &self.daemon {
+            // It is still there for the click when this window's process is not.
+            Some(daemon) => daemon.send_gui_push(daemon_ipc::GuiPush::Notify {
+                title: title.to_string(),
+                body: body.to_string(),
+                chat,
+            }),
+            None => notifications::show(title, body, chat, &self.event_tx),
+        }
+    }
+
     /// Notifies the daemon whether a native voice/video call is active in this GUI process.
     pub fn set_call_active(&self, active: bool) {
         if let Some(daemon) = &self.daemon {
@@ -624,6 +643,7 @@ impl DesktopBackend {
 
     /// Adds a scheduled message and returns the updated scheduled list.
     pub async fn scheduled_add_async(&self, item: Value) -> Result<Value, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             daemon.scheduled_add(item).await?;
             return daemon.scheduled_list().await;
@@ -634,6 +654,7 @@ impl DesktopBackend {
 
     /// Removes a scheduled message and returns the updated scheduled list.
     pub async fn scheduled_remove_async(&self, id: &str) -> Result<Value, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             daemon.scheduled_remove(id).await?;
             return daemon.scheduled_list().await;
@@ -652,6 +673,7 @@ impl DesktopBackend {
 
     /// Adds a reminder and returns the updated reminders list.
     pub async fn reminders_add_async(&self, item: Value) -> Result<Value, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             daemon.reminders_add(item).await?;
             return daemon.reminders_list().await;
@@ -662,6 +684,7 @@ impl DesktopBackend {
 
     /// Removes a reminder and returns the updated reminders list.
     pub async fn reminders_remove_async(&self, id: &str) -> Result<Value, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             daemon.reminders_remove(id).await?;
             return daemon.reminders_list().await;
@@ -687,6 +710,7 @@ impl DesktopBackend {
         custom_url: Option<String>,
         regenerate_token: Option<bool>,
     ) -> Result<relay::RelayStatusDto, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             return daemon
                 .relay_configure(enabled, host, port, custom_url, regenerate_token)
@@ -711,6 +735,7 @@ impl DesktopBackend {
         password: String,
         dest_path: std::path::PathBuf,
     ) -> Result<String, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             return daemon.export_backup(&password, &dest_path).await;
         }
@@ -726,6 +751,7 @@ impl DesktopBackend {
         password: String,
         src_path: std::path::PathBuf,
     ) -> Result<(), String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             return daemon.restore_backup(&password, &src_path).await;
         }
@@ -749,6 +775,7 @@ impl DesktopBackend {
         format: String,
         dest_path: std::path::PathBuf,
     ) -> Result<String, String> {
+        let _work = self.work.begin();
         if let Some(daemon) = &self.daemon {
             return daemon
                 .export_chat(&kind, &id, &thread_name, &format, &dest_path)

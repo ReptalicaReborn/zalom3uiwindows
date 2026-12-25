@@ -30,6 +30,8 @@ const MAX_SEARCH_HITS: usize = 25;
 const DOUBLE_CLICK_WAIT: Duration = Duration::from_millis(300);
 /// How often a history sync on screen is asked for its progress, besides what its events tell.
 const HISTORY_SYNC_CHECK: Duration = Duration::from_secs(3);
+/// How long quitting the app waits for what is still being sent. The daemon waits longer for us.
+const QUIT_WAITS_FOR_WORK: Duration = Duration::from_secs(2);
 
 /// Index displayed attachments once per conversation revision, even during an avatar burst.
 pub(super) type MediaUrls = Memo<(u64, String), Rc<HashSet<String>>>;
@@ -430,16 +432,56 @@ impl ZaloApp {
         self.toast = Some((msg.into(), now_ms() + 4_000));
     }
 
-    /// Exits only the GUI process in 2-process daemon mode (flushing drafts & lock state to the
-    /// daemon first), leaving the headless tray daemon running at < 15 MB Commit Size.
-    pub(crate) fn exit_gui_process(&mut self) -> Task<Message> {
-        self.backend.announce_leaving();
+    /// Says that something the user asked for didn't work. With the window closed, only a
+    /// notification reaches them, which opens it on `chat` if that is what it was about.
+    fn tell_failure(&mut self, what: String, chat: Option<&ThreadRef>) {
+        if self.hidden_to_tray {
+            let chat = chat.filter(|chat| !self.concealed.conceals(&chat.key())).cloned();
+            self.backend.notify("Zalỏ", &what, chat);
+        }
+        self.show_toast(what);
+    }
+
+    /// The window was closed: ends its process once nothing needs it any more.
+    fn leave_when_done(&mut self) -> Task<Message> {
+        if !self.leaving || !self.hidden_to_tray || self.active_call.is_some() {
+            return Task::none();
+        }
+        if !self.backend.work.is_empty() {
+            let work = self.backend.work.clone();
+            return Task::perform(async move { work.finished().await }, |()| Message::WorkFinished);
+        }
+        self.leaving = false;
+        self.leave()
+    }
+
+    /// Ends the process of a closed window, and the rest of the app too if it isn't to stay in the
+    /// tray.
+    fn leave(&mut self) -> Task<Message> {
+        if self.backend.is_daemon_mode() && self.settings.eco_tray_mode {
+            self.exit_gui_process()
+        } else {
+            self.quit_app()
+        }
+    }
+
+    /// Closes the window for good, and stops everything in it that can be heard.
+    fn close_down(&mut self) -> Task<Message> {
+        self.hidden_to_tray = true;
         self.window_focused = false;
         self.backend.voice_player.stop();
         self.backend.call_media.stop_call_media();
         self.cancel_voice_recording();
         self.backend.set_call_active(false);
         self.flush_drafts_if_dirty();
+        Task::effect(Effect::HideToTray)
+    }
+
+    /// Exits only the GUI process in 2-process daemon mode (flushing drafts & lock state to the
+    /// daemon first), leaving the headless tray daemon running at < 15 MB Commit Size.
+    pub(crate) fn exit_gui_process(&mut self) -> Task<Message> {
+        self.backend.announce_leaving();
+        let closed = self.close_down();
         let b = self.backend.clone();
         let outbox = self.settings_outbox.clone();
         // Closed before the daemon said whether the app is locked: it knows better than we do.
@@ -448,9 +490,10 @@ impl ZaloApp {
             ever_unlocked: !self.app_locked,
             last_activity_ms: self.last_activity_ms,
         });
-        spawn_exit_watchdog(Duration::from_secs(3));
-        Task::perform(
+        spawn_exit_watchdog(Duration::from_secs(5));
+        let exit = Task::perform(
             async move {
+                let _ = tokio::time::timeout(QUIT_WAITS_FOR_WORK, b.work.finished()).await;
                 let _ = tokio::time::timeout(Duration::from_millis(1200), outbox.send(&b)).await;
                 if let Some(lock_state) = lock_state {
                     let _ = tokio::time::timeout(
@@ -461,7 +504,8 @@ impl ZaloApp {
                 }
             },
             |_| Message::FinishQuit,
-        )
+        );
+        Task::batch([closed, exit])
     }
 
     /// Queries GitHub Releases. `auto` checks stay silent unless an update turns up.
@@ -508,31 +552,25 @@ impl ZaloApp {
         )
     }
 
-    /// Quits the app: stops call media, flushes and stops the core (or signals daemon Quit All in
-    /// 2-process mode), removes the tray icon, and quits GPUI's event loop directly.
+    /// Quits the app: closes the window, waits a moment for what is still being sent, and stops the
+    /// daemon with the core and the tray icon, or in 1-process mode those of our own.
     pub(crate) fn quit_app(&mut self) -> Task<Message> {
-        self.flush_drafts_if_dirty();
-        self.backend.voice_player.stop();
-        self.backend.call_media.stop_call_media();
-        self.cancel_voice_recording();
-        self.backend.set_call_active(false);
-        if self.backend.is_daemon_mode() {
-            let b = self.backend.clone();
-            let outbox = self.settings_outbox.clone();
-            spawn_exit_watchdog(Duration::from_secs(5));
-            return Task::perform(
-                async move {
+        let closed = self.close_down();
+        let b = self.backend.clone();
+        let outbox = self.settings_outbox.clone();
+        spawn_exit_watchdog(Duration::from_secs(8));
+        let quit = Task::perform(
+            async move {
+                let _ = tokio::time::timeout(QUIT_WAITS_FOR_WORK, b.work.finished()).await;
+                if b.is_daemon_mode() {
                     let _ = tokio::time::timeout(Duration::from_millis(1200), outbox.send(&b)).await;
                     let _ = tokio::time::timeout(Duration::from_secs(2), b.quit_daemon_async())
                         .await;
-                },
-                |_| Message::FinishQuit,
-            );
-        }
-        self.backend.stop_local_core_if_owned();
-        self._tray = None;
-        spawn_exit_watchdog(Duration::from_secs(5));
-        Task::effect(Effect::Quit)
+                }
+            },
+            |_| Message::FinishQuit,
+        );
+        Task::batch([closed, quit])
     }
 
     pub(crate) fn fetch_status_task(&self) -> Task<Message> {
@@ -1504,11 +1542,7 @@ impl ZaloApp {
         self.call_muted = false;
         self.call_camera_on = false;
         self.call_video_frame = None;
-        if self.exit_after_call && self.hidden_to_tray && self.backend.is_daemon_mode() {
-            self.exit_after_call = false;
-            return self.exit_gui_process();
-        }
-        Task::none()
+        self.leave_when_done()
     }
 
     /// A call comes in.
@@ -2150,34 +2184,28 @@ impl ZaloApp {
                 self.flush_drafts_if_dirty();
                 // Nothing on screen would show that the microphone is still on.
                 self.cancel_voice_recording();
-                if self.backend.is_daemon_mode() {
-                    if self.settings.eco_tray_mode {
-                        if self.active_call.is_some() {
-                            self.exit_after_call = true;
-                            self.hidden_to_tray = true;
-                            self.show_toast(
-                                "Call in progress — minimized; closing will resume after call ends.",
-                            );
-                            return Task::effect(Effect::HideToTray);
-                        }
-                        return self.exit_gui_process();
-                    }
-                    return self.quit_app();
+                // In 2-process mode the tray icon is the daemon's, and this process goes with its
+                // window. A call goes on, though, and so does what is being sent.
+                let eco = self.settings.eco_tray_mode;
+                let stays = eco && self._tray.is_some();
+                let in_call = eco && self.backend.is_daemon_mode() && self.active_call.is_some();
+                if !stays && !in_call && self.backend.work.is_empty() {
+                    return self.leave();
                 }
-                if self.settings.eco_tray_mode && self._tray.is_some() {
-                    self.hidden_to_tray = true;
-                    self.leave_hidden_chats();
-                    Task::batch(vec![
-                        Task::effect(Effect::HideToTray),
-                        self.release_memory_for_tray(),
-                    ])
-                } else {
-                    self.quit_app()
-                }
+                self.hidden_to_tray = true;
+                self.window_focused = false;
+                self.leaving = !stays;
+                self.leave_hidden_chats();
+                Task::batch([
+                    Task::effect(Effect::HideToTray),
+                    self.release_memory_for_tray(),
+                    self.leave_when_done(),
+                ])
             }
+            Message::WorkFinished => self.leave_when_done(),
             Message::WindowFocusChanged(true) => {
                 self.window_focused = true;
-                self.exit_after_call = false;
+                self.leaving = false;
                 // Focus means the window is on screen, however it got there.
                 let was_hidden = std::mem::take(&mut self.hidden_to_tray);
                 self.housekeeping();
@@ -3441,7 +3469,7 @@ impl ZaloApp {
                             th.last_message = last;
                         }
                         self.give_back_unsent(&tref, orig_text, orig_mentions, orig_reply);
-                        self.show_toast(format!("Failed to send: {err}"));
+                        self.tell_failure(format!("Failed to send: {err}"), Some(&tref));
                         self.fetch_threads_task()
                     }
                 }
@@ -3521,8 +3549,10 @@ impl ZaloApp {
                     return Task::none();
                 };
                 let core = std::sync::Arc::clone(&self.backend.core);
+                let work = self.backend.work.clone();
                 Task::perform(
                     async move {
+                        let _work = work.begin();
                         tokio::task::spawn_blocking(move || -> Result<Option<(String, PathBuf)>, String> {
                             let mut clipboard = lock_clipboard();
                             let Ok(cb) = clipboard.get() else {
@@ -3571,7 +3601,7 @@ impl ZaloApp {
                 }
                 Ok(None) => Task::none(),
                 Err(err) => {
-                    self.show_toast(err);
+                    self.tell_failure(err, Some(&tref));
                     Task::none()
                 }
             },
@@ -4003,11 +4033,12 @@ impl ZaloApp {
                     self.fetch_thread_info_task(ThreadRef::new("group", group_id))
                 }
                 Err(err) => {
-                    let open = self.active_thread == Some(ThreadRef::new("group", group_id));
+                    let group = ThreadRef::new("group", group_id);
+                    let open = self.active_thread.as_ref() == Some(&group);
                     if let Some(text) = typed.filter(|_| open && self.group_note_input.is_empty()) {
                         self.group_note_input = text;
                     }
-                    self.show_toast(format!("Couldn't pin the note: {err}"));
+                    self.tell_failure(format!("Couldn't pin the note: {err}"), Some(&group));
                     Task::none()
                 }
             },
@@ -4103,7 +4134,7 @@ impl ZaloApp {
                         Task::none()
                     }
                     (None, Err(err)) => {
-                        self.show_toast(format!("Couldn't vote: {err}"));
+                        self.tell_failure(format!("Couldn't vote: {err}"), None);
                         Task::done(Message::FetchPoll(poll_id))
                     }
                 }
@@ -4114,7 +4145,7 @@ impl ZaloApp {
                     Task::none()
                 }
                 Err(err) => {
-                    self.show_toast(err);
+                    self.tell_failure(err, None);
                     if let Some(typed) = typed {
                         let field = self.poll_new_option.entry(poll_id).or_default();
                         if field.trim().is_empty() {
@@ -4231,7 +4262,7 @@ impl ZaloApp {
                     Task::done(Message::ActionResult(Ok("Poll created.".to_string())))
                 }
                 Err(err) => {
-                    self.show_toast(format!("Couldn't create the poll: {err}"));
+                    self.tell_failure(format!("Couldn't create the poll: {err}"), Some(&tref));
                     // What they typed is still in the form.
                     if self.active_modal.is_none() && self.active_thread.as_ref() == Some(&tref) {
                         self.active_modal = Some(ActiveModal::CreatePoll);
@@ -5020,6 +5051,7 @@ impl ZaloApp {
                 suggested_name,
             } => {
                 let photo = self.fetch_photo_file(url);
+                let work = self.backend.work.clone();
                 Task::perform(
                     async move {
                         let bytes = photo.await?;
@@ -5034,6 +5066,7 @@ impl ZaloApp {
                         else {
                             return Ok(String::new());
                         };
+                        let _work = work.begin();
                         tokio::fs::write(handle.path(), &file)
                             .await
                             .map_err(|e| format!("Save failed: {e}"))?;
@@ -5048,8 +5081,10 @@ impl ZaloApp {
                 }
                 self.show_toast(format!("Opening {name}…"));
                 let downloads = self.backend.downloads.clone();
+                let work = self.backend.work.clone();
                 Task::perform(
                     async move {
+                        let _work = work.begin();
                         let result = match downloads.fetch(&url, &name, ext.as_deref()).await {
                             Ok(path) => tokio::task::spawn_blocking(move || {
                                 crate::backend::downloads::open_saved(&path)
@@ -5065,7 +5100,10 @@ impl ZaloApp {
             }
             Message::AttachmentOpened { url, result } => {
                 self.attachments_opening.remove(&url);
-                self.show_toast(result.unwrap_or_else(|err| err));
+                match result {
+                    Ok(msg) => self.show_toast(msg),
+                    Err(err) => self.tell_failure(err, None),
+                }
                 Task::none()
             }
             Message::OpenHistorySyncModal => {
@@ -5133,11 +5171,12 @@ impl ZaloApp {
                 )
             }
             Message::MessageScheduled { tref, text, mins, res } => {
-                if res.is_ok() {
-                    self.show_toast(format!("Scheduled to send in {mins} min."));
-                } else {
+                if let Err(err) = res {
                     self.give_back_unsent(&tref, text, Vec::new(), None);
+                    self.tell_failure(format!("Couldn't schedule the message: {err}"), Some(&tref));
+                    return Task::none();
                 }
+                self.show_toast(format!("Scheduled to send in {mins} min."));
                 self.update_inner(Message::ScheduledListLoaded(res))
             }
             Message::RemoveScheduledMessage(id) => {
@@ -6167,8 +6206,10 @@ impl ZaloApp {
                 }
                 let update = update.clone();
                 self.update_state = UpdateState::Installing { version: version.clone() };
+                let work = self.backend.work.clone();
                 Task::perform(
                     async move {
+                        let _work = work.begin();
                         tokio::task::spawn_blocking(move || {
                             crate::backend::updater::apply_update(&update)
                         })
@@ -6184,7 +6225,7 @@ impl ZaloApp {
                     self.quit_app()
                 }
                 Err(err) => {
-                    self.show_toast(err.clone());
+                    self.tell_failure(err.clone(), None);
                     self.update_state = crate::backend::updater::UpdateState::Error(err);
                     Task::none()
                 }
@@ -6205,7 +6246,7 @@ impl ZaloApp {
                             self.show_toast(msg);
                         }
                     }
-                    Err(err) => self.show_toast(err),
+                    Err(err) => self.tell_failure(err, None),
                 }
                 let mut tasks = vec![self.fetch_threads_task()];
                 if let Some(active) = self.active_thread.clone() {
@@ -6348,7 +6389,11 @@ impl ZaloApp {
                 self.output_devices = outputs;
                 Task::none()
             }
-            Message::FinishQuit => Task::effect(Effect::Quit),
+            Message::FinishQuit => {
+                self.backend.stop_local_core_if_owned();
+                self._tray = None;
+                Task::effect(Effect::Quit)
+            }
         }
     }
 

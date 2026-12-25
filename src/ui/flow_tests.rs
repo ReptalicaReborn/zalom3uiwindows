@@ -8,16 +8,25 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use tokio::sync::mpsc;
+
 use super::runtime::{Effect, Task};
 use super::*;
+use crate::backend::daemon_client::tests::spawn_test_ipc;
+use crate::backend::daemon_ipc::DaemonIpcHandle;
+use crate::backend::notifications;
 use crate::backend::settings_store::SettingsStore;
 use crate::backend::stand_in_core::{eventually, Call, StandInCore};
+use crate::backend::tray::TrayCommand;
 use crate::models::ConcealedList;
 
 struct Rig {
     app: ZaloApp,
     core: StandInCore,
     dir: PathBuf,
+    /// What came of the tasks that [`Self::start`] started.
+    done: mpsc::UnboundedReceiver<Message>,
+    started: mpsc::UnboundedSender<Message>,
 }
 
 impl Drop for Rig {
@@ -50,7 +59,52 @@ impl Rig {
         eventually("it looked for them", || *concealed.borrow() != ConcealedChats::Unknown).await;
         app.concealed = ConcealedChats::Known(Default::default());
         app.backend.presence.set_concealed(app.concealed.clone());
-        Self { app, core, dir }
+        let (started, done) = mpsc::unbounded_channel();
+        Self { app, core, dir, done, started }
+    }
+
+    /// From now on there is a background process between the window and the core, as there is unless
+    /// it can't be started.
+    async fn attach_to_daemon(&mut self) -> DaemonIpcHandle {
+        let (daemon, _) = spawn_test_ipc(&self.dir).await;
+        let backend = DesktopBackend::with_daemon(self.dir.clone(), daemon.lock.clone());
+        let status = std::mem::take(&mut self.app.status);
+        self.app = ZaloApp::from_backend(backend);
+        self.app.status = status;
+        self.app.concealed = ConcealedChats::Known(Default::default());
+        eventually("the window attached", || daemon.state.attached_gui_pid().is_some()).await;
+        daemon
+    }
+
+    /// Dispatches `msg` and starts what it asks for. As in the app, that runs side by side.
+    fn start(&mut self, msg: Message) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let mut queue = VecDeque::from([self.app.update(msg)]);
+        while let Some(task) = queue.pop_front() {
+            match task {
+                Task::None => {}
+                Task::Done(msg) => queue.push_back(self.app.update(msg)),
+                Task::Future(future) => {
+                    let started = self.started.clone();
+                    tokio::spawn(async move { started.send(future.await) });
+                }
+                Task::Effect(effect) => effects.push(effect),
+                Task::Batch(tasks) => queue.extend(tasks),
+            }
+        }
+        effects
+    }
+
+    /// Dispatches the next thing that comes of what was started, and says whether that was it.
+    async fn go_on(&mut self, until: impl Fn(&Message) -> bool) -> (bool, Vec<Effect>) {
+        let msg = tokio::time::timeout(Duration::from_secs(20), self.done.recv());
+        let msg = msg.await.expect("nothing happened any more").unwrap();
+        (until(&msg), self.start(msg))
+    }
+
+    /// Goes on until the app quits.
+    async fn until_it_quits(&mut self) {
+        while self.go_on(|_| true).await.1 != [Effect::Quit] {}
     }
 
     /// Dispatches `msg` and everything that follows from it, until nothing is left to do.
@@ -1748,4 +1802,104 @@ async fn the_address_of_the_phone_bridge_stays_in_its_field() {
     // The next start of the app.
     let again = ZaloApp::from_backend(DesktopBackend::with_root_dir(rig.dir.clone()));
     assert_eq!(again.relay_custom_url_input, "https://zalo.example.org");
+}
+
+/// The window was closed while a message is on its way to a core that takes its time.
+async fn closed_while_sending(daemon: bool) -> (Rig, Option<DaemonIpcHandle>, tokio::sync::watch::Sender<()>) {
+    let mut rig = Rig::new().await;
+    let daemon = if daemon { Some(rig.attach_to_daemon().await) } else { None };
+    rig.chats(json!([{ "id": "111", "kind": "user", "name": "Lan" }])).await;
+    rig.send(Message::SelectThread(user("111"))).await;
+    rig.send(Message::ComposerTextChanged("On my way".to_string())).await;
+    let route = "POST /api/threads/user/111/messages";
+    rig.core.reply(route, 200, json!({ "msgId": "m1" }));
+    let slow = rig.core.hold(route);
+    rig.start(Message::SendMessage);
+    eventually("it is on its way", || !rig.core.calls(route).is_empty()).await;
+    assert_eq!(rig.start(Message::WindowCloseRequested), [Effect::HideToTray]);
+    (rig, daemon, slow)
+}
+
+#[tokio::test]
+async fn closing_the_window_does_not_cut_off_a_message() {
+    let (mut rig, _daemon, slow) = closed_while_sending(true).await;
+    drop(slow);
+    rig.until_it_quits().await;
+    let sent = rig.app.messages_by_thread["user:111"].last().unwrap();
+    assert_eq!((sent.id.as_str(), sent.status.as_deref()), ("m1", Some("sent")));
+
+    // With nothing left to do, it goes at once.
+    let mut rig = Rig::new().await;
+    let _daemon = rig.attach_to_daemon().await;
+    assert_eq!(rig.send(Message::WindowCloseRequested).await, [Effect::HideToTray, Effect::Quit]);
+}
+
+#[tokio::test]
+async fn a_message_that_fails_after_the_window_was_closed_is_told_and_kept() {
+    let (mut rig, _daemon, slow) = closed_while_sending(true).await;
+    rig.core.fail("POST /api/threads/user/111/messages", "Zalo is unreachable");
+    drop(slow);
+    rig.until_it_quits().await;
+    eventually("a notification says so", || notifications::SHOWN.with_borrow(|shown| !shown.is_empty())).await;
+    let failure = "Failed to send: HTTP 502: Zalo is unreachable".to_string();
+    assert_eq!(notifications::SHOWN.take(), [("Zalỏ".to_string(), failure, Some(user("111")))]);
+    assert_eq!(SettingsStore::open(&rig.dir).desktop_settings().drafts["user:111"], "On my way");
+}
+
+#[tokio::test]
+async fn a_window_that_was_opened_again_meanwhile_stays() {
+    let (mut rig, _daemon, slow) = closed_while_sending(true).await;
+    assert_eq!(rig.start(Message::Backend(BackendEvent::ActivateWindow { wake_call_id: None })), [Effect::ShowWindow]);
+    rig.start(Message::WindowFocusChanged(true));
+    drop(slow);
+    loop {
+        let (done, effects) = rig.go_on(|msg| matches!(msg, Message::WorkFinished)).await;
+        assert!(!effects.contains(&Effect::Quit));
+        if done {
+            break;
+        }
+    }
+    assert!(rig.app.active_thread.is_some() && !rig.app.hidden_to_tray);
+}
+
+#[tokio::test]
+async fn quitting_waits_for_a_message_but_not_forever() {
+    for daemon in [true, false] {
+        let mut rig = Rig::new().await;
+        let _daemon = if daemon { Some(rig.attach_to_daemon().await) } else { None };
+        let route = "POST /api/threads/user/111/read";
+        let slow = rig.core.hold(route);
+        rig.start(Message::MarkThreadRead(user("111")));
+        eventually("it is on its way", || !rig.core.calls(route).is_empty()).await;
+        let quit = Message::Backend(BackendEvent::TrayAction(TrayCommand::Quit));
+        assert_eq!(rig.start(quit), [Effect::HideToTray]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(rig.done.try_recv().is_err(), "it may still get there");
+        rig.until_it_quits().await;
+        drop(slow);
+    }
+}
+
+#[tokio::test]
+async fn a_closed_window_is_not_read_in() {
+    let (mut rig, _daemon, _slow) = closed_while_sending(true).await;
+    assert!(rig.app.reported_viewing.is_none());
+    let read = "POST /api/threads/user/111/read";
+    let when_it_was_open = rig.core.calls(read).len();
+    let news = message("m2", &user("111"), now_ms(), "Where are you?");
+    rig.event(json!({ "type": "message", "notify": true, "message": news })).await;
+    assert_eq!(rig.core.calls(read).len(), when_it_was_open);
+}
+
+#[tokio::test]
+async fn a_call_goes_on_after_the_window_was_closed() {
+    let mut rig = Rig::new().await;
+    let _daemon = rig.attach_to_daemon().await;
+    rig.call_lan(false).await;
+    assert_eq!(rig.start(Message::WindowCloseRequested), [Effect::HideToTray]);
+    assert_eq!(rig.call(), Some(("out", "calling")));
+    let over = Message::Backend(BackendEvent::ZaloRaw(call_event("ended", "out", json!({ "act": "declined" })).to_string()));
+    rig.start(over);
+    assert_eq!(rig.call(), None);
+    rig.until_it_quits().await;
 }

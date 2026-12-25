@@ -12,7 +12,7 @@ use axum::http::{header, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 const TOKEN: &str = "the access token";
 
@@ -33,6 +33,8 @@ pub(crate) struct StandInCore {
     calls: Arc<Mutex<Vec<Call>>>,
     replies: Answers<Value>,
     files: Answers<Vec<u8>>,
+    /// Routes that aren't answered before their sender is gone.
+    held: Arc<Mutex<HashMap<String, watch::Receiver<()>>>>,
     /// For everyone on `/ws`. `None` ends the connections.
     events: broadcast::Sender<Option<String>>,
 }
@@ -45,6 +47,7 @@ impl StandInCore {
             calls: Default::default(),
             replies: Default::default(),
             files: Default::default(),
+            held: Default::default(),
             events: broadcast::Sender::new(64),
         };
         for list in ["threads", "friends", "friend-requests", "friend-requests/sent"] {
@@ -81,6 +84,10 @@ impl StandInCore {
             query: uri.query().unwrap_or("").to_string(),
             body: serde_json::from_slice(&body).unwrap_or(Value::Null),
         });
+        let held = core.held.lock().unwrap().get(&route).cloned();
+        if let Some(mut held) = held {
+            let _ = held.changed().await;
+        }
         match core.replies.lock().unwrap().get(&route) {
             Some((status, Value::Null)) => (StatusCode::from_u16(*status).unwrap(), String::new()),
             Some((status, body)) => (StatusCode::from_u16(*status).unwrap(), body.to_string()),
@@ -141,6 +148,13 @@ impl StandInCore {
     pub fn serve(&self, name: &str, status: u16, content: &[u8]) -> String {
         self.files.lock().unwrap().insert(name.to_string(), (status, content.to_vec()));
         format!("{}/files/{name}", self.url)
+    }
+
+    /// `route` isn't answered as long as what this returns is there.
+    pub fn hold(&self, route: &str) -> watch::Sender<()> {
+        let (holding, held) = watch::channel(());
+        self.held.lock().unwrap().insert(route.to_string(), held);
+        holding
     }
 
     /// `route` fails the way the core reports errors.

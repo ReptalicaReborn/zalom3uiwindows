@@ -767,6 +767,8 @@ pub enum Message {
         tref: ThreadRef,
         res: Result<Option<(String, PathBuf)>, String>,
     },
+    /// What was in hand when the window was closed is done.
+    WorkFinished,
     FinishQuit,
 }
 
@@ -969,8 +971,8 @@ pub struct ZaloApp {
     pub lightbox_zoom: f32,
     pub toast: Option<(String, i64)>,
     pub frame_count: u64,
-    /// In 2-process daemon mode, close-during-active-call defers GUI exit until the call ends.
-    pub exit_after_call: bool,
+    /// The window was closed, and the process ends with the call or what is still being sent.
+    pub leaving: bool,
     /// True while the GUI's `/daemon/ws` connection to the background daemon is reconnecting.
     pub daemon_disconnected: bool,
     /// The daemon's snapshot was loaded before, so another one means that we were cut off from it.
@@ -1272,7 +1274,7 @@ impl ZaloApp {
             lightbox_zoom: 1.0,
             toast: None,
             frame_count: 0,
-            exit_after_call: false,
+            leaving: false,
             daemon_disconnected: false,
             daemon_bootstrapped: false,
             settings_outbox: Default::default(),
@@ -1543,6 +1545,7 @@ impl ZaloApp {
                     self.window_subscriptions.clear();
                     self.inputs.clear();
                     self.front = None;
+                    self.last_title.clear();
                     App::defer(cx, move |cx| {
                         let _ = handle.update(cx, |_, window, _| window.remove_window());
                     });
