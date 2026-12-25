@@ -422,7 +422,7 @@ impl DesktopBackend {
                 .await;
         }
         let effective_path =
-            maybe_append_image_dimensions(path_and_query, content_type, file_path);
+            maybe_append_image_dimensions(path_and_query, content_type, file_path).await;
 
         let (status, bytes) = if server.on_device {
             if self.core.current().is_none() {
@@ -954,7 +954,7 @@ pub fn format_autostart_command(exe_path: &Path, start_minimized: bool) -> Strin
     }
 }
 
-pub(crate) fn maybe_append_image_dimensions(
+pub(crate) async fn maybe_append_image_dimensions(
     path_and_query: &str,
     content_type: &str,
     file_path: &Path,
@@ -968,7 +968,13 @@ pub(crate) fn maybe_append_image_dimensions(
         && !path_and_query.contains("width=")
         && !path_and_query.contains("height=")
     {
-        if let Some((w, h)) = crate::utils::read_image_dimensions_from_file(file_path) {
+        let file_path = file_path.to_path_buf();
+        let read_size = move || {
+            // What can't be decoded here may still be a photo to Zalo.
+            crate::image_file::shown_size(&file_path)
+                .or_else(|| crate::utils::read_image_dimensions_from_file(&file_path))
+        };
+        if let Ok(Some((w, h))) = tokio::task::spawn_blocking(read_size).await {
             let sep = if path_and_query.contains('?') { '&' } else { '?' };
             return format!("{path_and_query}{sep}width={w}&height={h}");
         }
@@ -1029,8 +1035,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn maybe_append_image_dimensions_appends_only_when_appropriate() {
+    #[tokio::test]
+    async fn maybe_append_image_dimensions_appends_only_when_appropriate() {
         let dir = temp_dir("zalo-upload-dims");
         let png_path = dir.join("sample.png");
         let mut png = Vec::new();
@@ -1048,7 +1054,8 @@ mod tests {
                 "/api/threads/user/123/attachments?name=sample.png",
                 "image/png",
                 &png_path
-            ),
+            )
+            .await,
             "/api/threads/user/123/attachments?name=sample.png&width=640&height=480"
         );
         // Without query string
@@ -1057,7 +1064,8 @@ mod tests {
                 "/api/threads/user/123/attachments",
                 "image/png",
                 &png_path
-            ),
+            )
+            .await,
             "/api/threads/user/123/attachments?width=640&height=480"
         );
         // Already has width/height -> unchanged
@@ -1066,7 +1074,8 @@ mod tests {
                 "/api/threads/user/123/attachments?width=10&height=20",
                 "image/png",
                 &png_path
-            ),
+            )
+            .await,
             "/api/threads/user/123/attachments?width=10&height=20"
         );
         // Non-image content-type -> unchanged
@@ -1075,12 +1084,13 @@ mod tests {
                 "/api/threads/user/123/attachments?name=sample.png",
                 "application/octet-stream",
                 &png_path
-            ),
+            )
+            .await,
             "/api/threads/user/123/attachments?name=sample.png"
         );
         // Non-attachments endpoint -> unchanged
         assert_eq!(
-            maybe_append_image_dimensions("/api/profile/avatar", "image/png", &png_path),
+            maybe_append_image_dimensions("/api/profile/avatar", "image/png", &png_path).await,
             "/api/profile/avatar"
         );
 

@@ -2,6 +2,7 @@
 //! which few other programs can open.
 
 use std::io::Cursor;
+use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use image::codecs::jpeg::JpegEncoder;
@@ -57,6 +58,17 @@ fn decode_jpeg_xl(bytes: &[u8]) -> Option<DynamicImage> {
     limit_memory(&mut decoder, MAX_JPEG_XL_BYTES)?;
     // This decoder turns it the right way up itself, though it still says how to turn it.
     DynamicImage::from_decoder(decoder).ok()
+}
+
+/// How wide and high the photo in a file is once it's the right way up.
+pub fn shown_size(file: &Path) -> Option<(u32, u32)> {
+    let mut decoder = ImageReader::open(file).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    let is_sideways = matches!(
+        decoder.orientation(),
+        Ok(Orientation::Rotate90 | Orientation::Rotate90FlipH | Orientation::Rotate270 | Orientation::Rotate270FlipH)
+    );
+    Some(if is_sideways { (height, width) } else { (width, height) })
 }
 
 /// Has the decoder keep to a sane amount of memory. Nothing if the picture is too big for that.
@@ -178,6 +190,37 @@ mod tests {
         assert_eq!(sideways.dimensions(), (8, 16));
         let (top, bottom) = (sideways.get_pixel(4, 2), sideways.get_pixel(4, 13));
         assert!(is_near(top, [200, 40, 30]) && is_near(bottom, [20, 60, 200]), "{top:?} {bottom:?}");
+    }
+
+    #[test]
+    fn the_size_of_a_photo_is_as_it_is_shown() {
+        // What cameras and photo editors put in front of the picture.
+        let with_segment = |jpeg: &[u8], marker: u8, content: &[u8]| {
+            let length = u16::try_from(content.len() + 2).unwrap().to_be_bytes();
+            [&jpeg[..2], &[0xFF, marker], &length, content, &jpeg[2..]].concat()
+        };
+        let turned = |orientation: u8| {
+            let entry = [&b"\x01\x12\0\x03\0\0\0\x01\0"[..], &[orientation], b"\0\0"].concat();
+            let exif = [&b"Exif\0\0MM\0*\0\0\0\x08\0\x01"[..], &entry, b"\0\0\0\0"].concat();
+            with_segment(&samples::jpeg(), 0xE1, &exif)
+        };
+        let size = |photo: Vec<u8>| {
+            let id = std::thread::current().id();
+            let file = std::env::temp_dir().join(format!("zalo-shown-size-{}-{id:?}", std::process::id()));
+            std::fs::write(&file, &photo).unwrap();
+            let size = shown_size(&file);
+            std::fs::remove_file(&file).unwrap();
+            size
+        };
+
+        assert_eq!(size(samples::jpeg()), Some((16, 8)));
+        for (orientation, expected) in [(1, (16, 8)), (3, (16, 8)), (5, (8, 16)), (6, (8, 16)), (8, (8, 16))] {
+            assert_eq!(size(turned(orientation)), Some(expected), "{orientation}");
+            assert_eq!(decode(&turned(orientation)).unwrap().dimensions(), expected, "{orientation}");
+        }
+        let edited = (0..3).fold(turned(6), |photo, _| with_segment(&photo, 0xED, &[0; 60_000]));
+        assert_eq!(size(edited), Some((8, 16)));
+        assert_eq!(size(b"%PDF-1.7".to_vec()), None);
     }
 
     #[test]

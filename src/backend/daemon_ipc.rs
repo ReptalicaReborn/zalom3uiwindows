@@ -1146,7 +1146,7 @@ async fn handle_upload_local_file(
 ) -> Response {
     let file_path = PathBuf::from(&body.file_path);
     let effective_endpoint =
-        maybe_append_image_dimensions(&body.endpoint, &body.content_type, &file_path);
+        maybe_append_image_dimensions(&body.endpoint, &body.content_type, &file_path).await;
     let settings = state.load_desktop_settings();
 
     if settings.server.on_device {
